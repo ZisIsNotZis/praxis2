@@ -235,7 +235,7 @@ class Router:
                     for window in account.get("windows", [])
                 ]
                 current = [window["remaining_percent"] for window in windows
-                           if window["fresh"] and window["remaining_percent"] is not None]
+                           if window["exhausted"] or (window["fresh"] and window["remaining_percent"] is not None)]
                 deadline = self._ready_at(route, account, now, manual == route.label)
                 cooldown = account.get("retry_at", now)
                 expected = self._quota_window_names.get(route.account_key, ())

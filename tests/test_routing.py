@@ -39,11 +39,15 @@ class RoutingTest(TestCase):
         self.assertTrue(windows["5-hour"]["fresh"])
         self.assertFalse(windows["weekly"]["fresh"])
         self.now = 111
-        window = self.router.status("project")["routes"][0]["windows"][0]
+        route = self.router.status("project")["routes"][0]
+        window = route["windows"][0]
         self.assertFalse(window["fresh"])
         self.assertTrue(window["exhausted"])
+        self.assertEqual(route["remaining_percent"], 0)
         self.now = 120
-        self.assertFalse(self.router.status("project")["routes"][0]["windows"][0]["exhausted"])
+        route = self.router.status("project")["routes"][0]
+        self.assertFalse(route["windows"][0]["exhausted"])
+        self.assertIsNone(route["remaining_percent"])
 
     def test_sticky_route_and_shared_multiwindow_reserve_survive_restart(self):
         self.assertEqual(self.router.select("a").route.label, "preferred")
