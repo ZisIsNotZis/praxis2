@@ -138,6 +138,24 @@ class RoutedModelTests(TestCase):
         feed.write_text(json.dumps({"primary": [{**weekly, "used_percent": 70, "observed_at": now + 1}]}))
         self.assertEqual(switcher.complete([], [])[0]["content"], "resumed")
 
+    def test_quota_feed_fills_missing_windows_without_replacing_newer_limit(self):
+        feed = self.state.with_name("feed.json")
+        router = Router(self.state, [Route("plan", model())])
+        switcher = RoutedModel(router, quota_file=feed)
+        now = time.time()
+        window = {"scope": "subscription", "observed_at": now, "reset_at": now + 3600}
+        switcher.observe("plan", [{**window, "name": "5-hour", "used_percent": 100,
+                                    "observed_at": now + 1}])
+        feed.write_text(json.dumps({"plan": [
+            {**window, "name": "5-hour", "used_percent": 40},
+            {**window, "name": "weekly", "used_percent": 30},
+            {**window, "name": "monthly", "used_percent": 20},
+        ]}))
+        route = switcher.status()["routes"][0]
+        self.assertEqual({item["name"]: item["remaining_percent"] for item in route["windows"]},
+                         {"5-hour": 0, "weekly": 70, "monthly": 80})
+        self.assertFalse(route["eligible"])
+
     def test_drain_defers_fallback_after_the_current_request(self):
         primary = model(InsufficientBalance("limit", retry_after=20))
         fallback = model(({"role": "assistant", "content": "unused"}, {}))

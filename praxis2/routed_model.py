@@ -79,7 +79,9 @@ class RoutedModel:
                     ):
                         LOG.warning("Ignoring an invalid account snapshot in the subscription quota feed.")
                         continue
-                    self.observe(label, windows, partial=False)
+                    # Quota errors can update one window between collector reads.
+                    # Merge named readings independently of that account-wide timestamp.
+                    self.observe(label, windows)
             except (OSError, ValueError, TypeError):
                 LOG.warning("Unable to read the subscription quota feed.")
 
