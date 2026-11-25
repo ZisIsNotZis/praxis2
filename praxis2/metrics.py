@@ -114,6 +114,26 @@ class RequestStats:
                 result[key] = {band: round(self.sums[key, band], 9) for band in self.BANDS}
         return result
 
+    @staticmethod
+    def workspace_view(stats):
+        """Summarize committed activity without reopening any trajectories."""
+        counts, sums = Counter(), Counter()
+        directories = 0
+        for request_stats in stats:
+            counts.update(request_stats.counts)
+            sums.update(request_stats.sums)
+            directories += 1
+        count_fields = ("requests", "completed_model_turns", "failed_model_turns_with_usage", "route_wait_receipts")
+        token_fields = ("prompt_tokens", "completion_tokens", "cache_hit_tokens", "cache_miss_tokens")
+        return {
+            "scope": "workspace",
+            "directories": directories,
+            **{key: counts[key] for key in count_fields},
+            **{key: sums.get(key) for key in token_fields},
+            "cache_hit_rate": round(sums["measured_hit"] / sums["measured_prompt"], 4)
+            if sums["measured_prompt"] else None,
+        }
+
 
 @dataclass(slots=True)
 class Sample:

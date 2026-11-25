@@ -9,6 +9,7 @@ import socket
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
+from .metrics import RequestStats
 from .tools import ToolError, write_atomic
 
 
@@ -179,6 +180,13 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if url.path not in {"/api/chatml", "/api/stats", "/api/preview", "/api/instructions"}:
                 self.send_json({"error": "Not found."}, 404)
+                return
+            if url.path == "/api/stats" and params.get("scope") == "workspace":
+                if "path" in params:
+                    raise ValueError("Choose either workspace scope or a directory path.")
+                with engine.changed:
+                    value = RequestStats.workspace_view(agent.activity.requests for agent in engine.agents.values())
+                self.send_json(value)
                 return
             with engine.changed:
                 agent = engine.workspace_agent(params.get("path", "."))

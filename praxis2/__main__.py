@@ -107,7 +107,10 @@ def main():
     wait.add_argument("--summary", action="store_true", help="Return idle state and counts without project details.")
     for name in ("tail", "chatml", "stats"):
         item = sub.add_parser(name)
-        item.add_argument("--path", default=".", help="Workspace-relative or absolute Agent directory.")
+        selection = item.add_mutually_exclusive_group() if name == "stats" else item
+        selection.add_argument("--path", default=".", help="Workspace-relative or absolute Agent directory.")
+        if name == "stats":
+            selection.add_argument("--workspace", action="store_true", help="Summarize all directories.")
         if name == "tail":
             item.add_argument("--limit", type=int, default=30)
             item.add_argument("--json", action="store_true")
@@ -218,6 +221,8 @@ def main():
                     content = f"{usage['prompt_tokens']} in / {usage['completion_tokens']} out · {usage['cache_hit_tokens']} cached"
                 print(f"{entry['time']} {entry['role']} {entry.get('source_relative', entry.get('source', ''))} {content}")
             return
+    elif args.command == "stats" and args.workspace:
+        reply = client(args.port, "stats", {"scope": "workspace"})
     else:
         reply = client(args.port, args.command, {"path": args.path} if hasattr(args, "path") else None)
     print(json.dumps(reply, ensure_ascii=False, indent=2))

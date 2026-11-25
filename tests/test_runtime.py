@@ -6324,6 +6324,35 @@ class RuntimeTest(unittest.TestCase):
         engine.close()
         self.assertEqual(self.harness(hold=True).agents["/"].activity.diagnostics(), summary)
 
+    def test_workspace_stats_weight_cache_by_tokens_without_changing_default_scope(self):
+        engine = self.harness(hold=True)
+        child = Agent("/child", Path(self.folder.name) / "child", "/")
+        with engine.changed:
+            root = engine.agents["/"]
+            engine.agents[child.path] = child
+            root.activity.record(root.path, row("_meta", "", kind="usage",
+                                                usage={"prompt_tokens": 100, "cache_hit_tokens": 100}))
+            child.activity.record(child.path, row("_meta", "", kind="usage",
+                                                  usage={"prompt_tokens": 900, "cache_hit_tokens": 0}))
+            child.activity.record(child.path, row("_meta", "", kind="error", route_wait=True))
+        with Server(("127.0.0.1", 0), engine) as server:
+            worker = threading.Thread(target=server.serve_forever)
+            worker.start()
+            try:
+                base = f"http://127.0.0.1:{server.server_port}/api/stats"
+                with urlopen(base, timeout=5) as response:
+                    self.assertEqual(json.load(response)["completed_model_turns"], 1)
+                with urlopen(base + "?scope=workspace", timeout=5) as response:
+                    workspace = json.load(response)
+                self.assertEqual(workspace["scope"], "workspace")
+                self.assertEqual(workspace["directories"], 2)
+                self.assertEqual(workspace["completed_model_turns"], 2)
+                self.assertEqual(workspace["route_wait_receipts"], 1)
+                self.assertEqual(workspace["cache_hit_rate"], 0.1)
+            finally:
+                server.shutdown()
+                worker.join()
+
 
 if __name__ == "__main__":
     unittest.main()
