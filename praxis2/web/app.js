@@ -659,8 +659,10 @@ async function refreshBalance() {
         const waitLabel = route.cooldown_until || exhausted.length ? "等待线路恢复"
           : heldForReserve ? "已达自动预留阈值"
           : waitingForReading ? "等待额度读数" : "等待线路恢复";
+        const retryLabel = route.cooldown_until || exhausted.length || heldForReserve
+          ? "当前限制下最早重试 " : "下次检查 ";
         item.textContent = route.label + " · " + remaining
-          + (retryAt ? " · " + waitLabel + " · 下次检查 " + new Date(retryAt * 1000).toLocaleString() : "");
+          + (retryAt ? " · " + waitLabel + " · " + retryLabel + new Date(retryAt * 1000).toLocaleString() : "");
         select.append(item);
       }
       select.value = data.manual || "";
