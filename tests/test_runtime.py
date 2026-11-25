@@ -25,6 +25,7 @@ from urllib.request import Request, urlopen
 from praxis2.migrate import adopt
 from praxis2.model import ConcurrencyLimit, CredentialsUnavailable, InsufficientBalance, Model, ModelError, ModelTransportError, usage_record
 from praxis2.processes import Processes
+from praxis2.routed_model import RoutesWaiting
 from praxis2.runtime import Agent, Harness, acquire_lock, row
 from praxis2.server import Server
 from praxis2.tools import ToolError, WorkspaceTools, declare_function
@@ -141,6 +142,19 @@ class RuntimeTest(unittest.TestCase):
             initial = self.harness_message(engine, 0)
             for text in ("Check the baseline.", "Check the control too."):
                 self.assertEqual(initial.count(text), 1)
+
+    def test_route_wait_polls_without_repeating_receipts_or_losing_attempts(self):
+        waits = [RoutesWaiting(time.time(), []) for _ in range(3)]
+        attempt = {"route": "fallback", "status": 429}
+        engine = self.harness(*waits, RoutesWaiting(time.time(), [attempt]),
+                              RoutesWaiting(time.time(), []),
+                              {"role": "assistant", "content": "Verified."})
+        engine.user_input("/", "Check the workspace.")
+        self.assertTrue(engine.wait_for_idle(5)["idle"])
+        errors = [entry for entry in engine.agents["/"].rows if entry.get("kind") == "error"]
+        self.assertEqual([entry.get("route_wait") for entry in errors], [True, None, True])
+        self.assertEqual(errors[1]["usage"]["route_attempts"], [attempt])
+        self.assertEqual(len(engine.model.messages), 6)
 
     def test_hold_keeps_an_assignment_waiting_until_normal_restart(self):
         held_model = ScriptedModel([])

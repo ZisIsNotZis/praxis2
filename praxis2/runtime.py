@@ -2542,9 +2542,14 @@ class Harness:
                     agent.usage = exc.usage
                 fresh_assignment = agent.assignment_index >= input_through
                 transport = isinstance(exc, ModelTransportError)
+                route_wait = isinstance(exc, RoutesWaiting) and not exc.usage
+                previous = agent.rows[-1] if route_wait and len(agent.rows) else {}
+                repeated_wait = (previous.get("route_wait") and previous.get("content") == str(exc)
+                                 and previous.get("retry_checkpoint") == forced)
                 transport_receipt = {}
                 if transport:
-                    agent.transport_faults += 1
+                    if not repeated_wait:
+                        agent.transport_faults += 1
                     delay = (max(0.1, exc.retry_at - time.time()) if isinstance(exc, RoutesWaiting)
                              else self.transport_retry_delay(agent))
                     agent.transport_retry_at = time.monotonic() + delay
@@ -2605,6 +2610,12 @@ class Harness:
                 rejected = {"model_reply": exc.reply} if exc.reply else {}
                 if forced and retryable:
                     rejected["retry_checkpoint"] = forced
+                if repeated_wait:
+                    # The previous durable receipt can resume scheduling after a restart.
+                    # The live timer carries the later check without another trajectory row.
+                    return
+                if route_wait:
+                    transport_receipt["route_wait"] = True
                 self.append(agent, [row("_meta", str(exc), kind="error", usage=exc.usage,
                                         paused=agent.paused, faults=agent.faults, short_retry=agent.short_retry,
                                         input_through=input_through, run_started_ms=run_started_ms,
