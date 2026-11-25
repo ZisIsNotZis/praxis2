@@ -62,6 +62,18 @@ class RoutingTest(TestCase):
         self.assertEqual(reopened.select("a").route.label, "first-backup")
         self.assertEqual(reopened.select("new").route.label, "preferred")
 
+    def test_status_explains_reserve_hold_after_displayed_percentage_expires(self):
+        self.router.observe("preferred", [QuotaWindow(15, 140, name="weekly")])
+        self.now = 111
+        route = self.router.status("project")["routes"][0]
+        self.assertIsNone(route["remaining_percent"])
+        self.assertTrue(route["reserve_held"])
+        self.assertEqual(route["retry_at"], 140)
+        self.now = 140
+        route = self.router.status("project")["routes"][0]
+        self.assertFalse(route["reserve_held"])
+        self.assertTrue(route["eligible"])
+
     def test_delayed_reading_updates_only_its_older_window(self):
         self.router.observe("preferred", [QuotaWindow(80, 180, name="weekly"),
                                            QuotaWindow(70, 190, name="monthly")])

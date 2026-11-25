@@ -121,6 +121,14 @@ class Router:
         finally:
             Path(name).unlink(missing_ok=True)
 
+    def _quota_hold_until(self, window, reserve):
+        remaining = window["remaining_percent"]
+        if remaining is None or remaining > reserve:
+            return None
+        # Without a reset signal, rely on this observation only while fresh.
+        reset = window["reset_at"]
+        return reset if reset is not None else window["observed_at"] + self._quota_max_age
+
     def _ready_at(self, route, account, now, manual):
         deadline = max(now, account.get("retry_at", now))
         if account.get("probe_until", 0) > now:
@@ -138,9 +146,8 @@ class Router:
                     deadline = max(deadline, now + self._quota_recheck)
                 continue
             remaining = window["remaining_percent"]
-            if remaining is not None and remaining <= reserve:
-                # Without a reset signal, stop relying on the observation after its freshness window.
-                until = reset_at if reset_at is not None else window["observed_at"] + self._quota_max_age
+            until = self._quota_hold_until(window, reserve)
+            if until is not None:
                 deadline = max(deadline, until)
                 if strict and until <= now:
                     deadline = max(deadline, now + self._quota_recheck)
@@ -241,6 +248,11 @@ class Router:
                 deadline = self._ready_at(route, account, now, manual == route.label)
                 cooldown = account.get("retry_at", now)
                 expected = self._quota_window_names.get(route.account_key, ())
+                reserve = self._reserves.get(route.account_key, route.reserve)
+                reserve_held = manual is None and route.automatic and reserve > 0 and any(
+                    (until := self._quota_hold_until(window, reserve)) is not None and until > now
+                    for window in windows
+                )
                 routes.append({
                     "label": route.label,
                     "account": route.account_key,
@@ -248,7 +260,8 @@ class Router:
                     "reasoning_effort": getattr(route.model, "effort", None),
                     "priority": route.priority,
                     "automatic": route.automatic,
-                    "reserve": self._reserves.get(route.account_key, route.reserve),
+                    "reserve": reserve,
+                    "reserve_held": reserve_held,
                     "require_quota": route.account_key in self._strict_accounts,
                     "active": route.label == active,
                     "eligible": deadline <= now and (manual == route.label or manual is None and route.automatic),

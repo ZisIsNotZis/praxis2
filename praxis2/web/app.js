@@ -654,8 +654,8 @@ async function refreshBalance() {
             remaining += route.require_quota ? "（缺读数时停用）" : "（缺读数时无法保证）";
           }
         }
-        const heldForReserve = !data.manual && route.automatic && route.reserve > 0
-          && route.remaining_percent != null && route.remaining_percent <= route.reserve;
+        const heldForReserve = route.reserve_held ?? (!data.manual && route.automatic && route.reserve > 0
+          && route.remaining_percent != null && route.remaining_percent <= route.reserve);
         const waitLabel = route.cooldown_until || exhausted.length ? "等待线路恢复"
           : heldForReserve ? "已达自动预留阈值"
           : waitingForReading ? "等待额度读数" : "等待线路恢复";
