@@ -60,7 +60,7 @@ PRAXIS2_MODEL_BASE_URL=https://example.net/v1 PRAXIS2_MODEL_ID=MODEL \
 
 火山按账号从 [Coding Plan 控制台](https://docs.volcengine.com/docs/ark/coding-plan-personal-faq?lang=zh) 或已登录且身份匹配的 `arkcli usage plan --product coding-plan` 读取 5 小时、周和月三个窗口。Pi 中的推理 Key 缺少查询所需的控制面身份。服务端明确报出某个窗口耗尽及重置时间时，可显示该窗口 0%，其他窗口仍各自等待读数。DeepSeek 官方线路通过 [余额接口](https://api-docs.deepseek.com/zh-cn/api/get-user-balance/) 读取币种和金额，需要官方 API Key。
 
-拿到每个火山账号已登录的官方 CLI 快照后，可用 `python -m praxis2.quota_import --coding-plan PI_ENTRY VOLC_ACCOUNT_ID SNAPSHOT.json` 转换。重复 `--coding-plan` 可一次转换多个账号。先核对该账号对应的 Pi 推理入口，转换器会比较快照中的账号 ID，并要求三个不同窗口及五分钟内的观测。输出只有额度和线路名。采集器须合并其他来源的读数，再把完整 JSON 写到同目录临时文件并原子替换；查询失败时原读数按既有时限过期。
+拿到每个火山账号已登录的官方 CLI 快照后，可用 `python -m praxis2.quota_import --coding-plan PI_ENTRY VOLC_ACCOUNT_ID SNAPSHOT.json` 转换。重复 `--coding-plan` 可一次转换多个账号。先核对该账号对应的 Pi 推理入口，转换器会比较快照中的账号 ID，并要求至少一个已识别窗口及五分钟内的观测。已知窗口单独更新，严格选路仍要求三个有效窗口。输出只有额度和线路名。采集器须合并其他来源的读数，再把完整 JSON 写到同目录临时文件并原子替换；查询失败时原读数按既有时限过期。
 
 DeepSeek 余额读取优先使用显式 API Key 或显式凭证文件。两者都未设置时依次查旧的本地凭证文件和 Pi 的 `deepseek` 条目。自动模式只查询余额，官方 DeepSeek 推理仍需手动选择。
 

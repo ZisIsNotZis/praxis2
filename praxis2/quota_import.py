@@ -43,8 +43,8 @@ def coding_plan_snapshot(payload, account_id, now):
                 raise ValueError("Coding Plan reset time must carry a time zone.")
             window["reset_at"] = reset.timestamp()
         windows[name] = window
-    if set(windows) != set(WINDOWS.values()):
-        raise ValueError("Coding Plan snapshot must contain all three windows.")
+    if not windows:
+        raise ValueError("Coding Plan snapshot has no supported quota windows.")
     return list(windows.values())
 
 

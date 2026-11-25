@@ -1,12 +1,15 @@
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 from unittest import TestCase
 from unittest.mock import patch
 
 from praxis2.__main__ import main
 from praxis2.model import CredentialsUnavailable
 from praxis2.provider_config import VOLCENGINE_CODING_URL, provider_routes
+from praxis2.quota_import import coding_plan_snapshot
+from praxis2.routed_model import RoutedModel
 from praxis2.routing import QuotaWindow, Router
 
 
@@ -25,6 +28,25 @@ class ProviderConfigTest(TestCase):
 
     def set_entries(self, entries):
         self.auth.write_text(json.dumps(entries), encoding="utf-8")
+
+    def test_partial_coding_plan_snapshot_is_visible_but_cannot_pass_strict_routing(self):
+        now = time.time()
+        windows = coding_plan_snapshot({
+            "viewer": {"account_id": "123"},
+            "items": [{"product": "coding-plan", "subscribed": True,
+                       "updated_at": int(now * 1000),
+                       "periods": [{"label": "weekly", "percent": 42}]}],
+        }, "123", now)
+        with patch.dict("os.environ", {**self.env, "PRAXIS2_AUTO_REQUIRE_QUOTA": "1"}, clear=True):
+            route = provider_routes()[1]
+        feed = self.auth.with_name("quota.json")
+        feed.write_text(json.dumps({route.label: windows}), encoding="utf-8")
+        router = Router(self.auth.with_name("routes.json"), [route])
+        status = RoutedModel(router, quota_file=feed).status()["routes"][0]
+        self.assertEqual(status["expected_windows"], ["5-hour", "monthly", "weekly"])
+        self.assertEqual([item["name"] for item in status["windows"]], ["weekly"])
+        self.assertEqual(status["remaining_percent"], 58)
+        self.assertFalse(status["eligible"])
 
     def test_auto_discovers_eligible_accounts_in_numeric_order(self):
         with patch.dict("os.environ", self.env, clear=True):
