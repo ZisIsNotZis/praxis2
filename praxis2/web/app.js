@@ -579,9 +579,14 @@ async function refreshBalance() {
       const automatic = document.createElement("option");
       automatic.value = "";
       const automaticRoutes = data.routes.filter(route => route.automatic);
-      const waiting = !data.manual && automaticRoutes.length > 0
-        && automaticRoutes.every(route => !route.eligible && route.retry_at);
-      automatic.textContent = waiting ? "自动 · 等待线路恢复" : "自动" + (data.active ? " · " + data.active : "");
+      const eligibleRoutes = automaticRoutes.filter(route => route.eligible);
+      const current = eligibleRoutes.find(route => route.active);
+      const next = eligibleRoutes.reduce((best, route) =>
+        best === null || route.priority < best.priority ? route : best, null);
+      automatic.textContent = data.manual ? "自动"
+        : current ? "自动 · " + current.label
+        : next ? "自动 · 下次使用 " + next.label
+        : "自动 · 等待线路恢复";
       select.append(automatic);
       const windowLabels = new Map([["5-hour", "5 小时"], ["weekly", "周"], ["monthly", "月"]]);
       const percent = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
