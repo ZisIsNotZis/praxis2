@@ -1,0 +1,113 @@
+"""Append-only JSONL with a hot suffix and byte offsets for older rows."""
+
+from array import array
+from bisect import bisect_left
+from datetime import datetime, timezone
+from itertools import islice
+import json
+
+
+TURN_BOUNDARIES = frozenset({"usage", "error", "tools_started"})
+
+
+class Trajectory:
+    PAGE_SIZE = 400
+
+    def __init__(self, path):
+        self.path = path
+        self.offsets = array("Q")
+        self.latest_through_page = array("d")
+        self.hot = (0, [])
+        self.compact_index = 0
+
+    def __len__(self):
+        return len(self.offsets)
+
+    def __iter__(self):
+        return self.range(0, len(self))
+
+    def newest_first(self):
+        end = len(self)
+        while end:
+            start = (end - 1) // self.PAGE_SIZE * self.PAGE_SIZE
+            yield from zip(range(end - 1, start - 1, -1), reversed(self[start:end]))
+            end = start
+
+    def earliest_since(self, since):
+        return min(len(self), bisect_left(self.latest_through_page, since) * self.PAGE_SIZE)
+
+    def __getitem__(self, key):
+        if isinstance(key, slice):
+            start, end, step = key.indices(len(self))
+            if step == 1:
+                return list(self.range(start, end))
+            return [self[index] for index in range(start, end, step)]
+        if key < 0:
+            key += len(self)
+        if not 0 <= key < len(self):
+            raise IndexError(key)
+        start, hot = self.hot
+        if key >= start:
+            return hot[key - start]
+        return next(self.range(key, key + 1))
+
+    def range(self, start, end):
+        hot_start, hot = self.hot
+        if start < min(end, hot_start):
+            with self.path.open("rb") as stream:
+                stream.seek(self.offsets[start])
+                for line in islice(stream, min(end, hot_start) - start):
+                    yield json.loads(line)
+        yield from hot[max(0, start - hot_start):max(0, end - hot_start)]
+
+    def remember(self, offset, entry):
+        # Event times can arrive out of order. A running maximum lets history skip only impossible pages.
+        when = datetime.fromisoformat(entry["time"]).timestamp()
+        latest = max(self.latest_through_page[-1], when) if self.latest_through_page else when
+        if len(self) % self.PAGE_SIZE:
+            self.latest_through_page[-1] = latest
+        else:
+            self.latest_through_page.append(latest)
+        if entry["role"] == "compact":
+            self.compact_index = len(self)
+        start, hot = self.hot
+        hot.append(entry)
+        self.offsets.append(offset)
+        keep_from = min(self.compact_index, len(self) - self.PAGE_SIZE)
+        if keep_from - start >= self.PAGE_SIZE:
+            self.hot = (keep_from, hot[keep_from - start:])
+
+    def replay(self):
+        if not self.path.exists():
+            return
+        with self.path.open("r+b") as stream:
+            offset = 0
+            while chunk := stream.readline():
+                start = offset
+                offset += len(chunk)
+                try:
+                    entry = json.loads(chunk)
+                    if not isinstance(entry, dict) or "role" not in entry:
+                        raise ValueError("invalid record")
+                except (ValueError, UnicodeError):
+                    if stream.read(1):
+                        raise ValueError(f"Invalid interior trajectory record in {self.path} at byte {start}.") from None
+                    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S-%f")
+                    self.path.with_name(f"interrupted-tail-{stamp}.txt").write_bytes(chunk)
+                    stream.truncate(start)
+                    return
+                self.remember(start, entry)
+                yield entry
+                if not chunk.endswith(b"\n"):
+                    stream.write(b"\n")
+                    return
+
+    def append(self, entries):
+        lines = [(json.dumps(entry, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+                 for entry in entries]
+        with self.path.open("ab") as stream:
+            offset = stream.tell()
+            stream.write(b"".join(lines))
+        for line, entry in zip(lines, entries):
+            self.remember(offset, entry)
+            offset += len(line)

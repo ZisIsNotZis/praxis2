@@ -1,0 +1,577 @@
+"""Run and observe commands independently of model turns."""
+
+from codecs import getincrementaldecoder
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from datetime import datetime, timezone
+import json
+import logging
+import os
+from pathlib import Path, PurePosixPath
+import re
+import shutil
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+
+import psutil
+
+from .model import setting
+from .tools import ToolError, process_text, write_atomic
+
+
+UTF8Decoder = getincrementaldecoder("utf-8")
+LOG = logging.getLogger(__name__)
+
+
+def incomplete_utf8_bytes(data):
+    decoder = UTF8Decoder(errors="replace")
+    decoder.decode(data[-3:])
+    return len(decoder.getstate()[0])
+
+
+def child_environment():
+    env = {key: value for key, value in os.environ.items()
+           if not any(word in key.upper() for word in ("API_KEY", "PASSWORD", "SECRET", "TOKEN"))}
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    return env
+
+
+def process_identity(pid, created):
+    try:
+        process = psutil.Process(pid)
+        if abs(process.create_time() - created) < .01 and process.is_running() and process.status() != psutil.STATUS_ZOMBIE:
+            return process
+    except psutil.Error:
+        pass
+    return None
+
+
+@contextmanager
+def recovered_poll(record):
+    if os.name != "nt":
+        yield None
+        return
+    import _winapi
+
+    # PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE
+    rights = 0x1000 | _winapi.SYNCHRONIZE
+    handle = None
+    try:
+        try:
+            handle = _winapi.OpenProcess(rights, False, record["pid"])
+        except OSError:
+            pass
+        if handle is None or process_identity(record["pid"], record["created"]) is None:
+            yield None
+        else:
+            def poll():
+                if _winapi.WaitForSingleObject(handle, 0) == _winapi.WAIT_OBJECT_0:
+                    return _winapi.GetExitCodeProcess(handle)
+                return None
+
+            yield poll
+    finally:
+        if handle is not None:
+            _winapi.CloseHandle(handle)
+
+
+class Processes:
+    def __init__(self, engine):
+        self.engine = engine
+        self.running = {}
+        self.unattached = {}
+        self.watches = {}
+        self.thread = None
+
+    def save(self, owner):
+        path = owner.log_file.parent / "processes.json"
+        if not path.parent.is_dir():
+            return
+        records = [*self.unattached.get(owner.path, ()),
+                   *({**record, "agent": "/"} for record in self.running.values()
+                     if record.get("journal", record["agent"]) == owner.path)]
+        data = json.dumps(records, ensure_ascii=False, indent=2).encode()
+        if not path.exists() or path.read_bytes() != data:
+            write_atomic(path, data)
+
+    def restore(self):
+        agents = self.engine.agents
+        by_directory = {agent.directory: agent for agent in agents.values()}
+        journals, own_records, legacy_records = set(), [], []
+        for storage_owner in agents.values():
+            path = storage_owner.log_file.parent / "processes.json"
+            if not path.exists():
+                continue
+            journals.add(storage_owner.path)
+            unattached = []
+            for record in json.loads(path.read_text(encoding="utf-8")):
+                # Older journals also stored descendants, relative to the old root.
+                directory = (Path(record["owner_directory"]).resolve() if "owner_directory" in record else
+                             (storage_owner.directory / record["agent"].lstrip("/")).resolve())
+                owner = by_directory.get(directory)
+                if owner is None:
+                    unattached.append(record)
+                else:
+                    records = own_records if owner is storage_owner else legacy_records
+                    record = {**record, "agent": owner.path}
+                    if "owner_directory" in record:
+                        record["journal"] = storage_owner.path
+                    records.append((record, owner))
+            self.unattached[storage_owner.path] = unattached
+        seen = {(record["pid"], record["created"]) for record in self.running.values()}
+        owners = set()
+        for record, owner in (*own_records, *legacy_records):
+            identity = (record["pid"], record["created"])
+            if identity in seen:
+                continue
+            seen.add(identity)
+            if process_identity(record["pid"], record["created"]):
+                self.running[record["pid"]] = record
+                owners.add(record.get("journal", owner.path))
+                self.monitor(record, None)
+            else:
+                self.queue_exit(owner, record, "disappeared while Praxis2 was offline. Exit status unknown",
+                                self.read_pending_output(record))
+                self.engine.process_update(record, "exited")
+        # Older records move down the tree. Save their destinations before the source.
+        for path in sorted(journals | owners, key=lambda name: (-len(PurePosixPath(name).parts), name)):
+            self.save(agents[path])
+
+    def migrate_retained(self):
+        for record in tuple(self.running.values()):
+            if not record.get("retained"):
+                continue
+            owner = self.engine.agents[record["agent"]]
+            if self.engine.owner_parent(owner) is not None:
+                release = self.handoff(owner, record, None)
+                self.engine.receive(owner, release, None, "process", kind="process", pid=record["pid"])
+            else:
+                record.pop("retained")
+                self.save(owner)
+
+    def start(self, agent, call_id, tools, argv, cwd=".", report_interval_s=None, soft_timeout_s=None, read_only=False,
+              stdin=None, reason="", name=None, output_chars=None):
+        if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
+            raise ToolError("Provide a nonempty argv array of strings.")
+        if read_only:
+            raise ToolError("A read-only process sandbox is unavailable in this deployment.")
+        if stdin is not None and not isinstance(stdin, str):
+            raise ToolError("stdin must be UTF-8 text of at most 128,000 bytes.")
+        input_bytes = stdin.encode("utf-8") if stdin is not None else None
+        if input_bytes is not None and len(input_bytes) > 128_000:
+            raise ToolError("stdin must be UTF-8 text of at most 128,000 bytes.")
+        workdir = tools.resolve(cwd, existing=True)
+        if not workdir.is_dir():
+            raise ToolError("cwd must be a directory.")
+        program = Path(argv[0])
+        launch_argv = argv
+        if not program.is_absolute() and ("/" in argv[0] or "\\" in argv[0]):
+            launch_argv = [str(tools.resolve(str(workdir / program), existing=True)), *argv[1:]]
+        interval = setting("PROCESS_REPORT_INTERVAL_S", 300, int) if report_interval_s is None else report_interval_s
+        deadline = setting("PROCESS_SOFT_TIMEOUT_S", 3600, int) if soft_timeout_s is None else soft_timeout_s
+        if interval < 0 or deadline < 0:
+            raise ToolError("Process interval and timeout must be nonnegative.")
+        if output_chars is not None and (type(output_chars) is not int or output_chars < 0):
+            raise ToolError("Process output_chars must be a nonnegative integer.")
+        executable = re.sub(r"[^\w.-]+", "_", Path(argv[0]).name).strip(".") or "process"
+        date = datetime.now(timezone.utc)
+        logs = agent.log_file.parent / "process" / executable
+        logs.mkdir(parents=True, exist_ok=True)
+        label = re.sub(r"[^\w.-]+", "-", name or "process")[:48].strip(".-") or "process"
+        output = logs / f"run-{label}.txt"
+        windows = os.name == "nt"
+        source = tempfile.TemporaryFile() if input_bytes is not None else nullcontext(subprocess.DEVNULL)
+        with source as input_stream, ExitStack() as log_stack:
+            try:
+                stream = log_stack.enter_context(output.open("xb"))
+            except FileExistsError:
+                stream = log_stack.enter_context(tempfile.NamedTemporaryFile(
+                    dir=logs, prefix=f"run-{label}-", suffix=".txt", delete=False))
+                output = Path(stream.name)
+            if input_bytes is not None:
+                input_stream.write(input_bytes)
+                input_stream.seek(0)
+            try:
+                environment = child_environment()
+                process = subprocess.Popen(launch_argv, cwd=workdir, stdin=input_stream, stdout=stream, stderr=subprocess.STDOUT,
+                                           env=environment, shell=False, start_new_session=not windows,
+                                           creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW)
+                                           if windows else 0)
+            except (OSError, ValueError) as exc:
+                with suppress(OSError):
+                    stream.close()
+                    output.unlink()
+                hint = "Check the installed executable path."
+                if (isinstance(exc, FileNotFoundError) and launch_argv[0] == "python"
+                        and shutil.which("python3", path=os.pathsep.join(os.get_exec_path(environment)))):
+                    hint = "Use 'python3' if the script supports the installed Python 3 interpreter."
+                raise ToolError(f"Cannot start {argv[0]!r} from {str(workdir)!r}. {hint} {exc}") from None
+        try:
+            created = psutil.Process(process.pid).create_time()
+        except psutil.NoSuchProcess:
+            created = date.timestamp()
+        record = {"agent": agent.path, "pid": process.pid, "created": created, "started_at": date.isoformat(),
+                  "argv": argv, "cwd": str(workdir), "output": str(output), "call_id": call_id,
+                  "interval": interval, "deadline": deadline, "cursor": 0, "warned": False, "reason": reason}
+        if name is not None:
+            record.update(name=name, spawn_name=name, spawn_path=cwd, stdin=stdin)
+        if output_chars is not None:
+            record["output_chars"] = output_chars
+        with self.engine.changed:
+            self.running[process.pid] = record
+            try:
+                self.save(agent)
+            except OSError:
+                self.running.pop(process.pid, None)
+                try:
+                    process.kill()
+                except OSError:
+                    pass
+                raise
+            self.engine.process_update(record, "started")
+            self.monitor(record, process)
+        return (f"Started process {name if name is not None else process.pid}. "
+                f"Output: {self.log_label(agent, output)}\n"
+                "The exit notification includes the result.")
+
+    @staticmethod
+    def log_label(agent, output):
+        try:
+            return Path(os.path.relpath(output, agent.directory)).as_posix()
+        except ValueError:
+            return str(output)
+
+    def named(self, agent, name):
+        return next((p for p in self.running.values()
+                     if p["agent"] == agent.path and str(p.get("name", p["pid"])) == name), None)
+
+    @staticmethod
+    def release(record):
+        from .work import RELEASE
+        options = {"name": record.get("spawn_name", record.get("name", str(record["pid"]))),
+                   "argv": record.get("argv"), "path": record.get("spawn_path", record.get("cwd")),
+                   "report_interval_s": record.get("spawn_interval", record.get("interval")),
+                   "soft_timeout_s": record.get("deadline")}
+        if record.get("stdin") is not None:
+            options["stdin"] = record["stdin"]
+        if "output_chars" in record:
+            options["output_chars"] = record["output_chars"]
+        return ("\nStarted with: " + json.dumps(options, ensure_ascii=False)
+                + (f"\nReason: {record['reason']}" if record.get("reason") else "") + "\n" + RELEASE)
+
+    def describe(self, agent, record):
+        view = self.engine.process_view(record)
+        view.pop("agent")
+        view.pop("retained")
+        view["name"] = str(record.get("name", record["pid"]))
+        view["output"] = self.log_label(agent, record["output"])
+        view["report_interval_s"] = record.get("interval")
+        if "output_chars" in record:
+            view["output_chars"] = record["output_chars"]
+        return json.dumps(view, ensure_ascii=False)
+
+    def invoke(self, agent, call_id, tools, *, name, argv=None, path=None, action="spawn", reason="",
+               wait_for_event=False, **options):
+        if action == "resources":
+            if name is not None or argv is not None or path or wait_for_event or options:
+                raise ToolError("Process resources accepts only reason.")
+            memory = psutil.virtual_memory()
+            cpu = psutil.cpu_percent(interval=.1)
+            return (f"Host resources: {memory.available / 2**30:.1f} / {memory.total / 2**30:.1f} GiB RAM available. "
+                    f"CPU {cpu:.0f}% over 100 ms.")
+        if name is not None or action != "status":
+            if not isinstance(name, str) or not name.strip() or len(name) > 160 or "\n" in name or "\r" in name:
+                raise ToolError("Provide a short process name.")
+            name = name.strip()
+        with self.engine.changed:
+            record = self.named(agent, name) if name is not None else None
+            if action == "status":
+                if argv is not None or path or options:
+                    raise ToolError("Process status accepts only name, reason and wait_for_event.")
+                records = self.engine.work.processes(agent) if name is None else [record] if record else []
+                if not records:
+                    if wait_for_event:
+                        if any((exited := pending.get("process_exit_name")) is not None
+                               and (name is None or exited == name) for pending in agent.pending):
+                            return "The process exited during this turn. Its exit result will follow."
+                        raise ToolError("No matching managed process to wait for. Look for its exit event. "
+                                        "If the result is your next step, set wait_for_event=true on the spawn itself.")
+                    return f'No managed process named "{name}".' if name is not None else "No managed processes."
+                return "Managed processes:\n" + "\n".join(self.describe(agent, item) for item in records)
+            if action == "spawn":
+                if record is not None:
+                    raise ToolError(f'A running process named "{name}" already exists here.\n'
+                                    f'Existing record: {self.describe(agent, record)}')
+                return self.start(agent, call_id, tools, argv, cwd=path or ".", name=name, reason=reason, **options)
+            if action not in {"report", "kill", "interrupt", "handoff"}:
+                raise ToolError("Unknown process action.")
+            if argv is not None or (path and action != "handoff") or (options and action != "report"):
+                raise ToolError(f"process action={action} does not accept spawn options.")
+            if record is None or not process_identity(record["pid"], record["created"]):
+                raise ToolError(f'No running process named "{name}" owned by this Agent.')
+            if action == "report":
+                interval = options.get("report_interval_s")
+                if options.keys() != {"report_interval_s"} or type(interval) is not int or interval < 0:
+                    raise ToolError("Process report requires only a name and a nonnegative report_interval_s.")
+                return self.set_report_interval(agent, record, interval)
+            if action == "kill":
+                return self.kill(agent, record["pid"], expected_created=record["created"])
+            if action == "interrupt":
+                if os.name == "nt":
+                    raise ToolError("This Windows process cannot receive a console interrupt. It is still running.")
+                os.killpg(record["pid"], signal.SIGINT)
+                return f'Interrupt requested for "{name}". Its exit will be reported separately.'
+            return self.handoff(agent, record, path)
+
+    def set_report_interval(self, agent, record, interval):
+        previous = record["interval"]
+        if interval != previous:
+            had_spawn_interval = "spawn_interval" in record
+            record.setdefault("spawn_interval", previous)
+            record["interval"] = interval
+            try:
+                self.save(self.engine.agents[record.get("journal", agent.path)])
+            except OSError:
+                record["interval"] = previous
+                if not had_spawn_interval:
+                    record.pop("spawn_interval")
+                raise
+        schedule = f"every {interval}s" if interval else "off"
+        name = record.get("name", record["pid"])
+        return f'Periodic updates for "{name}": {schedule}.'
+
+    def handoff(self, agent, record, path):
+        engine = self.engine
+        target = engine.lookup(engine.resolve_agent_path(agent, path, default_parent=True))
+        if engine.work.retired(target.path) or target.paused:
+            raise ToolError("The recipient must be an available Agent.")
+        if engine.owner_parent(agent) != target.path:
+            if engine.owner_parent(target) != agent.path or not engine.work.active(target.path):
+                raise ToolError("Hand off to your direct parent or an engaged direct child.")
+        before = record.copy()
+        old_name = str(record.get("name", record["pid"]))
+        label = engine.relative_agent_path(target, agent.path)
+        base = f"{label}/{old_name}"
+        name = base
+        suffix = 2
+        while self.named(target, name) is not None:
+            name = f"{base}-{suffix}"
+            suffix += 1
+        transferred = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+        record.update(agent=target.path, name=name, owner_directory=str(target.directory), owned_since=transferred,
+                      journal=record.get("journal", agent.path))
+        record.pop("retained", None)
+        try:
+            self.save(engine.agents[record["journal"]])
+        except OSError:
+            record.clear()
+            record.update(before)
+            raise
+        engine.process_update(before, "exited", at=transferred)
+        engine.process_update(record, "started")
+        engine.receive(target, f'Process "{name}" transferred from {label}. Output: {self.log_label(target, record["output"])}',
+                       "high", "process", kind="process", pid=record["pid"], log_path=record["output"])
+        return f'Handed "{old_name}" to {engine.relative_agent_path(agent, target.path)} as "{name}".' + self.release(before)
+
+    def kill(self, agent, pid, *, expected_created=None):
+        with self.engine.changed:
+            record = self.running.get(pid)
+            if record is None or record["agent"] != agent.path:
+                raise ToolError(f"No running process {pid} owned by this Agent.")
+            if expected_created is not None and record["created"] != expected_created:
+                raise ToolError(f"Process {pid} no longer has the expected identity.")
+            process = process_identity(pid, record["created"])
+            if not process:
+                raise ToolError(f"Process {pid} has already exited.")
+            try:
+                descendants = process.children(recursive=True)
+            except psutil.NoSuchProcess:
+                return f"Process {pid} has exited."
+            except psutil.Error as exc:
+                raise ToolError(f"Cannot inspect descendants of process {pid}: {exc}") from exc
+        errors = []
+        for item in [*reversed(descendants), process]:
+            try:
+                item.kill()
+            except psutil.NoSuchProcess:
+                pass
+            except psutil.Error as exc:
+                errors.append(f"{item.pid}: {exc}")
+        if errors:
+            raise ToolError("Could not stop all processes: " + ", ".join(errors))
+        return f"Stopped process {pid} and its observed descendants."
+
+    def monitor(self, record, process):
+        stack = ExitStack()
+        poll = stack.enter_context(recovered_poll(record)) if process is None else process.poll
+        self.watches[record["pid"]] = (record, poll, stack, time.time())
+        if self.thread is None:
+            self.thread = threading.Thread(target=self.observe, daemon=True, name="praxis2-processes")
+            self.thread.start()
+
+    def output_since(self, record, *, final=True):
+        limit = record.get("output_chars")
+        path = Path(record["output"])
+        if limit == 0 or not path.is_file():
+            return ""
+        chars = max(1, setting("PROCESS_MAX_CHARS", 8000, int) or 8000)
+        if limit is not None:
+            chars = min(chars, limit)
+        lines = max(0, setting("PROCESS_MAX_LINES", 80, int))
+        with path.open("rb") as stream:
+            size = os.fstat(stream.fileno()).st_size
+            start = min(record.get("cursor", 0), size)
+            if not final and size > start:
+                edge = max(start, size - 3)
+                stream.seek(edge)
+                size -= incomplete_utf8_bytes(stream.read(size - edge))
+            stream.seek(start)
+            span = size - start
+            block = chars * 4
+            first_block = stream.read(min(span, block))
+            if span > block:
+                # An artificial byte boundary must not send an otherwise valid UTF-8 line to the native decoder.
+                head = process_text(first_block[:len(first_block) - incomplete_utf8_bytes(first_block)])
+                tail_start = size - block
+                lookbehind = min(3, tail_start - start)
+                stream.seek(tail_start - lookbehind)
+                last_block = stream.read(block + lookbehind)
+                tail = process_text(last_block[lookbehind - incomplete_utf8_bytes(last_block[:lookbehind]):])
+            else:
+                head = tail = process_text(first_block)
+        record["cursor"] = size
+        head = head.strip()
+        if span <= block and len(head) <= chars and (not lines or len(head.splitlines()) <= lines):
+            return head
+        tail = tail.strip()
+        first_chars = max(1, chars // 3)
+        first, last = head[:first_chars], tail[-(chars - first_chars):] if chars > first_chars else ""
+        if lines:
+            first_lines = max(1, lines // 3)
+            last_lines = lines - first_lines
+            first = "\n".join(first.splitlines()[:first_lines])
+            last = "\n".join(last.splitlines()[-last_lines:]) if last_lines else ""
+        return "\n".join(part for part in (first.rstrip(), f"[output truncated; full output: {path}]", last.lstrip())
+                         if part)
+
+    def read_pending_output(self, record, *, final=True):
+        try:
+            return self.output_since(record, final=final)
+        except OSError as exc:
+            return f"Unable to read process output: {exc}"
+
+    def queue_exit(self, owner, record, status, output):
+        work = self.engine.work
+        pid = record["pid"]
+        event_id = f"process-exit:{pid}:{record['created']}"
+        if event_id in owner.work_receipts or any(event["id"] == event_id for event in work.outbox):
+            return False
+        name = record.get("name", pid)
+        content = f"Process {name} {status}. Output: {self.log_label(owner, record['output'])}"
+        if output:
+            content += f"\n{output}"
+        work.emit(owner.path, content + self.release(record), "process", "process", event_id=event_id,
+                  call_id=record["call_id"], pid=pid, log_path=record["output"], process_exit_name=name,
+                  process_release_start=len(content))
+        work.save(())
+        return True
+
+    def observe(self):
+        retrying = set()
+        try:
+            while not self.engine.stop_event.wait(.25):
+                with self.engine.changed:
+                    watches = tuple(self.watches.values())
+                for record, poll, stack, last in watches:
+                    pid = record["pid"]
+                    try:
+                        result = self.observe_once(record, poll, last)
+                    except OSError:
+                        if pid not in retrying:
+                            LOG.exception("Could not record an update for process %s. Will retry.", pid)
+                            retrying.add(pid)
+                        continue
+                    retrying.discard(pid)
+                    if result is None:
+                        with self.engine.changed:
+                            self.watches.pop(pid, None)
+                        stack.close()
+                    elif result != last:
+                        with self.engine.changed:
+                            self.watches[pid] = (record, poll, stack, result)
+        finally:
+            with self.engine.changed:
+                for _, _, stack, _ in self.watches.values():
+                    stack.close()
+                self.watches.clear()
+
+    @staticmethod
+    def notice_due(record, now, last):
+        if (not record.get("retained") and not record["warned"] and record["deadline"]
+                and now >= record["created"] + record["deadline"]):
+            return "timeout"
+        if record["interval"] and now >= last + record["interval"]:
+            return "progress"
+        return None
+
+    def observe_once(self, record, poll, last):
+        pid = record["pid"]
+        code = poll() if poll is not None else None
+        ended = code is not None if poll is not None else process_identity(pid, record["created"]) is None
+        now = time.time()
+        if not ended and self.notice_due(record, now, last) is None:
+            return last
+        with self.engine.changed:
+            if self.engine.stop_event.is_set() or self.running.get(pid) is not record:
+                return None
+            # Advance the real cursor only if the output still belongs to a deliverable notice.
+            preview = record.copy()
+        if code == 0 and preview.get("output_chars") is None:
+            preview["output_chars"] = max(0, setting("PROCESS_SUCCESS_MAX_CHARS", 2000, int))
+        output = self.read_pending_output(preview, final=ended)
+        with self.engine.changed:
+            if self.engine.stop_event.is_set() or self.running.get(pid) is not record:
+                return None
+            notice = "exit" if ended else self.notice_due(record, now, last)
+            if notice is None:
+                return last
+            owner = self.engine.agents[record["agent"]]
+            journal = self.engine.agents[record.get("journal", owner.path)]
+            if ended:
+                status = f"exited with code {code}" if code is not None else "exited; code unknown after recovery"
+                if self.queue_exit(owner, record, status, output):
+                    self.engine.process_update(record, "exited")
+                self.running.pop(pid, None)
+                try:
+                    self.save(journal)
+                except OSError:
+                    self.running[pid] = record
+                    raise
+                self.engine.work.deliver()
+                return None
+            before = record.copy()
+            if "cursor" in preview:
+                record["cursor"] = preview["cursor"]
+            if notice == "progress" and not output:
+                return now
+            if notice == "timeout":
+                record["warned"] = True
+                status = f"is still running after {record['deadline']} seconds"
+            else:
+                status = "is still running"
+            try:
+                self.save(journal)
+            except OSError:
+                record.clear()
+                record.update(before)
+                raise
+            name = record.get("name", pid)
+            self.engine.receive(owner, f"Process {name} {status}. Output: {self.log_label(owner, record['output'])}"
+                                + (f"\n{output}" if output else ""),
+                                "high" if notice == "timeout" else "low", "process",
+                                call_id=record["call_id"], kind="process", pid=pid, log_path=record["output"])
+        return now

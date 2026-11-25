@@ -1,0 +1,75 @@
+# 模型服务、额度与轨迹
+
+Praxis2 在同一项目里可以换模型和账号。先选足以完成当前工作的模型，再用订阅额度、等待时间和已知成本决定怎么继续。工作目标、已完成的动作和可用证据随轨迹保留。
+
+当前自动模式支持 ChatGPT Responses、火山 Coding Plan 账号池和可选本地 Chat Completions。DeepSeek 官方 API 可手动固定。项目选择、账号冷却、额度观测跨进程保留，跨协议从同一公开工具轨迹继续。ChatGPT 自动模式默认 `high`，单线路默认 `low`，两者默认原生重放。OpenAI 公开接口返回的请求速率计数与订阅余量分别记录。订阅百分比来自经确认的订阅窗口，当前缺少可用的 ChatGPT 自助授权数值接口，自动模式默认要求有效的 ChatGPT 周额度。本地额度数据源和策略开关见运行手册。 [运行手册](OPERATIONS.zh.md)
+
+## 服务与路由
+
+一条可用线路绑定账号、端点、协议、模型与推理档位。配置接受服务声明支持的任意档位，适配器负责映射和校验。切换时使用目标线路的配置，档位名相同也可能表示不同的计算预算。自部署服务按协议和实测能力接入，额度可以来自本机调度器，也可以显示未知。
+
+| 初始优先级 | 线路 | 策略 |
+| --- | --- | --- |
+| 1 | ChatGPT 订阅，`gpt-6.2-sol:high` | 首选 Responses。已知适用窗口任一达到 85% 已用，就让自动运行离开该账号，给操作者留约 15%。 |
+| 2 | 火山方舟 Coding Plan，`deepseek-v4.1-flash-economy:high` | 依次使用显式配置的订阅账号。模型 ID 已见于方舟文档，`high` 的参数映射、工具轮次和额度读取仍需按协议实测。 |
+| 手动 | DeepSeek 官方 API | 保留余额查询和直接使用入口，按量费用由选择它的人承担。 |
+| 可配置 | 其他订阅、API 或本地服务 | 提供可用能力、额度来源和排序；付费线路须显式加入自动池。 |
+
+自动模式以项目为单位在可用线路中按优先级选择，随后沿用当前订阅账号，直到额度、故障或本轮必需能力使它失去资格。高优先级恢复后进入候选池，健康的当前订阅继续使用。在线路间切换和手动选择都发生在请求边界；已经发出的模型请求和已经执行的工具按原线路结算。手动选择可以固定线路或恢复自动模式，状态中始终能看到有效选择及原因。
+
+限额按共享的账号与订阅额度归集，避免多个项目或模型把同一个用量窗口重复算成余额。远端数据可读时显示剩余百分比或次数、窗口、重置时间和更新时间，并在调度层统筹并发请求。每次发出请求时检查最新可用证据，订阅同时在其他客户端消耗时只能尽力守住预留。无法读取、已过期或模型归属未知时明确显示状态；本地估算单列，不能用于宣称 15% 已保留。需要严格预留时，额度无法核实的账号等待下一次有效观测或走其他线路。ChatGPT 用量页和方舟控制台已知可供人工查看，自动读取需要已获授权且可验证的接口。 [ChatGPT 用量页](https://chatgpt.com/settings/usage) · [方舟 Coding Plan 常见问题](https://docs.volcengine.com/docs/ark/coding-plan-personal-faq?lang=zh)
+
+请求失败时按端点文档、错误体和响应头判断。用量耗尽、并发限制、临时过载、账号授权失效、模型能力不符和请求本身有误各自处理。HTTP 422 的具体含义由服务决定。可恢复或线路特有的故障可以切换；同一个错误请求在所有线路上原样重试会浪费额度，应先修复它。全部线路暂不可用时，保存待完成的工作和每条线路的下次探测时间，到期自动继续。优先遵守服务的重试或重置信号，其他临时错误用带抖动的指数退避，间隔增长到合理上限，恢复探测持续进行。配置或授权失效的线路在状态变化后重新核验。重启恢复等待状态；操作者明确暂停时停止发出请求。
+
+共享账号离开冷却时只开放一次探测。其他项目可以用下一条合格线路，或等探测完成再试。探测的占用有过期时间，进程意外退出后可以重新接管。普通可用线路仍允许并行工作。
+
+## 额度来源
+
+工作台按已配置的订阅窗口显示读数和缺测状态。ChatGPT 自动模式默认需要有效周窗口。火山开启严格模式时需要有效的 5 小时、周和月三个窗口，只读到部分窗口时仍可查看已知值。
+
+火山 Coding Plan 的推理拒绝若明确给出已耗尽的窗口及重置时间，Praxis2 会记录该窗口余量为 0%，自动调度等到重置后再尝试该账号。即使这条观测已过常规新鲜期，已知的耗尽状态仍持续到重置时间。重置时间到达只允许重新探测，新的余量需重新读取。
+
+- **ChatGPT**。在「设置 → 用量」查看共享周额度，并可为 Praxis 或 Praxis2 设置每周应用上限。应用上限只约束该应用本身的用量。其他客户端也可消耗共享额度。Praxis2 的 15% 预留由本地路由按有效周余额执行。Codex App Server 的 `account/rateLimits/read` 提供额度窗口及重置时间，可作为本地采集来源。接入前须验证采集会话与推理线路属于同一账号、工作区和适用额度。本机 Codex App Server 已实测能读出一个 10080 分钟的周窗口。Praxis2 当前直接用 Sign in with ChatGPT OAuth 调 Responses，两份授权尚未核实对应同一额度池，因此没有把 Codex 的读数写入 Praxis2 路由。 [应用额度](https://learn.chatgpt.com/docs/sign-in-with-chatgpt) · [Codex 额度接口](https://learn.chatgpt.com/docs/app-server#6-rate-limits-chatgpt)
+- **火山 Coding Plan**。每个账号分别查看 5 小时、周和月窗口，任一窗口耗尽即影响该账号的请求资格。官方个人版流程用 `arkcli auth login` 登录账号，再用 `arkcli usage plan --product coding-plan` 查询套餐快照。绑定采集器时需核对每个查询会话对应的推理账号。Pi 文件中的推理 Key 已用于调用，本机用 Ark CLI 1.0.65 实测，当前没有套餐查询登录。各 Pi 推理 Key 分别通过 `ARK_API_KEY` 传入时，套餐查询仍返回未配置。各账号仍需绑定可验证的套餐查询会话。 [个人版 CLI 登录](https://console.volcengine.com/ark/region%3Acn-beijing/docs/coding-plan-personal-ark-cli) · [方舟用量 CLI](https://docs.volcengine.com/docs/ark/usage-and-diagnostics?lang=zh) · [个人版额度窗口](https://console.volcengine.com/ark/region%3Acn-beijing/docs/coding-plan-personal-faq)
+- **DeepSeek 官方按量**。用 `GET /user/balance` 查各币种余额及可用状态。单线路与自动模式里的手动线路列表均显示余额。查询失败时标出上次读数。首次查询失败时区分缺少官方凭据、授权被拒和其他查询失败。余额查询不改变自动选路资格。 [DeepSeek 余额接口](https://api-docs.deepseek.com/api/get-user-balance/)
+
+本机现有 Codex 和 Praxis2 的登录声明中，邮箱一致，OAuth subject 不同，且缺少可直接比对的工作区或额度池标识。两条线路是否共享这份周额度仍待验证。
+
+## 协议与能力
+
+- ChatGPT 走已授权的 Sign in with ChatGPT 注册与 Responses。已有注册能覆盖 Praxis2 时可以沿用。将模型、工具、注册范围和配额能力作为配置和实测事实。无状态重放用返回的 `reasoning.encrypted_content` 和原生输出项。 [Sign in with ChatGPT 预览限制](https://developers.openai.com/siwc/token-sharing-open-source/preview-limitations) · [OpenAI 推理指南](https://developers.openai.com/api/docs/guides/reasoning)
+- 火山 Coding Plan 提供 Anthropic 和 OpenAI 兼容入口。OpenAI 兼容入口已验证 Flash Economy 普通回答和两请求工具闭环。端点接受 `reasoning_effort=high`，第二次请求省略历史思考也能完成。Vibe 根轨迹实测三个账号都完成了 high 档请求。已知超额响应提供窗口与重置时间时用于退避。日常剩余百分比仍需要独立额度来源。档位实际计算预算和 Responses 支持仍待验证。 [Anthropic 兼容入口](https://ark.cn-beijing.volces.com/api/coding) · [OpenAI 兼容入口](https://ark.cn-beijing.volces.com/api/coding/v3) · [方舟接入指南](https://docs.volcengine.com/docs/ark/coding-plan-personal-get-started?lang=zh) · [方舟错误码](https://console.volcengine.com/ark/region:cn-beijing/docs/error-codes)
+- DeepSeek 官方支持 Chat Completions、Anthropic Messages 和一部分 Responses。官方 Responses 文档目前把原生 `web_search` 限定在 `deepseek-v4-pro`；模型通过受支持的服务端搜索或抓取只计模型 token。客户端直接调用搜索 API 有单独价格。火山线路的能力和计价独立验证。服务端工具输出带来源进入轨迹，相同调用不会再由本地工具执行。 [DeepSeek Responses](https://api-docs.deepseek.com/zh-cn/guides/responses_api/) · [DeepSeek 搜索](https://api-docs.deepseek.com/zh-cn/guides/search/)
+- DeepSeek 或兼容模型适合把后续工作需要的结论、约束和证据写进简洁正文。协议允许时省略历史思考，兼容端点要求字段且已验证接受空值时传空。DeepSeek 官方 Chat Completions 在请求带 `tools` 时要求带回此前回合的完整思考，即使某回合没有调用工具。该线路按协议保留必要的原生内容，或者换用满足任务和成本要求的模式。 [DeepSeek 思考模式](https://api-docs.deepseek.com/zh-cn/guides/thinking_mode/) · [DeepSeek Anthropic 兼容说明](https://api-docs.deepseek.com/zh-cn/guides/anthropic_api/)
+
+## 同一轨迹如何重放
+
+沿用一份事件轨迹。事件记录实际到达次序、模型看到的输入截止位置、公开正文、图片、工具调用和结果。推理附件按类型区分明文、加密载荷和服务确实提供的摘要，并分别标明可见范围与重放作用域。正文中的决定和证据可跨线路恢复，私有附件只交给兼容的原线路。Praxis1 的 `praxis/chatml.py` 可以参考输入截止位置和异步事件折叠，Praxis2 保留现有执行模型。
+
+适配器从同一个历史边界构造 Responses item、Chat Completions message 或 Anthropic content block，保持实际输入顺序、调用 ID、参数、并行结果及图片关联。流式片段可以展示进度。完整且校验通过的调用先写入轨迹再执行，工具结果先持久化再进入下一次模型请求。断流留下的半截调用不能执行；执行结果未知时根据持久化回执和工具的幂等性恢复。请求过程中到达的新消息留给后续输入，不能插入模型已经看到的前缀。
+
+Responses 匹配已验证的端点、模型和授权作用域，检查精确的输入前缀及公开输出投影后，再回放原生项的顺序、调用 ID、参数原串和加密思考。重放结构被明确拒绝时可从可移植历史重建一次，保留失败请求记录。切换线路或整理上下文时使用相应的新前缀；原生签名和密文只用于其支持的边界。旧记录继续可读，不能识别的旧附件仍留在原轨迹，靠已保存的公开内容继续。 [OpenAI 前缀与重放](https://developers.openai.com/api/docs/guides/keep-prefix-unchanged)
+
+## 账目、凭据与验证
+
+每次尝试关联线路、模型、档位和触发原因，记录延迟、上游返回的输入／缓存／输出及推理 token，以及可知的费用和订阅扣量。失败、重试、切换导致的冷前缀也纳入比较；上游没有提供的数据明确为未知。界面汇总所有已配置线路和用量状态，调试记录可顺着请求找到重放命中、回退或等待的证据。
+
+账号凭据从本机已授权来源读取。火山可通过 `~/.pi/agent/auth.json` 解析显式选择的账号；令牌、刷新令牌和原始响应头不进入轨迹、日志或 Git。使用账号标签与脱敏的请求标识诊断问题，原生推理附件按私有项目数据处理。
+
+用确定性样例覆盖跨协议切换、并行工具与图片、断流、旧记录、额度预留和重启续等。隔离工作区已通过自动入口收到 ChatGPT `gpt-6.2-sol:high` 订阅回执，方舟端点通过了单账号工具闭环。实跑时比较同一垂直切片是否完成以及验收质量，再比较总 token、实际用量、重试和等待。复杂项目的长期记录用于判断使用哪条线路更划算。
+
+2026-11-25 的 Vibe 首轮在 ChatGPT 传输失败后自动切到火山 Flash Economy，写入一条工具回执。成功请求有 44,400 个输入 token，缓存命中为 0。这是对现有长轨迹接续的实测，也是继续排查切换时首次请求成本的对照。可用工作区根轨迹的 04:45:14 UTC 用量回执复核。
+
+同一条火山线路的随后两轮分别命中 44,288/45,159 和 45,056/45,760 个输入 token（约 98%）。接续成本应分别核对首次冷前缀和留在线路后的热前缀。两轮回执同时确认了项目继续执行，不能由首轮零命中推断持续零命中。
+
+同日数学项目的火山回合耗尽 8,192 个输出 token。该端点在省略 effort 的恢复请求中仍默认开启思考，又耗尽了输出。现在短重试显式关闭思考。独立实测短请求返回 7 个输出 token，其中推理为 0。项目级恢复仍以接续后的工具或正文回执为准。 [方舟深度思考](https://docs.volcengine.com/docs/ark/deep-thinking?lang=en)
+
+同日上午根目录及其直接子目录的首批 355 条带火山线路的用量回执覆盖 11 个目录。供应商报告约 1,633 万输入 token、1,534 万缓存命中（约 94%），以及约 41.2 万输出 token，其中约 31.1 万为推理。9 条失败都在第一账号，用尽 8,192 个输出 token 且全部用于推理。该样本用于定位重试与输出预算的压力，包含修复上线前后的回执；它不衡量订阅扣量、未上报的失败用量或交付质量。
+
+修复上线后，`agentworld` 和 `fat_kakeya_needle` 分别在 05:12:23 和 05:13:17 UTC 遇到新的 8,192-token 输出上限。随后分别在约 9 秒和 4 秒内写入短重试用量和工具回执。两次输出为 212 和 106 token，推理均为 0。恢复已在真实项目验证，常规 `high` 回合仍可能耗尽预算。
+
+06:41 UTC 自动池进入全部退避状态，后备账号可用后自行恢复。06:49 UTC 更新加入共享冷却探测，保留旧工作和受管进程。更新后的实跑又观察到第三火山账号成功回合以及明确的 `429 AccountQuotaExceeded` 回执。按量 DeepSeek 未参与自动恢复。这些回执用于区分账号限制与实际线路恢复，不能推算未知订阅余额。
+
+07:15 UTC，ChatGPT 在仅对认证和 Responses 启用宿主回环代理后恢复。接下来的约一分钟内，根目录和 12 个项目目录共记录 15 条含原生项的成功回执，均无需回退投影。这验证了恢复后跨多个在途项目继续工具回合。额度百分比仍缺测，成功回执仅表示对应请求获得服务。
+
+10:50:48 UTC，Vibe 更新 Praxis2 后继续用原生重放。恢复后的根目录抽检有 18 条记录原生重放的请求，17 条携带原生项，未记录重试或投影回退。计数限于这个时间窗口与根目录轨迹，不能据此推断所有项目的重放结果。

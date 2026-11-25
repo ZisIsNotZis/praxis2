@@ -1,0 +1,108 @@
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from unittest import TestCase
+from unittest.mock import patch
+
+from praxis2.__main__ import main
+from praxis2.model import CredentialsUnavailable
+from praxis2.provider_config import VOLCENGINE_CODING_URL, provider_routes
+from praxis2.routing import QuotaWindow, Router
+
+
+class ProviderConfigTest(TestCase):
+    def setUp(self):
+        directory = self.enterContext(TemporaryDirectory())
+        self.auth = Path(directory) / "auth.json"
+        self.env = {"PRAXIS2_PI_AUTH_FILE": str(self.auth)}
+        self.set_entries({
+            "volcengine10": {"key": "fixture-ten"},
+            "volcengine4": {"key": ["unusable"]},
+            "volcengine2": {"key": "fixture-two"},
+            "volcengine": {"key": "fixture-one", "type": "api_key"},
+            "unrelated": {"key": "fixture-unrelated"},
+        })
+
+    def set_entries(self, entries):
+        self.auth.write_text(json.dumps(entries), encoding="utf-8")
+
+    def test_auto_discovers_eligible_accounts_in_numeric_order(self):
+        with patch.dict("os.environ", self.env, clear=True):
+            routes = provider_routes()
+        self.assertEqual([r.priority for r in routes], list(range(5)))
+        self.assertEqual([r.account for r in routes[1:-1]], ["volcengine", "volcengine2", "volcengine10"])
+        self.assertEqual(routes[0].model.effort, "high")
+        self.assertEqual(routes[0].reserve, 15)
+        self.assertEqual(routes[1].model.url, VOLCENGINE_CODING_URL)
+        self.assertTrue(all(r.automatic for r in routes[:-1]))
+        self.assertEqual(routes[-1].label, "DeepSeek")
+        self.assertFalse(routes[-1].automatic)
+        self.assertEqual([r.label for r in routes if r.require_quota], ["ChatGPT"])
+
+    def test_chatgpt_strict_quota_allows_coding_plan_fallback(self):
+        with patch.dict("os.environ", self.env, clear=True):
+            routes = provider_routes()
+        self.assertEqual([r.label for r in routes if r.require_quota], ["ChatGPT"])
+        router = Router(self.auth.with_name("routes.json"), routes, clock=lambda: 100)
+        fallback = "Volcengine (volcengine)"
+        self.assertEqual(router.select("/missing").route.label, fallback)
+        router.observe("ChatGPT", [QuotaWindow(16, 200, name="weekly")])
+        self.assertEqual(router.select("/available").route.label, "ChatGPT")
+        router.observe("ChatGPT", [QuotaWindow(15, 200, name="weekly")])
+        self.assertEqual(router.select("/available").route.label, fallback)
+
+    def test_route_commands_send_project_in_the_query_or_body(self):
+        cases = [
+            ([], {"params": {"path": "game"}}),
+            (["--pin", "ChatGPT"], {"body": {"path": "game", "route": "ChatGPT"}}),
+            (["--auto"], {"body": {"path": "game", "route": None}}),
+        ]
+        for flags, request in cases:
+            with self.subTest(flags=flags), patch("sys.argv", [
+                "praxis2", "--port", "8080", "routes", "--path", "game", *flags,
+            ]), patch("praxis2.__main__.client", return_value={}) as client, patch("builtins.print"):
+                main()
+                client.assert_called_once_with(8080, "routes", **request)
+
+    def test_explicit_order_preserves_preference_and_credentials_reload(self):
+        env = {**self.env, "PRAXIS2_MODEL_API_KEY": "fixture-other", "PRAXIS2_AUTO_REQUIRE_QUOTA": "1"}
+        with patch.dict("os.environ", env, clear=True):
+            routes = provider_routes(pi_auth_entries=("volcengine10", "volcengine2"))
+            self.assertTrue(all(r.require_quota for r in routes[:-1]))
+            self.assertEqual(routes[1].model.key(), "fixture-ten")
+            self.set_entries({"volcengine10": {"key": "fixture-rotated"}})
+            self.assertEqual(routes[1].model.key(), "fixture-rotated")
+            with self.assertRaises(CredentialsUnavailable):
+                routes[2].model.key()
+
+    def test_auto_can_start_without_pi_credentials(self):
+        self.auth.unlink()
+        with patch.dict("os.environ", self.env, clear=True):
+            routes = provider_routes()
+        self.assertEqual(len(routes), 2)
+        self.assertEqual(routes[0].label, "ChatGPT")
+
+    def test_local_fallback_requires_opt_in_and_loopback(self):
+        env = {**self.env, "PRAXIS2_LOCAL_BASE_URL": "http://127.0.0.1:8000/v1",
+               "PRAXIS2_LOCAL_MODEL_ID": "fixture-local"}
+        with patch.dict("os.environ", env, clear=True):
+            self.assertNotEqual(provider_routes()[-1].label, "Local")
+        with patch.dict("os.environ", {**env, "PRAXIS2_AUTO_LOCAL": "1"}, clear=True):
+            routes = provider_routes()
+            self.assertEqual(routes[-2].label, "Local")
+            self.assertEqual(routes[-2].priority, len(routes) - 2)
+            self.assertFalse(routes[-2].model.key())
+        with patch.dict("os.environ", {**env, "PRAXIS2_AUTO_LOCAL": "1",
+                                       "PRAXIS2_LOCAL_BASE_URL": "https://remote.fixture"}, clear=True):
+            with self.assertRaisesRegex(ValueError, "loopback"):
+                provider_routes()
+
+    def test_manual_modes_select_single_route(self):
+        with patch.dict("os.environ", self.env, clear=True):
+            (deepseek,) = provider_routes("deepseek")
+            (volcengine,) = provider_routes("volcengine", pi_auth_entries=("volcengine2",))
+            (chatgpt,) = provider_routes("chatgpt", effort="medium")
+            self.assertTrue(deepseek.model.official)
+            self.assertEqual(volcengine.model.key(), "fixture-two")
+            self.assertEqual(chatgpt.model.effort, "medium")
+            self.assertFalse(any(r.automatic for r in (deepseek, volcengine, chatgpt)))

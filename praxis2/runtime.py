@@ -1,0 +1,2745 @@
+"""One serial loop and one append-only trajectory for each path."""
+
+from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
+from hashlib import sha256
+from itertools import chain
+import json
+import logging
+import os
+from pathlib import Path
+import posixpath
+import random
+import re
+from reprlib import Repr
+import threading
+import time
+from copy import deepcopy
+from urllib.error import HTTPError
+
+from .metrics import Activity, TimeIndex, UsageIndex, milliseconds
+from .model import (RESPONSES_REPLAY, ConcurrencyLimit, CredentialsUnavailable, InsufficientBalance,
+                    Model, ModelError, ModelTransportError, context_parts, setting)
+from .processes import Processes
+from .routed_model import REASONING_ROUTE, RoutedModel, RoutesWaiting
+from .tools import (REASONED_TOOLS, REASON_LIMIT, SPECS, Assignment, ToolError, ToolResult, WorkspaceTools,
+                    check_tool_arguments, checkpoint_text, default_process_action, limit_text, write_atomic)
+from .trajectory import TURN_BOUNDARIES, Trajectory
+from .work import COMMANDS, DIRECTORY_CHECK_S, RELEASE, Work, display_time, task_text, timer_started_at
+
+
+LOG = logging.getLogger(__name__)
+ROOT = Path(__file__).resolve().parent.parent
+MODEL_FIELDS = {"role", "content", "tool_calls", "tool_call_id", "reasoning_content"}
+METHODS = {spec["function"]["name"]: spec["function"]["parameters"]["properties"] for spec in SPECS}
+INSPECTION_METHODS = {"tree", "read", "grep", "history", "skill", "git"}
+INSPECTION_SPECS = [tool for tool in SPECS if tool["function"]["name"] in INSPECTION_METHODS]
+READ_ONLY_METHODS = INSPECTION_METHODS | {"git_status", "git_diff", "git_show", "git_blame"}
+BALANCE_RESERVE_POLL_S = 30
+BALANCE_RETRY_S = 60
+CREDENTIALS_RECHECK_S = 3
+CONCURRENCY_RECOVERY_S = 120
+REFERENCE_MIN_CHARS = 256
+REPLY_RETRY_EVENTS = frozenset({"empty_reply", "output_limit"})
+RECOVERY_VALUE = Repr()
+RECOVERY_VALUE.maxstring = 160
+RECOVERY_VALUE.maxlist = 4
+
+
+def tool_changes_workspace(name, args):
+    if not isinstance(args, dict) or name not in METHODS:
+        return False
+    if name == "process":
+        return default_process_action(args.get("action"), args.get("argv")) not in ("status", "resources")
+    if name == "tasks":
+        return args.get("tasks") != []
+    return name not in READ_ONLY_METHODS
+
+
+def timestamp():
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+def row(role, content, **meta):
+    return {"role": role, "content": content, "time": timestamp(), **meta}
+
+
+def directory_key(root, directory):
+    relative = directory.relative_to(root).as_posix()
+    return "/" if relative == "." else "/" + relative
+
+
+def acquire_lock(path):
+    stream = path.open("a+b")
+    stream.seek(0)
+    try:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        stream.close()
+        raise RuntimeError(f"Praxis2 lock is already held: {path}") from None
+    return stream
+
+
+def readable_args(call):
+    function = call.get("function") or {}
+    return f"{function.get('name', '?')}({function.get('arguments', '{}')})"
+
+
+def recovery_call(name, args):
+    parameters = ", ".join(f"{key}={RECOVERY_VALUE.repr(value)}"
+                           for key, value in args.items() if key != "reason")
+    return limit_text(f"{name}({parameters})", 0, 500, hint="Check the affected paths and operations.")
+
+
+def unique_tool_fields(pairs):
+    fields = {}
+    for key, value in pairs:
+        if key in fields:
+            raise ToolError(f"Duplicate JSON field {json.dumps(key, ensure_ascii=False)}. Supply it once.")
+        fields[key] = value
+    return fields
+
+
+@dataclass
+class Agent:
+    path: str
+    directory: Path
+    parent: str | None
+    rows: Trajectory = field(init=False)
+    pending: list = field(default_factory=list)
+    due: float | None = None
+    grace_due: float | None = None
+    grace_started_ms: int | None = None
+    queued_started_ms: int | None = None
+    storage_retry_at: float = 0.0
+    active: bool = False
+    turn_started_ms: int | None = None
+    paused: bool = False
+    requires_tool_review: bool = False
+    summary: str | None = None
+    summary_version: int | None = None
+    summary_time: str | None = None
+    binding_index: int | None = None
+    last_assistant: dict | None = None
+    inspect_assignment: bool = False
+    assignment_index: int = -1
+    parent_rung: bool = False
+    parent_rung_at_compact: bool = False
+    usage: dict | None = None
+    last_request: list | None = None
+    input_through: int = 0
+    last_turn_row: int | None = None
+    faults: int = 0
+    transport_faults: int = 0
+    transport_retry_at: float = 0.0
+    short_retry: bool = False
+    forced: str | None = None
+    stop_confirmation: str | None = None
+    confirmation_row: int | None = None
+    superseded_confirmations: set[int] = field(default_factory=set)
+    work_receipts: set = field(default_factory=set)
+    task_rows: dict[int, int] = field(default_factory=dict)
+    supervisor_task_ids: set[int] = field(default_factory=set)
+    memory_release_version: int = 0
+    context_bands: set = field(default_factory=set)
+    skills: dict = field(default_factory=dict)
+    skill_descriptions: str = ""
+    loaded_skills: set = field(default_factory=set)
+    instruction_sources: list = field(default_factory=list)
+    process_logs: set = field(default_factory=set)
+    last_running_log_read: tuple | None = None
+    feedback: list = field(default_factory=list)
+    known_visible: set = field(default_factory=set)
+    memory_updates: list = field(default_factory=list)
+    update_boundaries: set = field(default_factory=set)
+    activity: Activity = field(default_factory=Activity)
+    usage_index: UsageIndex = field(default_factory=UsageIndex)
+    work_index: TimeIndex = field(default_factory=TimeIndex)
+    active_index: TimeIndex = field(default_factory=TimeIndex)
+
+    def __post_init__(self):
+        self.rows = Trajectory(self.log_file)
+
+    @property
+    def log_file(self):
+        return self.directory / ".praxis2" / "trajectory.jsonl"
+
+    @property
+    def wake_at(self):
+        deadline = self.grace_due if self.grace_due is not None else self.due
+        return None if deadline is None else max(deadline, self.storage_retry_at, self.transport_retry_at)
+
+    def is_parent_ring(self, entry):
+        return (self.parent is not None and entry["role"] == "tool" and entry.get("name") == "ring"
+                and entry["content"] == f"Wake scheduled for {self.parent}.")
+
+    def index_row(self, index, entry):
+        self.activity.record(self.path, entry)
+        kind = entry.get("kind")
+        if kind == "context_binding":
+            self.binding_index = index
+        if snapshot := entry.get("snapshot"):
+            self.known_visible = {member["path"] for member in snapshot.get("agents", [])}
+        if kind == "visibility":
+            self.known_visible = set(entry["visible_paths"])
+        if "work_id" in entry:
+            self.work_receipts.add(entry["work_id"])
+        if kind in {"input", "task_assignment"} and type(task_id := entry.get("task_id")) is int:
+            self.task_rows[task_id] = index
+            if kind == "input" and entry.get("source") == "supervisor":
+                self.supervisor_task_ids.add(task_id)
+        elif kind == "task_delivery":
+            for task_id in entry.get("task_ids", ()):
+                self.task_rows[task_id] = index
+        if kind in TURN_BOUNDARIES:
+            self.last_turn_row = index
+            if kind != "tools_started":
+                through = entry.get("input_through", (entry.get("usage") or {}).get("input_through"))
+                if type(through) is int:
+                    self.input_through = through
+                    self.update_boundaries.add(through)
+                    if kind == "usage" and self.confirmation_row is not None and self.confirmation_row < through:
+                        self.confirmation_row = None
+        if entry.get("priority") == "high":
+            self.update_boundaries.add(index + 1)
+        if kind == "memory" and not entry.get("covered_by_compact"):
+            self.memory_updates.append((index, entry.get("source")))
+        if kind == "work_confirm":
+            self.confirmation_row = index
+        elif kind == "work_confirmation_invalid":
+            if (self.confirmation_row is not None
+                    and self.confirmation_row >= entry.get("confirmation_input_through", index)):
+                self.superseded_confirmations.add(self.confirmation_row)
+            self.confirmation_row = None
+        if kind in {"input", "task_assignment"} or (kind == "ring" and entry.get("source") == self.parent):
+            self.inspect_assignment = entry.get("inspect", False)
+            self.assignment_index = index
+            self.parent_rung = False
+        if entry["role"] == "compact":
+            self.summary, self.summary_version = entry["content"], index + 1
+            self.summary_time = entry["time"]
+            self.memory_updates.clear()
+            self.update_boundaries.clear()
+            self.confirmation_row = None
+            self.superseded_confirmations.clear()
+            if entry.get("released_memories"):
+                self.memory_release_version = index + 1
+            self.parent_rung_at_compact = self.parent_rung
+            self.context_bands.clear()
+            self.loaded_skills.clear()
+        elif kind in {"context_focused", "context_economic", "context_degrade", "context_soft", "context_hard", "context_target"}:
+            self.context_bands.add(kind)
+        if self.is_parent_ring(entry) or (self.parent is not None and kind == "dispatch"
+                and entry.get("source") == "supervisor"
+                and f"Wake scheduled for {self.parent}." in entry["content"].splitlines()):
+            self.parent_rung = True
+        if entry["role"] == "assistant" and isinstance(entry.get("content"), str) and entry["content"].strip():
+            self.last_assistant = entry
+        skill = entry.get("loaded_skill")
+        if (entry["role"] == "tool" and entry.get("name") == "skill"
+                and isinstance(content := entry.get("content"), str)):
+            if content.rsplit("\n", 1)[-1].startswith("[truncated by character budget."):
+                skill = None
+            elif not skill:
+                # Older successful receipts stored the name only in their first line.
+                match = re.match(r"Loaded skill: ([a-zA-Z0-9_][a-zA-Z0-9_-]*) \(", content)
+                skill = match[1] if match else None
+        if skill:
+            self.loaded_skills.add(skill)
+        if log := entry.get("log_path"):
+            self.process_logs.add(Path(log))
+        if feedback := entry.get("feedback"):
+            self.feedback.append((index, {**feedback, "time": entry["time"]}))
+
+    def superseded_updates(self, start):
+        if len(self.memory_updates) < 2:
+            return set()
+        # A later update cannot suppress a version already sent to the model.
+        boundaries = sorted(self.update_boundaries)
+        latest = {}
+        skipped = set()
+        for index, source in self.memory_updates:
+            if index >= start:
+                key = (source, bisect_right(boundaries, index))
+                if key in latest:
+                    skipped.add(latest[key])
+                latest[key] = index
+        return skipped
+
+    def resume(self):
+        self.paused = False
+        self.requires_tool_review = False
+        self.faults = 0
+        self.short_retry = False
+
+    def is_process_log(self, path):
+        internal = self.log_file.parent
+        if not path.is_relative_to(internal) or path.suffix != ".txt" or not path.is_file():
+            return False
+        parts = path.relative_to(internal).parts
+        return parts[0] == "process" or (len(parts) >= 4 and parts[0] == "sessions" and parts[2] == "process")
+
+    def is_readable_record(self, path):
+        if path in self.process_logs:
+            return True
+        inbox = self.log_file.parent / "inbox"
+        return self.is_process_log(path) or (path.is_relative_to(inbox)
+                and len(path.relative_to(inbox).parts) == 2 and path.is_file())
+
+
+class Harness:
+    def __init__(self, root, model=None, *, entry_skill=None, entry_skill_root=False, hold=False, reserve_cny=None):
+        if entry_skill_root and not entry_skill:
+            raise ValueError("entry_skill_root requires an entry_skill name.")
+        self.root = Path(root).resolve(strict=True)
+        self.internal = self.root / ".praxis2"
+        self.locks = {}
+        self.model = model or Model()
+        self.provider = getattr(self.model, "provider", None) or (
+            "chatgpt" if getattr(self.model, "chatgpt", False) else "deepseek"
+        )
+        if reserve_cny is not None and not getattr(self.model, "official", False):
+            raise ToolError("A balance reserve requires the official DeepSeek endpoint.")
+        self.reserve_cny = reserve_cny
+        self.balance = {}
+        self.balance_due = 0
+        self.balance_lock = threading.Lock()
+        self.balance_hold = "checking" if reserve_cny is not None else None
+        self.balance_retry_at = None
+        self.balance_probe = None
+        self.credentials_hold = None
+        self.prompt = (ROOT / "AGENTS.md").read_text(encoding="utf-8").strip()
+        self.entry_skill = None
+        self.entry_skill_info = None
+        self.resources = {}
+        self.skill_metadata = {}
+        self.high_delay = setting("WAKE_HIGH_DELAY_S", 1, float)
+        self.low_delay = setting("WAKE_NORMAL_DELAY_S", 600, float)
+        self.retry_delay = setting("MODEL_RETRY_DELAY_S", 60, float)
+        self.soft = setting("COMPACT_FOCUSED_RATIO", .38, float)
+        self.focused_tokens = setting("COMPACT_FOCUSED_TOKENS", 64_000, int)
+        self.economic = setting("COMPACT_ECONOMIC_RATIO", .50, float)
+        self.hard = setting("COMPACT_DEGRADE_RATIO", .80, float)
+        self.extreme = setting("COMPACT_EXTREME_RATIO", .95, float)
+        self.up_depth = setting("MEMORY_UP_DEPTH", 1, int)
+        self.down_depth = setting("MEMORY_DOWN_DEPTH", 1, int)
+        self.index_idle_memory = bool(setting("MEMORY_INDEX_IDLE", 0, int))
+        self.max_result_chars = setting("TURN_MAX_RESULT_CHARS", 36_000, int)
+        if not (0 <= self.high_delay <= self.low_delay and 0 < self.soft < self.economic < self.hard < self.extreme < 1):
+            raise ValueError("Invalid wake delays or compact thresholds.")
+        if self.max_result_chars < 1 or min(self.up_depth, self.down_depth) < 0:
+            raise ValueError("Tool result budget must be positive and memory depths cannot be negative.")
+        self.changed = threading.Condition(threading.RLock())
+        self.stop_event = threading.Event()
+        self.hold = hold
+        self.draining = False
+        self.turn_limit = setting("MAX_CONCURRENT_TURNS", 32, int)
+        self.provider_turn_limit = self.turn_limit
+        self.concurrency_probe_at = None
+        self.concurrency_resume_at = 0
+        self.workers = ThreadPoolExecutor(max_workers=self.turn_limit, thread_name_prefix="praxis2-turn")
+        self.scheduler = threading.Thread(target=self.run_scheduler, daemon=True, name="praxis2-scheduler")
+        self.agents = {}
+        self.agents_by_directory = {}
+        self.children_by_parent = {}
+        self.processes = Processes(self)
+        self.revision = 0
+        try:
+            with self.changed:
+                self.take_directory_lock(self.root)
+                self.work = Work(self)
+                self.load_agents(entry_skill=entry_skill, entry_skill_root=entry_skill_root)
+                self.work.recover_deliveries()
+                self.processes.restore()
+                self.processes.migrate_retained()
+                for agent in self.agents.values():
+                    if self.work.retired(agent.path):
+                        continue
+                    self.bind_context(agent)
+                    self.restore_wake(agent)
+                self.work.deliver()
+                self.work.start()
+                self.scheduler.start()
+                if reserve_cny is not None and not hold:
+                    threading.Thread(target=self.watch_balance, daemon=True, name="praxis2-balance").start()
+        except BaseException:
+            self.close()
+            raise
+
+    def take_directory_lock(self, directory):
+        internal = directory / ".praxis2"
+        if next(internal.glob("sessions/*/trajectory.jsonl"), None) is not None:
+            raise RuntimeError(f"Found separate legacy trajectories in {internal / 'sessions'}. "
+                               "Adopt the current memory offline before opening this directory.")
+        internal.mkdir(parents=True, exist_ok=True)
+        try:
+            self.locks[directory] = acquire_lock(internal / "harness.lock")
+        except RuntimeError:
+            raise RuntimeError(f"Praxis2 already has this directory open: {directory}") from None
+
+    @property
+    def non_probe_hold_reason(self):
+        if self.hold:
+            return "manual"
+        return "credentials_unavailable" if self.credentials_hold else self.balance_hold
+
+    @property
+    def hold_reason(self):
+        reason = self.non_probe_hold_reason
+        if reason or self.balance_retry_at is None:
+            return reason
+        return "chatgpt_usage_limit" if getattr(self.model, "chatgpt", False) else "balance_insufficient"
+
+    def interrupt_pending_grace(self):
+        if self.hold_reason is not None:
+            return
+        when = timestamp()
+        end = milliseconds(when)
+        for agent in self.agents.values():
+            if (start := agent.grace_started_ms) is None:
+                continue
+            agent.grace_started_ms = None
+            agent.queued_started_ms = end
+            if start < end:
+                try:
+                    self.record_metadata(agent, "grace_interrupted", when, run_started_ms=start)
+                except FileNotFoundError:
+                    pass  # An externally moved directory no longer has a writable trajectory.
+                except OSError:
+                    LOG.exception("Could not save the interrupted grace interval for %s", agent.directory)
+
+    def account_balance(self, path="/"):
+        chatgpt_usage_url = "https://chatgpt.com/settings/usage"
+        if isinstance(self.model, RoutedModel):
+            status = self.model.status(path)
+            if any(getattr(route.model, "chatgpt", False) for route in self.model.router.routes.values()):
+                status["usage_url"] = chatgpt_usage_url
+            for route in status["routes"]:
+                model = self.model.router.routes[route["label"]].model
+                if getattr(model, "official", False):
+                    route["balance"] = self.deepseek_balance(model)
+                    break
+            return {"supported": True, "provider": "auto", **status}
+        if getattr(self.model, "chatgpt", False):
+            return {"supported": True, "provider": "chatgpt",
+                    "usage_limited": self.balance_retry_at is not None,
+                    "remaining_percent": None, "usage_url": chatgpt_usage_url}
+        if not getattr(self.model, "official", False):
+            return {"supported": False}
+        return {"supported": True, **self.deepseek_balance(self.model)}
+
+    def deepseek_balance(self, model):
+        with self.balance_lock:
+            if time.monotonic() >= self.balance_due:
+                try:
+                    self.balance = {**model.account_balance(), "checked_at": time.time(), "stale": False}
+                except CredentialsUnavailable:
+                    self.balance = {**self.balance, "stale": True, "error": "credentials_unavailable"}
+                except HTTPError as exc:
+                    error = "credentials_rejected" if exc.code in (401, 403) else "query_failed"
+                    self.balance = {**self.balance, "stale": True, "error": error}
+                except (OSError, ValueError, KeyError, TypeError, ModelError):
+                    self.balance = {**self.balance, "stale": True, "error": "query_failed"}
+                self.balance_due = time.monotonic() + (BALANCE_RESERVE_POLL_S if self.reserve_cny is not None else 60)
+            return self.balance.copy()
+
+    def select_route(self, agent, label):
+        if not isinstance(self.model, RoutedModel):
+            raise ToolError("Start Praxis2 in automatic provider mode to select a route.")
+        status = self.model.choose(agent.path, label)
+        project = self.model.project(agent.path)
+        for peer in self.agents.values():
+            if self.model.project(peer.path) == project and peer.transport_faults:
+                peer.transport_retry_at = 0.0
+        self.revision += 1
+        self.changed.notify_all()
+        return status
+
+    def watch_balance(self):
+        while not self.stop_event.is_set():
+            balance = self.account_balance()
+            reason = "balance_unavailable"
+            if not balance.get("stale") and balance.get("available") is False:
+                reason = "balance_insufficient"
+            elif not balance.get("stale") and balance.get("available") is True:
+                try:
+                    cny = next((Decimal(str(item["total_balance"])) for item in balance["balances"]
+                                if item["currency"] == "CNY"), None)
+                    if cny is not None and cny.is_finite():
+                        reason = "balance_reserve" if cny <= self.reserve_cny else None
+                except (InvalidOperation, KeyError, TypeError):
+                    pass
+            with self.changed:
+                if self.balance_hold != reason:
+                    if reason is not None:
+                        self.interrupt_pending_grace()
+                    self.balance_hold = reason
+                    self.revision += 1
+                    self.changed.notify_all()
+            self.stop_event.wait(max(0, self.balance_due - time.monotonic()))
+
+    def close(self):
+        with self.changed:
+            self.stop_event.set()
+            self.changed.notify_all()
+        if self.scheduler.is_alive():
+            self.scheduler.join(timeout=.2)
+        self.workers.shutdown(wait=False)
+        if self.processes.thread is not None:
+            self.processes.thread.join(timeout=.5)
+        if (work := getattr(self, "work", None)) and work.thread and work.thread is not threading.current_thread():
+            work.thread.join(timeout=.2)
+        with self.changed:
+            self.release_locks_when_stopped()
+
+    def release_locks_when_stopped(self):
+        if self.stop_event.is_set() and not any(agent.active for agent in self.agents.values()):
+            if self.locks and (work := getattr(self, "work", None)):
+                work.store.close()
+            for stream in self.locks.values():
+                stream.close()
+            self.locks.clear()
+
+    def stop_when_idle(self, root, seconds=0):
+        with self.changed:
+            if not isinstance(root, str) or Path(root).resolve() != self.root:
+                raise ToolError("The expected workspace root does not match this instance.")
+            if type(seconds) is not int or not 0 <= seconds <= 300:
+                raise ToolError("Drain time must be between 0 and 300 seconds.")
+            if self.draining:
+                raise ToolError("Praxis2 is already waiting for current turns to finish.")
+
+            def ready():
+                return not any(agent.active for agent in self.agents.values())
+
+            if seconds:
+                self.draining = True
+                self.changed.notify_all()
+                try:
+                    if not self.changed.wait_for(ready, timeout=seconds):
+                        raise ToolError("Timed out waiting for current turns. Work has resumed.")
+                finally:
+                    self.draining = False
+                    self.changed.notify_all()
+            if not ready():
+                raise ToolError("An Agent is still running. Wait for the current turn before stopping.")
+            self.stop_event.set()
+            self.changed.notify_all()
+
+    def read_agent(self, path, directory, parent, *, entry_skill=None, entry_skill_root=False):
+        agent = Agent(path, directory, parent)
+        hierarchy = [directory, *(p for p in directory.parents if p.is_relative_to(self.root))]
+        resources = [*(p / ".agents" for p in hierarchy), Path.home() / ".agents", ROOT]
+        for resource in resources:
+            if resource not in self.resources:
+                instruction = resource / "AGENTS.md"
+                self.resources[resource] = (
+                    {source.parent.name: source for source in sorted((resource / "skills").glob("*/SKILL.md"))
+                     if re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", source.parent.name)},
+                    self.prompt if resource == ROOT else
+                    (instruction.read_text(encoding="utf-8-sig").strip() if instruction.is_file() else ""),
+                )
+            skills, instructions = self.resources[resource]
+            for name, source in skills.items():
+                agent.skills.setdefault(name, source)
+            if instructions:
+                agent.instruction_sources.append((resource / "AGENTS.md", instructions))
+        local_skills = WorkspaceTools.local_skill(directory)
+        for name, source in local_skills.items():
+            agent.skills.setdefault(name, source)
+        if entry_skill:
+            self.bind_entry_skill(agent, entry_skill, entry_skill_root, local_skills, resources)
+        descriptions = []
+        for name, path in sorted(agent.skills.items()):
+            if path not in self.skill_metadata:
+                self.skill_metadata[path] = WorkspaceTools.skill_metadata(path)
+            description = self.skill_metadata[path].get("description")
+            detail = " ".join(description.split()) if isinstance(description, str) else ""
+            descriptions.append(f"- {name}: {detail}" if detail else f"- {name}")
+        agent.skill_descriptions = "\n".join(descriptions)
+        for index, entry in enumerate(agent.rows.replay()):
+            agent.index_row(index, entry)
+            if entry.get("usage") and entry.get("kind") != "unavailable_reply":
+                agent.usage = entry["usage"]
+        return agent
+
+    @staticmethod
+    def directory_topology(root):
+        pending = [(root, None)]
+        legacy = {}
+        for directory, parent in pending:
+            yield directory, parent
+            internal = directory / ".praxis2"
+            local = internal / "children.json"
+            if local.exists():
+                names = json.loads(local.read_bytes())
+                if not isinstance(names, list) or any(not isinstance(name, str) for name in names):
+                    raise ToolError(f"Invalid Agent child list: {local}")
+            else:
+                registry = internal / "agents.json"
+                if registry.exists():
+                    known = json.loads(registry.read_bytes())
+                    if not isinstance(known, dict) or known.get("/", False) is not None:
+                        raise ToolError(f"Invalid Agent registry: {registry}")
+                    for child, previous_parent in known.items():
+                        if previous_parent is not None:
+                            if not isinstance(previous_parent, str) or not child.startswith("/") or not previous_parent.startswith("/"):
+                                raise ToolError(f"Invalid Agent registry: {registry}")
+                            owner = directory / previous_parent.lstrip("/")
+                            location = directory / child.lstrip("/")
+                            if location != owner and location.is_relative_to(owner):
+                                legacy.setdefault(owner, set()).add(location.relative_to(owner).as_posix())
+                names = sorted(legacy.get(directory, ()))
+            for name in dict.fromkeys(names):
+                child = (directory / name).resolve()
+                if not child.is_dir():
+                    continue
+                if (child == directory or not child.is_relative_to(directory)
+                        or child.relative_to(directory).as_posix() != name
+                        or any(part.casefold() in {".git", ".praxis2"} for part in child.relative_to(directory).parts)):
+                    raise ToolError(f"Invalid Agent child path {name!r} in {internal}.")
+                pending.append((child, directory))
+
+    def bind_entry_skill(self, agent, name, require_root, local_skills, resources):
+        if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", name):
+            raise ToolError("Use a skill name, not a path.")
+        source = (local_skills if require_root else agent.skills).get(name)
+        if source is None:
+            detail = f" (expected {agent.directory / 'SKILL.md'} to declare name: {name})" if require_root else ""
+            raise ToolError(f"Skill not found: {name}{detail}")
+
+        try:
+            raw = source.read_bytes()
+        except OSError as exc:
+            raise ToolError(f"Cannot read entry skill source {source}: {exc.strerror}") from exc
+        try:
+            skill = raw.decode("utf-8" if require_root else "utf-8-sig")
+        except UnicodeDecodeError as exc:
+            raise ToolError(f"Entry skill source is not UTF-8: {source}") from exc
+        if not require_root:
+            # Preserve the historical named-mode text and its status fingerprint.
+            skill = skill.replace("\r\n", "\n").replace("\r", "\n")
+        info = {"name": name, "path": str(source), "sha256": sha256(skill.encode("utf-8")).hexdigest()}
+        candidates = dict.fromkeys([*(self.resources[resource][0].get(name) for resource in resources),
+                                    local_skills.get(name)])
+        shadowed = []
+        for candidate in candidates:
+            if candidate is not None and candidate != source:
+                try:
+                    other = candidate.read_bytes()
+                except OSError:
+                    continue
+                if other != raw:
+                    shadowed.append({"path": str(candidate), "sha256": sha256(other).hexdigest()})
+        if shadowed:
+            info["shadowed"] = shadowed
+        agent.skills[name] = source
+        self.entry_skill_info = info
+        self.entry_skill = f"Skill selected by the user: {name}\n\n{skill}"
+
+    def load_agents(self, *, entry_skill=None, entry_skill_root=False):
+        for directory, parent_directory in self.directory_topology(self.root):
+            path = directory_key(self.root, directory)
+            parent = directory_key(self.root, parent_directory) if parent_directory else None
+            if path in self.agents:
+                raise ToolError(f"Duplicate Agent directory: {directory}")
+            if path != "/" and not self.work.retired(path):
+                self.take_directory_lock(directory)
+            agent = self.read_agent(path, directory, parent, entry_skill=entry_skill if path == "/" else None,
+                                    entry_skill_root=entry_skill_root)
+            self.agents[path] = agent
+            self.work.load_memory(agent)
+        self.restore_activity()
+        self.save_agents()
+
+    def save_agents(self):
+        children_by_parent = {}
+        for agent in self.agents.values():
+            children_by_parent.setdefault(agent.parent, []).append(agent)
+        agents = {path: agent for path, agent in self.agents.items() if agent.directory.is_dir()}
+        registry = {path: agent.parent for path, agent in agents.items()}
+        mounts = [record for agent in agents.values() if (record := self.work.mount_record(agent)) is not None]
+        children = {path: [] for path in agents}
+        for agent in agents.values():
+            if agent.parent is not None:
+                parent = agents[agent.parent]
+                children[parent.path].append(agent.directory.relative_to(parent.directory).as_posix())
+        for agent in reversed(agents.values()):
+            path = agent.log_file.parent / "children.json"
+            data = json.dumps(sorted(children[agent.path]), ensure_ascii=False).encode()
+            if not path.exists() or path.read_bytes() != data:
+                write_atomic(path, data)
+        for path, data in mounts:
+            write_atomic(path, data)
+        write_atomic(self.internal / "agents.json", json.dumps(registry, ensure_ascii=False, indent=2).encode())
+        self.children_by_parent = children_by_parent
+        self.agents_by_directory = {agent.directory: agent for agent in self.agents.values()}
+
+    def lookup(self, path):
+        with self.changed:
+            try:
+                agent = self.agents[path]
+            except (KeyError, TypeError):
+                raise ToolError(f"No Agent at {path}.") from None
+            if not agent.directory.is_dir():
+                raise ToolError(f"No Agent directory at {path}.")
+            return agent
+
+    def present_agent_paths(self, below=None):
+        with self.changed:
+            if below is None:
+                agents = tuple(self.agents.values())
+            else:
+                agents = list(self.children_by_parent.get(below.path, ()))
+                for child in agents:
+                    agents.extend(self.children_by_parent.get(child.path, ()))
+        return frozenset(agent.path for agent in agents if self.work.directory_is_missing(agent.directory) is not True)
+
+    def workspace_agent(self, path):
+        """Resolve a public workspace-relative or absolute directory to an Agent."""
+        if path == "/" and (not Path(path).is_absolute() or self.root != Path(path)):
+            raise ToolError('Use "." for the workspace root, or pass a path from /api/status.')
+        return self.lookup(self.resolve_agent_path(self.agents["/"], path))
+
+    def release_retired_lock(self, agent):
+        if agent.directory in {self.root, self.work.anchor}:
+            return
+        if stream := self.locks.pop(agent.directory, None):
+            stream.close()
+
+    def relative_agent_path(self, receiver, path):
+        directory = self.root / path.lstrip("/")
+        return Path(os.path.relpath(directory, receiver.directory)).as_posix()
+
+    def resolve_agent_path(self, agent, path, *, default_parent=False):
+        if path is None or path == "":
+            parent = self.owner_parent(agent) if default_parent else None
+            if parent is None:
+                raise ToolError("Specify an Agent path." if not default_parent else "This Agent has no parent here.")
+            return parent
+        if not isinstance(path, str) or not path.strip():
+            raise ToolError("Provide a relative or absolute Agent directory.")
+        supplied = Path(path)
+        if supplied.anchor and not supplied.is_absolute():
+            raise ToolError("Use a full absolute path or a path relative to your directory.")
+        location = (agent.directory / supplied).resolve()
+        if not location.is_relative_to(self.root) or not location.is_dir():
+            raise ToolError(f"No Agent directory in this workspace at {path}.")
+        relative = location.relative_to(self.root)
+        if any(part.casefold() in {".git", ".praxis2"} for part in relative.parts):
+            raise ToolError("An Agent directory cannot be inside internal records.")
+        return directory_key(self.root, location)
+
+    def check_path(self, agent, path, *, records=False, read_only=False):
+        if self.work.retired(agent.path):
+            raise ToolError("This Agent is decommissioned.")
+        scope = self.root if read_only else agent.directory
+        if not path.is_relative_to(scope):
+            raise ToolError("Path is outside the Harness workspace." if read_only else "Path is outside the Agent's directory.")
+        parts = path.relative_to(scope).parts
+        readable_record = records and agent.is_readable_record(path)
+        if not readable_record and any(piece.casefold() in {".praxis2", ".git"} for piece in parts):
+            if records and read_only and path.suffix == ".txt" and ".praxis2" in parts:
+                record_parts = parts[parts.index(".praxis2") + 1:]
+                if (record_parts[:1] == ("process",) or
+                        (len(record_parts) >= 4 and record_parts[0] == "sessions"
+                         and record_parts[2] == "process")):
+                    raise ToolError("This process log is outside your readable records. "
+                                    "Check your own history for the assignment delivery. "
+                                    "For missing evidence, ask the owning Agent to save the "
+                                    "decisive lines in a workspace evidence file.")
+            raise ToolError("Use history or a Git tool to inspect internal records.")
+        if read_only:
+            return
+        with self.changed:
+            directory = scope
+            for part in parts:
+                directory /= part
+                other = self.agents_by_directory.get(directory)
+                if other is not None and not self.work.retired(other.path) and self.owner_parent(other) == agent.path:
+                    label = self.relative_agent_path(agent, other.path)
+                    raise ToolError(f"{label} owns this path. Assign changes to that Agent with tasks. "
+                                    "For file inspection, use read, grep, or tree directly.")
+
+    def owner_parent(self, agent):
+        parent = agent.parent
+        while parent is not None and self.work.retired(parent):
+            parent = self.agents[parent].parent
+        return parent
+
+    def ancestors(self, agent):
+        parents = []
+        while (parent := self.owner_parent(agent)) is not None:
+            agent = self.agents[parent]
+            parents.append(agent)
+        return parents
+
+    def visible_agents(self, agent):
+        return [*self.visible_ancestors(agent, self.up_depth), agent,
+                *self.visible_descendants(agent, self.down_depth)]
+
+    def visible_descendants(self, agent, depth):
+        queue = [(agent, depth)]
+        for parent, depth in queue:
+            if depth:
+                for child in self.children_by_parent.get(parent.path, ()):
+                    if not child.directory.is_dir():
+                        continue
+                    yield child
+                    queue.append((child, depth - int(not self.work.retired(child.path))))
+
+    def visible_ancestors(self, agent, depth):
+        parents = []
+        while depth and agent.parent is not None:
+            agent = self.agents[agent.parent]
+            parents.append(agent)
+            depth -= int(not self.work.retired(agent.path))
+        return parents
+
+    def live_state(self, wall, present=None):
+        present = self.agents if present is None else present
+        now = time.monotonic()
+        held = self.hold_reason is not None
+        running, busy = {}, {}
+        for path, member in self.agents.items():
+            if path not in present:
+                continue
+            state = self.work.states.get(path)
+            wake = member.wake_at
+            scheduled = wake is not None and not member.paused
+            starting = (scheduled and not held and member.queued_started_ms is None
+                        and (member.grace_due is not None or wake <= now))
+            executing = member.turn_started_ms is not None or (member.active and self.balance_probe is not member)
+            if starting or executing:
+                running[path] = busy[path] = member.turn_started_ms or member.grace_started_ms or wall
+            if scheduled:
+                busy[path] = min(busy.get(path, wall), member.queued_started_ms or wall)
+            elif state and self.work.active(path):
+                busy.setdefault(path, wall)
+            if path in busy and (retry := member.activity.retry_started_ms) is not None:
+                busy[path] = min(busy[path], retry)
+            if state:
+                starts = [timer_started_at(memory) for memory in state.memories.values() if memory["due"] is not None]
+                if state.tasks:
+                    starts.append(state.tasks[0]["time"])
+                if starts:
+                    busy[path] = min(busy.get(path, wall), round(min(starts) * 1000))
+        for process in self.processes.running.values():
+            path = process["agent"]
+            if path in present:
+                busy[path] = min(busy.get(path, wall), milliseconds(process.get("owned_since", process["started_at"])))
+        for member in reversed(self.agents.values()):
+            if (parent := self.owner_parent(member)) is not None and member.path in busy:
+                busy[parent] = min(busy.get(parent, wall), busy[member.path])
+        return running, busy
+
+    @staticmethod
+    def state_name(path, running, busy):
+        return "run" if path in running else "wait" if path in busy else "idle"
+
+    def status(self, agent):
+        if self.work.retired(agent.path):
+            return "decommissioned"
+        return self.state_name(agent.path, *self.live_state(time.time_ns() // 1_000_000))
+
+    @staticmethod
+    def assignment_preview(task, head, tail=0):
+        body = task_text(task, include_time=False)
+        if len(body) <= head + tail:
+            return task
+        preview = body[:head].rstrip() + f"… · Full assignment: history(task_id={task['id']})"
+        if tail:
+            preview += "\n… " + body[-tail:].lstrip()
+        return {"id": task["id"], "time": task.get("time"), "preview": preview}
+
+    def snapshot(self, agent):
+        visible = self.visible_agents(agent)
+        work = self.work.view(agent)
+        for child in work["subagents"]:
+            assignments = [task for task in child["tasks"] if task["issuer"] == agent.path]
+            if len(assignments) > 1:
+                assignments[0] = self.assignment_preview(assignments[0], 240)
+            if assignments:
+                assignments[-1] = self.assignment_preview(assignments[-1], 320, 480)
+            assignments[1:-1] = [{"id": task["id"]} for task in assignments[1:-1]]
+            child["tasks"] = assignments
+        work = deepcopy(work)
+        queued = {entry["task_id"] for entry in agent.pending if "task_id" in entry}
+        work["tasks"] = [task for task in work["tasks"] if task["id"] not in queued]
+        for task in work["tasks"]:
+            if task["issuer"] is not None:
+                task["issuer_label"] = self.relative_agent_path(agent, task["issuer"])
+            else:
+                source = task.get("source")
+                supervisor = source == "supervisor" or (source is None and task["id"] in agent.supervisor_task_ids)
+                task["issuer_label"] = "automated supervisor" if supervisor else "user"
+        indexed = set()
+        if self.index_idle_memory:
+            _, busy = self.live_state(time.time_ns() // 1_000_000)
+            pending_sources = {entry.get("source") for entry in agent.pending}
+            indexed = {member.path for member in self.visible_descendants(agent, self.down_depth)
+                       if member.path not in busy and member.path not in pending_sources}
+        members = []
+        for member in [agent, *(member for member in visible if member is not agent)]:
+            memory = {"path": member.path, "parent": member.parent,
+                      "label": self.relative_agent_path(agent, member.path), "summary": member.summary,
+                      "summary_version": member.summary_version, "summary_time": member.summary_time}
+            if self.work.retired(member.path):
+                memory["status"] = "decommissioned"
+            if member.path in indexed and memory["summary_version"] and memory["summary"]:
+                memory["summary"] = None
+                memory["summary_indexed"] = True
+            members.append(memory)
+        return {"agents": members,
+                "processes": [self.process_view(record) for record in self.work.processes(agent)],
+                "work": work, "timeline": True, "show_assignment_ids": True}
+
+    @staticmethod
+    def process_view(record):
+        return {key: record.get(key) for key in ("agent", "name", "pid", "argv", "cwd", "started_at", "output", "reason", "retained")}
+
+    @staticmethod
+    def context_text(path, snapshot, own_summary=None, own_time=None):
+        if snapshot.get("timeline"):
+            return Harness.context_timeline(path, snapshot, own_summary, own_time)
+        parts = ["Your Harness state", "Working memory:"]
+        if own_summary is not None:
+            parts.insert(1, "You are taking over from a previous turn's saved memory. Check its decisions, "
+                            "actions, and plans against the actual goal and evidence. Keep what still holds "
+                            "and correct the rest.")
+        if any(member["path"] != path and member["summary"] for member in snapshot["agents"]):
+            parts.insert(-1, "Peer checkpoints are their authors' judgments. Check consequential claims against "
+                             "evidence and use them to catch errors early. Raise corrections through message "
+                             "to your parent or tasks to a child, where available.")
+        for member in snapshot["agents"]:
+            where = member["path"]
+            memory = own_summary if where == path and own_summary is not None else member["summary"]
+            label = posixpath.relpath(where, path)
+            source = "your saved memory" if where == path else f"from Agent {label}"
+            parent_key = member.get("parent") if where == path else None
+            parent_label = posixpath.relpath(parent_key, path) if parent_key else None
+            parent = f" (parent {parent_label})" if parent_label else ""
+            title = "You (.)" if where == path else label
+            own_status = member.get("status") if where == path else None
+            status = f" [{own_status}]" if own_status else ""
+            if member.get("summary_indexed"):
+                memory = Harness.checkpoint_reference(label, member["summary_version"])
+            parts.append(f"- {title}{status}{parent} — {source}:\n{memory or '(no summary yet)'}")
+        if "processes" in snapshot:
+            parts.append("Running managed processes:")
+        parts.extend(f"- {p.get('name') or p['pid']} started={display_time(p['started_at'])} cwd={p['cwd']} "
+                     f"argv={json.dumps(p['argv'], ensure_ascii=False)}"
+                     + (" (retained deliverable)" if p.get("retained") else "")
+                     + (f" reason={p['reason']}" if p.get("reason") else "") for p in snapshot.get("processes", ()))
+        if "processes" in snapshot and not snapshot["processes"]:
+            parts.append("- none")
+        work = snapshot.get("work", {})
+        if tasks := work.get("tasks"):
+            lines = ["Active assignments held by the harness:", *(task_text(task) for task in tasks)]
+            if snapshot.get("tasks_first"):
+                parts[1:1] = lines
+            else:
+                parts.extend(lines)
+        if memories := work.get("memories"):
+            parts.append("Notes and reminders held by the harness:")
+            for memory in memories:
+                timer = f" (every {memory['period']}s; {memory['remaining'] or 'unlimited'} left)" if memory["period"] else ""
+                parts.append(f"- {memory['name']}{timer}: {memory['content']}")
+        children = list(work.get("subagents", ()))
+        for member in snapshot["agents"]:
+            assigned = [task for task in (member.get("related_work") or {}).get("tasks", ())
+                        if task.get("issuer") == path]
+            if assigned:
+                children.append({"path": member["path"], "tasks": assigned})
+        if children:
+            parts.append("Active child assignments held by the harness:")
+            for child in children:
+                if isinstance(child, str):
+                    parts.append(f"- {posixpath.relpath(child, path)}")
+                    continue
+                if not child["tasks"]:
+                    parts.append(f"- {posixpath.relpath(child['path'], path)}")
+                    continue
+                label = posixpath.relpath(child["path"], path)
+                assignments = child["tasks"]
+                first, *updates = assignments
+                for task in (first, updates[-1]) if updates else (first,):
+                    reason = "\n  Reason: " + task["reason"] if task["reason"] else ""
+                    parts.append(f"- {label} #{task['id']}: {task['task']}{reason}")
+                if len(updates) > 1:
+                    parts.append("  Other active updates: " + ", ".join(f"#{item['id']}" for item in updates[:-1])
+                                 + ". Read in full with history(task_id=...).")
+        return "\n".join(parts)
+
+    @staticmethod
+    def checkpoint_reference(label, version):
+        return f"Saved checkpoint. Read with history(agent_path={json.dumps(label)}, checkpoint_version={version})."
+
+    @staticmethod
+    def context_timeline(path, snapshot, own_summary, own_time):
+        items = []
+
+        def add(when, agent, kind, content):
+            stamp = datetime.fromisoformat(when).timestamp() if isinstance(when, str) else (when or 0)
+            label = display_time(stamp, short=True) if stamp else "—"
+            items.append((stamp if stamp else float("inf"), f"{label} | {agent} | {kind} | {content}"))
+
+        work = snapshot["work"]
+        for task in work["tasks"]:
+            kind = f"task update #{task['id']}" if snapshot.get("show_assignment_ids") else "task update"
+            add(task.get("time"), task["issuer_label"], kind, task_text(task, include_time=False))
+        for child in work["subagents"]:
+            label = posixpath.relpath(child["path"], path)
+            first, *updates = child["tasks"] or (None,)
+            if first is None:
+                add(None, label, "active child", "working")
+                continue
+            for task in (first, updates[-1]) if updates else (first,):
+                body = task["preview"] if "preview" in task else task_text(task, include_time=False)
+                add(task.get("time"), label, f"assigned #{task['id']}", body)
+            if len(updates) > 1:
+                identifiers = ", ".join(f"#{task['id']}" for task in updates[:-1])
+                add(updates[-1].get("time"), label, "earlier assignments", identifiers + " · history(task_id=...)")
+        for member in snapshot["agents"]:
+            where = member["path"]
+            summary = own_summary if where == path and own_summary is not None else member["summary"]
+            stamp = (own_time if where == path else None) or member.get("summary_time")
+            label = posixpath.relpath(where, path)
+            if member.get("summary_indexed"):
+                summary = Harness.checkpoint_reference(label, member["summary_version"])
+            add(stamp, label, "working memory", summary or "(no saved memory)")
+        for process in snapshot.get("processes", ()):
+            command = json.dumps(process["argv"], ensure_ascii=False)
+            reason = f" · {process['reason']}" if process.get("reason") else ""
+            add(process["started_at"], ".", "running process",
+                f"{process.get('name') or process['pid']} · cwd {process['cwd']} · {command}{reason}")
+        for memory in work["memories"]:
+            timer = f" (every {memory['period']}s; {memory['remaining'] or 'unlimited'} left)" if memory["period"] else ""
+            add(memory.get("updated_at"), ".", "private note", f"{memory['name']}{timer}: {memory['content']}")
+        return "\n".join(["Working context, oldest first. Saved memories are judgments. "
+                          "Check consequential claims against the goal and evidence.",
+                          *(text for _, text in sorted(items))])
+
+    def bind_context(self, agent):
+        previous = agent.rows[agent.binding_index] if agent.binding_index is not None else None
+        visible = {member.path for member in self.visible_agents(agent)}
+        if previous is not None and previous["path"] == agent.path and visible == agent.known_visible:
+            return
+        snapshot = self.snapshot(agent)
+        if previous is not None and previous["path"] == agent.path:
+            added = visible - agent.known_visible
+            gone = agent.known_visible - visible
+            text = ["Agents no longer visible: " + ", ".join(self.relative_agent_path(agent, key) for key in sorted(gone))] if gone else []
+            if added:
+                text.append(self.context_text(agent.path, {"agents": [m for m in snapshot["agents"] if m["path"] in added]}))
+            agent.known_visible = visible
+            self.receive(agent, "\n".join(text), "low" if self.work.active(agent.path) else None, "harness",
+                         kind="visibility", visible_paths=sorted(visible))
+            return
+        initial = (previous is None and agent.parent is not None and agent.last_turn_row is None
+                   and agent.summary_version is None)
+        self.append(agent, [row("user", self.context_text(agent.path, snapshot), kind="context_binding",
+                                source="harness", path=agent.path, snapshot=snapshot, initial=initial)])
+
+    def restore_activity(self):
+        children = {}
+        for agent in self.agents.values():
+            if (parent := self.owner_parent(agent)) is not None:
+                children.setdefault(parent, []).append(agent)
+        # Loading visits parents first. Each child contributes its already combined history once.
+        for agent in reversed(self.agents.values()):
+            members = children.get(agent.path, ())
+            activity = agent.activity
+            agent.usage_index.extend(chain(activity.samples, *(member.usage_index.samples for member in members)))
+            for span in sorted(activity.runs):
+                agent.work_index.add(*span)
+            spans = chain(activity.runs, activity.waits, *(member.active_index.spans for member in members))
+            for span in sorted(spans):
+                agent.active_index.add(*span)
+
+    def index_activity(self, agent, start=(0, 0, 0)):
+        samples = agent.activity.samples[start[0]:]
+        runs = agent.activity.runs[start[1]:]
+        waits = agent.activity.waits[start[2]:]
+        if not (samples or runs or waits):
+            return
+        for span in runs:
+            agent.work_index.add(*span)
+        for member in (agent, *self.ancestors(agent)):
+            member.usage_index.extend(samples)
+            for span in (*runs, *waits):
+                member.active_index.add(*span)
+
+    def append(self, agent, entries):
+        if not entries:
+            return
+        row_count = len(agent.rows)
+        agent.rows.append(entries)
+        start = len(agent.activity.samples), len(agent.activity.runs), len(agent.activity.waits)
+        for offset, entry in enumerate(entries):
+            agent.index_row(row_count + offset, entry)
+        self.index_activity(agent, start)
+        self.revision += 1
+
+    def receive(self, agent, content, priority, source, **meta):
+        with self.changed:
+            event = row("user", content, source=source, priority=priority, **meta)
+            events = [event]
+            kind = meta.get("kind")
+            if agent.stop_confirmation and kind != "work_confirm" and kind not in REPLY_RETRY_EVENTS:
+                agent.stop_confirmation = None
+                events.append(row("user", "New information invalidated the pending wait or delivery confirmation. "
+                                  "Handle this as an ordinary turn; the canceled confirmation no longer asks "
+                                  "for a checkpoint reply.", source="harness", kind="work_confirmation_invalid",
+                                  confirmation_input_through=agent.input_through))
+                priority = "high"
+                event["priority"] = priority
+            if agent.turn_started_ms is not None:
+                agent.pending.extend(events)
+                self.revision += 1
+            else:
+                self.append(agent, events)
+            if priority == "high":
+                self.schedule(agent, self.high_delay, debounce=True)
+            elif priority == "low":
+                self.schedule(agent, self.low_delay)
+            self.changed.notify_all()
+            return "queued" if agent.turn_started_ms is not None else "recorded"
+
+    def schedule(self, agent, delay, *, debounce=False):
+        deadline = time.monotonic() + delay
+        if debounce:
+            if agent.grace_due is None:
+                start = time.time_ns() // 1_000_000
+                if self.hold_reason is None:
+                    agent.grace_started_ms = start
+                else:
+                    agent.queued_started_ms = start
+            agent.grace_due = deadline
+        else:
+            agent.due = deadline if agent.due is None else min(agent.due, deadline)
+        self.changed.notify_all()
+
+    def restore_wake(self, agent):
+        boundary = agent.last_turn_row
+        entry = agent.rows[boundary] if boundary is not None else {}
+        kind = entry.get("kind")
+        usage = entry.get("usage") or {}
+        after = agent.rows[boundary + 1:] if boundary is not None else agent.rows
+        interrupted = kind == "tools_started"
+        requires_tool_review = interrupted or entry.get("requires_tool_review", False)
+        credential_error = (kind == "error" and not requires_tool_review
+                            and (entry.get("credentials_unavailable") is True
+                                 or entry.get("content") in CredentialsUnavailable.legacy_messages))
+        balance_error = (kind == "error" and not requires_tool_review and (
+            entry.get("balance_insufficient") is True
+            or entry["content"].startswith(InsufficientBalance.legacy_prefix)))
+        provider_error = credential_error or balance_error
+        # Older Responses adapters paused on terminal events without any diagnosis.
+        # Those requests ended before a tool batch could start.
+        legacy_stream_failure = (
+            kind == "error" and not requires_tool_review
+            and entry.get("content") == "Responses stream error"
+        )
+        recorded_provider = entry.get("provider_hold")
+        if recorded_provider is None and provider_error:
+            detail = entry["content"]
+            if detail.startswith("ChatGPT "):
+                recorded_provider = "chatgpt"
+            elif "DeepSeek" in detail or detail.startswith(InsufficientBalance.legacy_prefix):
+                recorded_provider = "deepseek"
+        restore_provider_hold = provider_error and recorded_provider in (None, self.provider)
+        operator_input = any(event.get("kind") in {"input", "recovery"} for event in after)
+        explicit_input = operator_input or (kind == "error" and not requires_tool_review and
+                                             agent.assignment_index > boundary)
+        if not explicit_input and (interrupted or (kind == "error" and entry.get("paused", True)
+                                                  and not (provider_error or legacy_stream_failure))):
+            agent.paused = True
+            agent.requires_tool_review = requires_tool_review
+            if interrupted and not any(event.get("kind") == "interrupted_tools" for event in after):
+                notice = "Praxis2 stopped after starting tools. Check their effects before continuing."
+                if planned := entry.get("content"):
+                    notice += "\nThis batch requested the following operations. Their completion is unknown:\n" + planned
+                self.receive(agent, notice, None, "harness", kind="interrupted_tools")
+                self.report_pause(agent)
+            return
+        if restore_provider_hold:
+            self.interrupt_pending_grace()
+            if credential_error:
+                self.credentials_hold = object()
+            if balance_error:
+                self.balance_retry_at = time.monotonic() + BALANCE_RETRY_S
+        if usage.get("follow"):
+            self.schedule(agent, 0)
+        if kind == "error" and not requires_tool_review:
+            agent.transport_faults = entry.get("transport_faults", 0)
+            if agent.transport_faults:
+                retry_at = entry.get("transport_retry_epoch")
+                delay = max(0, retry_at - time.time()) if retry_at else self.transport_retry_delay(agent)
+                agent.transport_retry_at = time.monotonic() + delay
+        if kind == "error" and not explicit_input:
+            agent.faults = entry.get("faults", 0)
+            agent.short_retry = entry.get("short_retry", False)
+            agent.forced = entry.get("retry_checkpoint")
+            if provider_error and not (entry.get("credentials_unavailable") or entry.get("balance_insufficient")):
+                agent.faults = max(0, agent.faults - 1)
+            self.schedule(agent, 0 if provider_error or agent.transport_faults else self.retry_delay)
+        start = entry.get("input_through", usage.get("input_through", len(agent.rows) - len(after)))
+        pending = after if interrupted else agent.rows[start:]
+        confirmation = next((event for event in reversed(pending)
+                             if event["role"] == "user" and event.get("kind") not in REPLY_RETRY_EVENTS), None)
+        if (confirmation is None and kind == "error" and not requires_tool_review
+                and agent.confirmation_row is not None):
+            # The rejected request may already have included this prompt. Only a completed reply consumes it.
+            confirmation = agent.rows[agent.confirmation_row]
+        if confirmation and confirmation.get("kind") == "work_confirm":
+            agent.stop_confirmation = confirmation.get("confirmation") or (
+                "wait" if "Active dependencies:" in confirmation["content"] else "deliver")
+        if not agent.forced and any(event.get("kind") == "context_extreme" for event in pending):
+            agent.forced = "compact" if usage.get("follow") else "pressure"
+        now = datetime.now(timezone.utc)
+        high = [event for event in pending if event.get("priority") == "high"]
+        if high:
+            latest = max(datetime.fromisoformat(event["time"]) for event in high)
+            interrupted = next((event for event in reversed(pending)
+                                if event.get("kind") == "grace_interrupted"), None)
+            start = milliseconds(interrupted["time"] if interrupted else high[0]["time"])
+            self.schedule(agent, max(0, self.high_delay - (now - latest).total_seconds()), debounce=True)
+            agent.grace_started_ms = None
+            agent.queued_started_ms = start
+        elif self.work.active(agent.path):
+            for event in pending:
+                if event.get("priority") == "low":
+                    elapsed = (now - datetime.fromisoformat(event["time"])).total_seconds()
+                    self.schedule(agent, max(0, self.low_delay - elapsed))
+
+    def transport_retry_delay(self, agent):
+        base = self.retry_delay * 2 ** min(max(agent.transport_faults - 1, 0), 8)
+        return min(900, base * random.uniform(0.85, 1.15))
+
+    def report_pause(self, agent):
+        if agent.parent is None:
+            return
+        detail = ("Tool effects may be incomplete. Check them before resuming through operator input."
+                  if agent.requires_tool_review else
+                  "The model request failed. A fresh assignment from you can resume it if there is a useful next step.")
+        parent = self.agents[agent.parent]
+        label = self.relative_agent_path(parent, agent.path)
+        self.receive(parent, f"Agent {label} is paused. {detail}",
+                     "high", agent.path, kind="agent_paused")
+
+    def user_input(self, path, content, source="operator", *, inspect=False, track_task=False, note=False):
+        if not isinstance(content, str) or not content.strip() or len(content) > 96_000:
+            raise ToolError("Enter a nonempty message of at most 96,000 characters.")
+        with self.changed:
+            agent = self.lookup(path)
+            if self.work.retired(path) or (path in self.work.states and path != "/" and not self.work.active(path)):
+                raise ToolError("Append an assignment from the parent to engage this Agent.")
+            if note:
+                state = self.work.states.get(path)
+                if source != "supervisor" or inspect or not state or not state.tasks or state.stop or agent.paused:
+                    raise ToolError("Supervisor notes require an active, unpaused assignment.")
+                return self.receive(agent, content, "high", source, kind="supervisor_note")
+            self.work.resume_stop(agent)
+            agent.resume()
+            if track_task and not inspect:
+                self.work.user_task(agent, content, source)
+                return "queued" if agent.turn_started_ms is not None else "recorded"
+            return self.receive(agent, content, "high", source, kind="input", inspect=inspect)
+
+    def operator_compact(self, path, summary):
+        if not isinstance(summary, str) or not summary.strip() or len(summary) > 32_000:
+            raise ToolError("Enter a nonempty working summary of at most 32,000 characters.")
+        with self.changed:
+            agent = self.lookup(path)
+            if self.work.retired(path) or (path in self.work.states and path != "/" and not self.work.active(path)):
+                raise ToolError("Append an assignment from the parent to engage this Agent.")
+            if agent.active:
+                raise ToolError("Wait for the active turn to end before applying a recovery summary.")
+            self.compact(agent, summary.strip(), self.snapshot(agent), source="supervisor")
+            self.work.resume_stop(agent)
+            agent.resume()
+            return self.receive(agent, "The operator supplied a recovery summary. Continue from it.", "high",
+                                "harness", kind="recovery")
+
+    def operator_dispatch(self, path, summary, targets):
+        """Publish a supervisor checkpoint and ring its work paths without inference."""
+        if not isinstance(summary, str) or not summary.strip() or len(summary) > 32_000:
+            raise ToolError("Provide a nonempty working summary of at most 32,000 characters.")
+        if not isinstance(targets, list) or not targets or any(
+            not isinstance(target, dict) or not isinstance(target.get("path"), str)
+            or set(target) - {"path", "note"} for target in targets
+        ):
+            raise ToolError("Provide at least one target with a path and optional note.")
+        with self.changed:
+            owner = self.lookup(path)
+            if owner.active:
+                raise ToolError("Wait for the active turn to end before dispatching for this path.")
+            self.compact(owner, summary.strip(), self.snapshot(owner), source="supervisor")
+            receipts = []
+            for target in targets:
+                try:
+                    result = self.ring(owner, **target)
+                    receipts.append({"path": target["path"], "status": "scheduled", "receipt": result})
+                except (ToolError, OSError) as exc:
+                    receipts.append({"path": target["path"], "status": "error", "receipt": str(exc)})
+            self.append(owner, [row("user", "\n".join(r["receipt"] for r in receipts),
+                                    source="supervisor", kind="dispatch")])
+            return receipts
+
+    def flush(self, agent):
+        self.append(agent, agent.pending)
+        agent.pending.clear()
+
+    def set_active(self, agent, active):
+        agent.active = active
+        self.revision += 1
+
+    def process_update(self, record, action, *, at=None):
+        owner = self.agents[record["agent"]]
+        if not owner.log_file.parent.is_dir():
+            return
+        kind = "process_started" if action == "started" else "process_ended"
+        when = at or (record.get("owned_since", record["started_at"]) if action == "started" else timestamp())
+        self.record_metadata(owner, kind, when, pid=record["pid"])
+
+    def record_wait(self, agent, start, end, work_id):
+        if agent.turn_started_ms is not None:
+            # The durable receipt follows the current turn; the displayed time should not fall back meanwhile.
+            for member in (agent, *self.ancestors(agent)):
+                member.active_index.add(start, milliseconds(end))
+        self.record_metadata(agent, "wait_time", end, wait_started_ms=start, work_id=work_id)
+
+    def record_metadata(self, agent, kind, when, **fields):
+        entry = row("_meta", "", kind=kind, time=when, **fields)
+        if agent.turn_started_ms is not None:
+            agent.pending.append(entry)
+            self.revision += 1
+        else:
+            self.append(agent, [entry])
+
+    def observers(self, agent):
+        for target in self.visible_ancestors(agent, self.down_depth):
+            if not self.work.retired(target.path) and target.directory.is_dir():
+                yield target
+        for target in self.visible_descendants(agent, self.up_depth):
+            if not self.work.retired(target.path):
+                yield target
+
+    def publish(self, agent, describe, *, kind, exclude=(), **meta):
+        for target in self.observers(agent):
+            if target.path in exclude:
+                continue
+            label = self.relative_agent_path(target, agent.path)
+            priority = "low" if self.work.active(target.path) else None
+            self.receive(target, describe(label), priority, agent.path, kind=kind, source_relative=label, **meta)
+
+    def compact(self, agent, summary, snapshot, *, source=None, reason="", delivered_to=(),
+                released_memories=(), delivery=None, wait_started_ms=None):
+        previous = agent.summary
+        version = len(agent.rows) + 1
+        meta = {"reason": reason} if reason else {}
+        if released_memories:
+            meta["released_memories"] = released_memories
+        if delivery:
+            meta["delivery"] = delivery
+        if wait_started_ms is not None:
+            meta["wait_started_ms"] = wait_started_ms
+        self.append(agent, [row("compact", summary, snapshot=snapshot, version=version, source=source or agent.path,
+                                **meta)])
+        if agent.pending:
+            peer_versions = {member["path"]: member.get("summary_version") or 0
+                             for member in snapshot.get("agents", ()) if not member.get("summary_indexed")}
+            for event in agent.pending:
+                if event.get("kind") == "memory" and (observed := event.get("version")) is not None:
+                    if observed <= peer_versions.get(event.get("source"), 0):
+                        event["covered_by_compact"] = version
+        if summary == previous:
+            return version
+        self.publish(agent, lambda label: f"Working memory from Agent {label} (v{version}):\n{summary}",
+                     kind="memory", exclude=delivered_to, version=version)
+        return version
+
+    def attach_subtrees(self, directories, parent):
+        attached, locked, prior_work = {}, [], {}
+        try:
+            for directory in directories:
+                for location, previous_parent in self.directory_topology(directory):
+                    path = directory_key(self.root, location)
+                    if path in self.agents:
+                        raise ToolError(f"Agent directory already attached: {location}")
+                    try:
+                        self.take_directory_lock(location)
+                    except RuntimeError as exc:
+                        raise ToolError(str(exc)) from None
+                    locked.append(location)
+                    parent_path = parent.path if previous_parent is None else attached[previous_parent].path
+                    agent = self.read_agent(path, location, parent_path)
+                    attached[location] = agent
+                    self.agents[path] = agent
+                    state = self.work.states.get(path)
+                    prior_work[path] = (state.memories if state else None, self.work.reminders.get(path))
+                    self.work.load_memory(agent)
+            self.save_agents()
+        except BaseException:
+            for agent in attached.values():
+                path = agent.path
+                self.agents.pop(path, None)
+                memories, reminders = prior_work[path]
+                if memories is None:
+                    self.work.states.pop(path, None)
+                else:
+                    self.work.states[path].memories = memories
+                if reminders is None:
+                    self.work.reminders.pop(path, None)
+                else:
+                    self.work.reminders[path] = reminders
+            for location in locked:
+                self.locks.pop(location).close()
+            raise
+        for agent in attached.values():
+            self.index_activity(agent)
+        return list(attached.values())
+
+    def child_location(self, agent, path):
+        if (not isinstance(path, str) or not path.startswith("/") or "\\" in path
+                or any(part.casefold() in {"", ".", "..", ".git", ".praxis2"} for part in path[1:].split("/"))):
+            raise ToolError("Provide the directory of a direct child Agent.")
+        label = self.relative_agent_path(agent, path)
+        try:
+            location = (self.root / path[1:]).resolve(strict=True)
+        except OSError as exc:
+            raise ToolError(f"Cannot resolve child directory {label}: {exc}") from exc
+        if not location.is_dir() or not location.is_relative_to(agent.directory) or location == agent.directory:
+            raise ToolError("The child must be inside your directory.")
+        if directory_key(self.root, location) != path:
+            raise ToolError("Use the child's canonical path.")
+        target = self.agents.get(path)
+        if target is not None and self.owner_parent(target) != agent.path:
+            raise ToolError(f"{label} is assigned to another Agent.")
+        if target is None:
+            self.check_path(agent, location)
+            if any(other.directory.is_relative_to(location) and not self.work.retired(other.path)
+                   for other in self.agents.values()):
+                raise ToolError(f"{label} contains an existing owner.")
+        return location
+
+    @staticmethod
+    def check_reason(reason):
+        if not isinstance(reason, str) or len(reason) > REASON_LIMIT:
+            raise ToolError(f"Reason must be text of at most {REASON_LIMIT:,} characters.")
+        return reason.strip()
+
+    def dispatch_tasks(self, agent, tasks, compact=None, reason="", wait_for_event=False, *,
+                       structured=False, reuse_memory=False):
+        if type(wait_for_event) is not bool:
+            raise ToolError("wait_for_event must be boolean.")
+        if type(reuse_memory) is not bool:
+            raise ToolError("reuse_memory must be boolean.")
+        compact = checkpoint_text(compact)
+        if reuse_memory and (not structured or compact is not None or tasks == []):
+            raise ToolError("Use reuse_memory with a dispatch and omit compact.")
+        if structured and tasks == []:
+            if compact is not None:
+                raise ToolError("Omit the compact field to check child status. To save memory alone, use compact.")
+            present = self.present_agent_paths(below=agent)
+            with self.changed:
+                children = [child for child in self.work.children(agent) if child.path in present]
+                if wait_for_event:
+                    children = [child for child in children if self.work.active(child.path)]
+                    if not children:
+                        raise ToolError("No direct child has open work. Check status without wait_for_event, "
+                                        "or continue your assignment.")
+                if not children:
+                    return "No direct child Agents."
+                running, busy = self.live_state(time.time_ns() // 1_000_000, present)
+                process_owners = {record["agent"] for record in self.processes.running.values()}
+                lines = ["Direct child status:", "run = executing or about to run; wait = still engaged, awaiting an event; "
+                         "idle = no open work in the scheduler. Deliveries arrive separately with the child's evidence."]
+                for child in children:
+                    status = self.state_name(child.path, running, busy)
+                    suffix = []
+                    if child.paused:
+                        suffix.append("paused for operator review" if child.requires_tool_review else
+                                      "paused; parent can resume with a fresh assignment")
+                    if status == "wait" and child.path in process_owners:
+                        suffix.append("managed process active")
+                    if child_work := self.work.states.get(child.path):
+                        latest = next((task["id"] for task in reversed(child_work.tasks)
+                                       if task["issuer"] == agent.path), None)
+                        if latest is not None:
+                            suffix.append(f"assignment #{latest}")
+                    detail = f" ({'; '.join(suffix)})" if suffix else ""
+                    lines.append(f"{self.relative_agent_path(agent, child.path)}: {status}{detail}")
+                return "\n".join(lines)
+        if not isinstance(tasks, list) or not 1 <= len(tasks) <= 64:
+            raise ToolError("Provide 1–64 task entries.")
+        with self.changed:
+            prepared = []
+            locations = {}
+            state = self.work.states.get(agent.path)
+            if state and (state.stop or state.retired):
+                raise ToolError("This Agent is stopping or decommissioned.")
+            if reuse_memory and not agent.summary:
+                raise ToolError("Supply compact first so the child can inherit your working memory.")
+            for index, item in enumerate(tasks, 1):
+                if not isinstance(item, dict):
+                    raise ToolError(f"Task entry {index} must be an object with a path.")
+                if unknown := item.keys() - Assignment.__annotations__.keys():
+                    fields = ", ".join(sorted(map(str, unknown)))
+                    raise ToolError(f"Task entry {index} has unknown fields: {fields}. "
+                                    "Identify the child by path. Assignment IDs are returned in receipts.")
+                path, task = item.get("path"), item.get("task")
+                operation = item.get("state", "run")
+                if operation not in ("run", "compact", "decommission"):
+                    raise ToolError('Task state must be "run", "compact", or "decommission".')
+                if operation == "run" and (not isinstance(task, str) or not task.strip()):
+                    raise ToolError(f'Task entry {index} needs nonempty task text for state="run".')
+                if operation == "run" and len(task) > 16_000:
+                    raise ToolError(f"Task entry {index} exceeds 16,000 characters. Give the outcome and essential constraints.")
+                if operation != "run" and task not in (None, ""):
+                    raise ToolError(f'state="{operation}" does not take task text.')
+                path = self.resolve_agent_path(agent, path)
+                location = self.child_location(agent, path)
+                target = self.agents.get(path)
+                if (operation != "run" or (not structured and task in COMMANDS)) and (
+                        target is None or self.work.retired(path)):
+                    raise ToolError(f"{self.relative_agent_path(agent, path)} has no commissioned Agent.")
+                if not structured and task == "/compact" and not self.work.active(path) and self.status(target) == "idle":
+                    raise ToolError(f"{self.relative_agent_path(agent, path)} is idle. Append a task to engage it.")
+                if operation == "decommission" and (self.status(target) != "idle" or target.wake_at is not None):
+                    raise ToolError(f'Cannot decommission "{self.relative_agent_path(agent, path)}" while it is running or waiting.')
+                if (operation == "run" and (structured or task not in COMMANDS)
+                        and compact is None and not reuse_memory):
+                    current = self.work.states.get(path)
+                    updating = (structured and current is not None and not current.retired and not current.stop
+                                and any(assignment["issuer"] == agent.path for assignment in current.tasks))
+                    if not updating:
+                        label = self.relative_agent_path(agent, path)
+                        raise ToolError(f'Supply your working memory as compact to start an assignment for "{label}". '
+                                        "Retry the same tasks call with nonempty text in its top-level compact field, "
+                                        "or set reuse_memory=true if your saved checkpoint still applies.")
+                locations[path] = location
+                prepared.append((path, task or None, self.check_reason(item.get("reason", reason)), operation))
+            if reuse_memory and not any(op == "run" for _, _, _, op in prepared):
+                raise ToolError("Use reuse_memory only when dispatching at least one assignment.")
+            if structured and any(op == "decommission" and sum(p == path for p, *_ in prepared) > 1
+                                  for path, _, _, op in prepared):
+                raise ToolError("A decommission entry cannot be combined with other entries for the same Agent.")
+            if any(a != b and a.is_relative_to(b) for a in locations.values() for b in locations.values()):
+                raise ToolError("Dispatch direct children in one batch. Their paths cannot overlap.")
+            recommissioned = []
+            try:
+                for path, location in locations.items():
+                    if self.work.retired(path) and location not in self.locks:
+                        try:
+                            self.take_directory_lock(location)
+                        except RuntimeError as exc:
+                            raise ToolError(str(exc)) from None
+                        recommissioned.append(self.agents[path])
+                new_directories = [location for path, location in locations.items() if path not in self.agents]
+                if new_directories:
+                    for member in self.attach_subtrees(new_directories, agent):
+                        # A new child can bind once the current batch has saved the parent checkpoint.
+                        if not (structured and member.path in locations and not member.rows):
+                            self.bind_context(member)
+                        if member.path not in locations:
+                            self.restore_wake(member)
+                reparented = False
+                for path in locations:
+                    member = self.agents[path]
+                    if self.work.retired(path) and member.parent != agent.path:
+                        member.parent = agent.path
+                        reparented = True
+                if reparented:
+                    self.save_agents()
+                targets = [(self.agents[path], task, why, op) if structured else (self.agents[path], task, why)
+                           for path, task, why, op in prepared]
+                checkpoint = (compact.strip() if compact is not None and
+                              (not structured or any(op == "run" for _, _, _, op in prepared)) else None)
+                accepted = self.work.append_batch(agent, targets, structured=structured,
+                                                  checkpoint=checkpoint, reason=reason)
+            except BaseException:
+                for member in recommissioned:
+                    if self.work.retired(member.path):
+                        self.release_retired_lock(member)
+                raise
+            for path in locations:
+                if not self.work.retired(path):
+                    self.bind_context(self.agents[path])
+            if structured:
+                self.bind_context(agent)
+                results = []
+                for (path, _, version), (_, _, _, operation) in zip(accepted, prepared, strict=True):
+                    label = self.relative_agent_path(agent, path)
+                    if operation != "decommission" and self.agents[path].requires_tool_review:
+                        kind = "Checkpoint request" if operation == "compact" else "Assignment"
+                        results.append(f"{kind} #{version} recorded for {label}. It is paused pending operator "
+                                       "review of interrupted tools. Operator input can resume it after review")
+                    elif operation == "compact":
+                        results.append(f"Checkpoint scheduled for {label} (#{version})")
+                    elif operation == "decommission":
+                        results.append(f"Decommissioned idle Agent {label}")
+                    else:
+                        results.append(f"{label} #{version} assignment pending delivery")
+                return "Accepted: " + ", ".join(results) + "."
+            receipt = ", ".join(f"{self.relative_agent_path(agent, path)} #{version} "
+                                f"{task if task in COMMANDS else 'assignment pending delivery'}"
+                                for path, task, version in accepted)
+            return f"Accepted: {receipt}. Assigned work continues until delivery."
+
+    def ring(self, agent, path, note=None):
+        if not path.startswith("/") or "\\" in path or path.startswith("//"):
+            raise ToolError("Use an absolute logical path, for example / or /engine.")
+        if note is not None and (not isinstance(note, str) or len(note) > 400 or "\n" in note or "\r" in note):
+            raise ToolError("Keep the optional note to one short line.")
+        if any(part in {".", "..", ".git", ".praxis2"} for part in path.split("/")):
+            raise ToolError("Use a canonical Agent path.")
+        with self.changed:
+            directory = (self.root / path.lstrip("/")).resolve(strict=True)
+            if not directory.is_relative_to(self.root) or not directory.is_dir():
+                raise ToolError("Target must be an existing directory in the workspace.")
+            canonical = directory_key(self.root, directory)
+            target = self.agents.get(canonical)
+            if target is None:
+                self.check_path(agent, directory)
+                if any(a.directory.is_relative_to(directory) for a in self.agents.values()):
+                    raise ToolError("Creating this Agent would change an existing parent relationship.")
+                if not agent.summary:
+                    raise ToolError("Compact your working memory with the assignment before ringing a new Agent.")
+                try:
+                    attached = self.attach_subtrees([directory], agent)
+                except RuntimeError as exc:
+                    raise ToolError(str(exc)) from None
+                target = attached[0]
+                self.processes.restore()
+                for member in attached:
+                    if member is not target:
+                        self.bind_context(member)
+                    self.restore_wake(member)
+            if target.parent != agent.path and agent.parent != target.path:
+                raise ToolError("Ring a direct parent or a direct child.")
+            if target.paused:
+                if target.requires_tool_review:
+                    raise ToolError(f"{target.path} is paused after interrupted execution. Check effects and resume from the operator UI.")
+                if target.parent != agent.path:
+                    raise ToolError(f"{target.path} is paused. A fresh assignment from its parent or an operator can resume it.")
+                target.resume()
+            self.bind_context(target)
+            content = f"Ring from Agent {agent.path}."
+            if note and note.strip():
+                content += f" Note: {note.strip()}"
+            self.receive(target, content, "high", agent.path, kind="ring")
+            return f"Wake scheduled for {target.path}."
+
+    @staticmethod
+    def display_text(entry):
+        value = entry.get("content") or ""
+        if not isinstance(value, str):
+            value = "\n".join(part.get("text", "[image]") for part in value)
+        calls = entry.get("tool_calls") or []
+        if calls:
+            value += "\n" + "\n".join(readable_args(call) for call in calls)
+        return value
+
+    def display_entry(self, agent, entry):
+        source = entry.get("source")
+        if not isinstance(source, str) or not source.startswith("/"):
+            return entry
+        label = self.relative_agent_path(agent, source)
+        content = entry["content"]
+        if entry.get("kind") == "ring" and isinstance(content, str):
+            prefix = f"Ring from Agent {source}."
+            if content.startswith(prefix):
+                content = f"Wake from Agent {label}." + content[len(prefix):]
+        return {**entry, "source_relative": label, "content": content}
+
+    def trajectory_entry(self, agent, entry):
+        if RESPONSES_REPLAY in entry:
+            entry = {key: value for key, value in entry.items() if key != RESPONSES_REPLAY}
+        entry = self.display_entry(agent, entry)
+        if "source_relative" in entry:
+            entry = {**entry, "source": entry["source_relative"]}
+        content = entry.get("content")
+        if entry["role"] == "tool" and isinstance(content, str):
+            if match := re.fullmatch(r"error: (/\S*) owns this path\. Use (?:subagents|tasks) or message to coordinate\.", content):
+                label = self.relative_agent_path(agent, match[1])
+                return {**entry, "content": f"error: {label} owns this path. Assign changes to that Agent with tasks."}
+            if entry.get("name") == "ring" and (match := re.fullmatch(r"Wake scheduled for (/.*)\.", content)):
+                label = self.relative_agent_path(agent, match[1])
+                return {**entry, "content": f"Wake scheduled for {label}."}
+        return entry
+
+    def compact_turn_text(self, agent, rows):
+        assistant = rows[0] if rows else {}
+        results = {entry.get("tool_call_id"): entry["content"] for entry in rows[1:] if entry["role"] == "tool"}
+        parts = [assistant["content"]] if assistant.get("content") else []
+        rings = []
+        for call in assistant.get("tool_calls", []):
+            name = call["function"]["name"]
+            result = results.get(call["id"], "Outcome unknown: interrupted tool record.")
+            if name == "ring" and result.startswith("Wake scheduled for "):
+                path = result.removeprefix("Wake scheduled for ").removesuffix(".")
+                rings.append(self.relative_agent_path(agent, path) if path.startswith("/") else path)
+            elif name in {"tasks", "subagents"}:
+                parts.append(f"{name} → {result}")
+            else:
+                parts.append(f"{readable_args(call)} → {result}")
+        if not self.work.states or rings or any(call.get("function", {}).get("name") == "ring"
+                                                for call in assistant.get("tool_calls", [])):
+            parts.insert(0, "Rings actually sent in this compacted turn: " + (", ".join(rings) if rings else "none"))
+        return "\n".join(parts)
+
+    def system_prompt(self, agent):
+        sections = [f"Your working directory is {agent.directory}.",
+                    "Workspace instructions are listed from highest to lowest priority."]
+        for path, instructions in agent.instruction_sources:
+            fence = "`" * max(4, 1 + max((len(run) for run in re.findall(r"`+", instructions)), default=0))
+            sections.append(f"AGENTS.md — {path}\n{fence}\n{instructions}\n{fence}")
+        if agent.path == "/" and self.entry_skill:
+            sections.append("Use the skill explicitly selected by the user in the first user message.")
+        return "\n\n".join(sections)
+
+    @staticmethod
+    def tool_specs(agent, *, inspect=False):
+        specs = INSPECTION_SPECS if inspect else SPECS
+        result = []
+        for tool in specs:
+            function = tool["function"]
+            if function["name"] == "message" and agent.parent is None:
+                continue
+            if function["name"] == "skill":
+                tool = {**tool, "function": {**function, "description": function["description"] +
+                                            "\nAvailable skills:\n" + (agent.skill_descriptions or "(none)")}}
+            result.append(tool)
+        return result
+
+    @staticmethod
+    def responses_reasoning(entry, records, index):
+        if entry.get("reasoning_provider") == "responses":
+            return True
+        # Old Responses rows identify their source in the usage receipt after the tool batch.
+        while index < len(records):
+            receipt = records[index]
+            if receipt.get("kind") == "usage":
+                return str((receipt.get("usage") or {}).get("model", "")).startswith("gpt-")
+            if receipt["role"] == "assistant" or (receipt["role"] == "user" and receipt.get("kind") != "tool_image"):
+                return False
+            index += 1
+        return False
+
+    def messages(self, agent, *, projected_user_rows=None, categories=None, native_replay=False):
+        result = [{"role": "system", "content": self.system_prompt(agent)}]
+        entry_skill = self.entry_skill if agent.path == "/" else None
+        records = agent.rows
+        start = agent.summary_version - 1 if agent.summary_version else 0
+        binding = records[agent.binding_index] if agent.binding_index is not None and agent.binding_index >= start else None
+        index = start
+        if records and records[index]["role"] == "compact":
+            marker = records[index]
+            index += 1
+            block = []
+            while index < len(records) and records[index].get("compact_version") == marker["version"]:
+                block.append(records[index])
+                index += 1
+            body = self.context_text(agent.path, (binding or marker)["snapshot"], marker["content"], marker["time"])
+            tools = [entry for entry in block if entry["role"] != "user"]
+            receipt = self.compact_turn_text(agent, tools)
+            if agent.parent is not None and agent.path not in self.work.states:
+                rung = agent.parent_rung_at_compact or any(agent.is_parent_ring(entry) for entry in tools)
+                status = "at least one confirmed" if rung else "none"
+                parent = self.relative_agent_path(agent, agent.parent)
+                body += f"\n\nParent ring ({parent}) for this assignment as of this checkpoint: {status}."
+            body += "\n\nFrom the compacted turn:\n" + receipt
+            if entry_skill:
+                body = entry_skill + "\n\n" + body
+            images = [part for entry in block if entry["role"] == "user"
+                      for part in entry["content"] if part["type"] == "image_url"]
+            if categories is not None:
+                categories[len(result)] = "compact"
+            result.append({"role": "user", "content": [{"type": "text", "text": body}, *images] if images else body})
+        elif binding:
+            body = self.context_text(agent.path, binding["snapshot"])
+            if entry_skill:
+                body = entry_skill + "\n\n" + body
+            if categories is not None:
+                categories[len(result)] = "event"
+            result.append({"role": "user", "content": body})
+        elif entry_skill:
+            result.append({"role": "user", "content": entry_skill})
+        skipped_updates = agent.superseded_updates(index)
+        skipped_updates.update(agent.superseded_confirmations)
+        initial_tasks = set()
+        initial_memory = {}
+        initial_through = 0
+        if agent.summary_version is None and binding and binding.get("initial"):
+            snapshot = binding["snapshot"]
+            initial_tasks = {task["id"] for task in snapshot["work"]["tasks"]}
+            initial_memory = {member["path"]: member["summary_version"] or 0
+                              for member in snapshot["agents"] if not member.get("summary_indexed")}
+            initial_through = agent.binding_index
+        prior_reads = {}
+        process_calls = {}
+        end = len(records)
+        while index < end:
+            entry = records[index]
+            index += 1
+            kind = entry.get("kind")
+            if (index - 1 in skipped_updates or entry.get("covered_by_compact") or entry["role"] in {"_meta", "tool"}
+                    or kind in {"initial_context", "context_binding", "agent_status", "process_status",
+                                "batch_stats", "related_memory", "related_process", "work_release"}):
+                continue
+            if ((kind == "task_assignment" and entry.get("task_id") in initial_tasks) or
+                    (kind == "memory" and index <= initial_through and (version := entry.get("version")) is not None
+                     and version <= initial_memory.get(entry.get("source"), -1))):
+                continue
+            if kind in {"ring", "task_delivery"}:
+                entry = self.display_entry(agent, entry)
+            message = {key: value for key, value in entry.items() if key in MODEL_FIELDS}
+            if isinstance(self.model, RoutedModel) and native_replay and REASONING_ROUTE in entry:
+                message[REASONING_ROUTE] = entry[REASONING_ROUTE]
+            if native_replay and RESPONSES_REPLAY in entry:
+                message[RESPONSES_REPLAY] = entry[RESPONSES_REPLAY]
+            if self.model.mode != "keep" or (
+                getattr(self.model, "deepseek", False) and message.get("reasoning_content")
+                and self.responses_reasoning(entry, records, index)
+            ):
+                message.pop("reasoning_content", None)
+            if kind == "input" and "task_time" in entry:
+                message["content"] = f"task update {display_time(entry['task_time'])}: {message['content']}"
+            if entry["role"] == "user" and kind == "input" and entry.get("source") == "supervisor":
+                message["content"] = "Automated supervisor message:\n" + message["content"]
+            if kind == "supervisor_note":
+                message["content"] = "Automated supervisor observation:\n" + message["content"]
+            if kind == "task_delivery":
+                message["content"] = self.project_task_delivery(entry)
+            if kind == "process" and (release_start := entry.get("process_release_start")) is not None:
+                if launch := process_calls.get(entry.get("call_id")):
+                    message["content"] = self.project_process_exit(entry["content"], release_start, launch)
+            if categories is not None and entry["role"] == "user" and kind not in {None, "input"}:
+                categories[len(result)] = "event"
+            result.append(message)
+            if projected_user_rows is not None and index > agent.input_through and entry["role"] == "user":
+                projected_user_rows.append(index)
+            if entry["role"] == "assistant" and entry.get("tool_calls"):
+                tools = {}
+                while index < end and records[index]["role"] == "tool":
+                    record = records[index]
+                    tools[record["tool_call_id"]] = {key: value for key, value in record.items() if key in MODEL_FIELDS}
+                    index += 1
+                for call in entry["tool_calls"]:
+                    receipt = tools.get(call["id"], {"role": "tool", "tool_call_id": call["id"],
+                                                   "content": "Interrupted. Actual effects unknown; inspect state before retrying."})
+                    if call["function"]["name"] == "read":
+                        receipt = self.project_read_receipt(call, receipt, prior_reads)
+                    elif call["function"]["name"] == "process":
+                        process_calls[call["id"]] = call
+                    result.append(receipt)
+        return result
+
+    @staticmethod
+    def project_process_exit(content, release_start, launch):
+        if not isinstance(content, str) or not content.endswith("\n" + RELEASE):
+            return content
+        output, release = content[:release_start], content[release_start:]
+        marker = "\nStarted with: "
+        if not release.startswith(marker):
+            return content
+        params, _, rest = release[len(marker):].partition("\n")
+        if len(params) < REFERENCE_MIN_CHARS:
+            return content
+        try:
+            original = json.loads(launch["function"]["arguments"])
+            started = json.loads(params)
+        except (KeyError, TypeError, ValueError):
+            return content
+        if (not isinstance(original, dict) or not isinstance(started, dict)
+                or original.get("action", "spawn") != "spawn" or original.get("name") != started.get("name")):
+            return content
+        shared = []
+        for key in ("argv", "stdin"):
+            value = started.get(key)
+            if (value is not None and value == original.get(key)
+                    and len(json.dumps(value, ensure_ascii=False)) >= REFERENCE_MIN_CHARS):
+                shared.append(key)
+                del started[key]
+        if not shared:
+            return content
+        return (output + marker + json.dumps(started, ensure_ascii=False)
+                + f"\nOriginal process call {launch['id']} above contains {', '.join(shared)}.\n" + rest)
+
+    @staticmethod
+    def project_task_delivery(entry):
+        content = entry["content"]
+        label = entry.get("source_relative")
+        if not label or not (task_ids := entry.get("task_ids")):
+            return content
+        marker = f"\n\n{label}'s final working memory:\n"
+        offset = entry.get("memory_offset")
+        if offset is None:
+            # Older receipts embedded both the original assignments and the final memory.
+            offset = content.find(marker)
+            if offset < 0:
+                return content
+            offset += len(marker)
+        tasks = ", ".join(f"#{task_id}" for task_id in task_ids)
+        status = entry.get("task_status", "delivered")
+        memory = "working memory" if entry.get("partial_delivery") else "final working memory"
+        return (f"Agent {label} {status} assignments {tasks}. Original assignments: history(task_id=...).\n\n"
+                f"{label}'s {memory}:\n{content[offset:]}")
+
+    @staticmethod
+    def project_read_receipt(call, receipt, prior_reads):
+        content = receipt["content"]
+        if not isinstance(content, str):
+            return receipt
+        try:
+            args = json.loads(call["function"]["arguments"])
+            args.pop("reason", None)
+            key = json.dumps(args, sort_keys=True, ensure_ascii=False)
+        except (ValueError, TypeError, AttributeError, KeyError):
+            return receipt
+        previous = prior_reads.pop(key, None)
+        if len(content) < REFERENCE_MIN_CHARS or content.startswith("error:"):
+            return receipt
+        if previous and previous["content"] == content:
+            prior_reads[key] = previous
+            return {**receipt, "content": f"Same read result as tool call {previous['tool_call_id']} above."}
+        prior_reads[key] = receipt
+        return receipt
+
+    def parse_calls(self, assistant):
+        parsed = []
+        seen = set()
+        for call in assistant.get("tool_calls", []):
+            try:
+                call_id = call["id"]
+                function = call["function"]
+                name = function["name"]
+                if not isinstance(call_id, str) or not call_id or call_id in seen:
+                    raise ValueError("invalid or repeated tool-call ID")
+                if not isinstance(name, str):
+                    raise ValueError("invalid tool name")
+                seen.add(call_id)
+                try:
+                    raw = function["arguments"]
+                    try:
+                        args = json.loads(raw, object_pairs_hook=unique_tool_fields)
+                    except json.JSONDecodeError as exc:
+                        if (not exc.msg.startswith("Invalid control character")
+                                or re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", exc.doc)):
+                            raise
+                        args = json.loads(raw, strict=False, object_pairs_hook=unique_tool_fields)
+                        call = {**call, "function": {**function, "arguments": json.dumps(args, ensure_ascii=False)}}
+                    if not isinstance(args, dict):
+                        raise ValueError("arguments must be an object")
+                except json.JSONDecodeError as exc:
+                    args = f"Invalid JSON in {name} arguments at line {exc.lineno}, column {exc.colno}: {exc.msg}."
+                    if "escape" in exc.msg.lower():
+                        args += " JSON strings need two backslashes for a literal backslash."
+                        if name == "edit":
+                            args += " Use literal=true when replacing copied text without a regex."
+                except ToolError as exc:
+                    args = f"{name} arguments: {exc}"
+                except (ValueError, KeyError, TypeError):
+                    args = f"{name} arguments must be a JSON object."
+            except (ValueError, KeyError, TypeError) as exc:
+                raise ModelError(f"Invalid tool call: {exc}") from None
+            parsed.append((call, call_id, name, args))
+        return parsed
+
+    def invoke(self, agent, workspace, call_id, name, args):
+        if isinstance(args, str):
+            raise ToolError(args)
+        if name not in METHODS:
+            raise ToolError(f"Unknown tool: {name}")
+        args = dict(args)
+        reason = self.check_reason(args.pop("reason", ""))
+        if name == "compact":
+            args.setdefault("compact", args.pop("summary", None))
+        if name == "grep":
+            if "glob" in args:
+                if "globs" in args:
+                    raise ToolError("Supply the search paths once, using globs.")
+                glob = args.pop("glob")
+                args["globs"] = [glob] if isinstance(glob, str) else glob
+        if name == "write" and "content" in args:
+            if "text" in args:
+                raise ToolError("Supply whole-file text once, using text.")
+            args["text"] = args.pop("content")
+        if name == "message" and set(args) != {"content"}:
+            raise ToolError("Provide nonempty message content of at most 8,000 characters.")
+        handler = getattr(workspace, name)
+        check_tool_arguments(name, args, METHODS[name], handler)
+        if name == "skill":
+            skill_name = args.get("name")
+            if isinstance(skill_name, str) and (skill_name in agent.loaded_skills
+                                                or (agent.parent is None and self.entry_skill_info
+                                                    and skill_name == self.entry_skill_info["name"])):
+                return f'Skill "{skill_name}" is already loaded in the current context.'
+            response = handler(**args)
+            return ToolResult(response, loaded_skill=args["name"])
+        if name == "process":
+            args["call_id"] = call_id
+        elif name == "tasks":
+            if "tasks" not in args:
+                raise ToolError("Supply tasks as a list, empty for direct child status. "
+                                "To save memory alone, use compact.")
+        elif name == "feedback":
+            args.setdefault("name", None)
+            args.setdefault("content", None)
+        if name in REASONED_TOOLS:
+            args["reason"] = reason
+        return handler(**args)
+
+    @staticmethod
+    def repeated_output_limits(records):
+        failures = 0
+        for entry in reversed(records[-80:]):
+            kind = entry.get("kind")
+            if kind == "input" or (kind == "usage" and (entry.get("usage") or {}).get("tool_calls") == 0):
+                return False
+            if kind == "output_limit":
+                failures += 1
+                if failures >= 2:
+                    return True
+        return False
+
+    def discard_superseded_turn(self, agent, assistant, usage, started):
+        state = self.work.states.get(agent.path)
+        invalid = any(entry.get("kind") == "work_confirmation_invalid" for entry in agent.pending)
+        if not invalid and not (state and state.stop):
+            return False
+        usage.update(follow=False, work_ms=round((time.monotonic() - started) * 1000))
+        note = "The confirmation reply was superseded by new input" if invalid else "Tool execution superseded by stop"
+        self.append(agent, [row("_meta", note, kind="usage", usage=usage,
+                                model_reply=assistant, run_started_ms=agent.turn_started_ms)])
+        agent.usage = usage
+        return True
+
+    def discard_unavailable_turn(self, agent, assistant=None, usage=None):
+        if agent.log_file.parent.is_dir():
+            return False
+        with self.changed:
+            if (root := self.agents["/"]) is not agent and root.log_file.parent.is_dir() and (assistant or usage):
+                self.append(root, [row("_meta", "Agent storage became unavailable during a model turn.",
+                                       kind="unavailable_reply", source=agent.path, model_reply=assistant, usage=usage)])
+            if (self.work.open_directory_assignment(agent.path) is not None
+                    and self.work.directory_is_missing(agent.directory)
+                    and self.work.record_assignment_directory(agent.path, True)):
+                self.work.save((agent.path,))
+            self.work.deliver()
+        return True
+
+    def perform_turn(self, agent, messages, input_through, *, inspect=False, categories=None,
+                     projected_user_rows=None, forced=None, cutoff=0):
+        started = time.monotonic()
+        started_at = time.time_ns() // 1_000_000
+        tools = [] if forced else self.tool_specs(agent, inspect=inspect)
+        short_retry = agent.short_retry or self.repeated_output_limits(agent.rows)
+        try:
+            route_options = ({"project": agent.path, "can_attempt": lambda: not self.draining and not self.stop_event.is_set()}
+                             if isinstance(self.model, RoutedModel) else {})
+            assistant, usage = self.model.complete(messages, tools, short_retry=short_retry, **route_options)
+        except ModelError as exc:
+            if exc.usage is not None:
+                if (not isinstance(exc, (CredentialsUnavailable, InsufficientBalance)) and
+                        not exc.usage.get("native_replay_retry_usage_unavailable")):
+                    self.accept_balance_probe(agent)
+                exc.usage["context_parts"] = context_parts(messages, tools, categories)
+            if forced and exc.output_limited:
+                exc.retryable = True
+            raise
+        else:
+            self.accept_balance_probe(agent)
+        native_replay = usage.pop(RESPONSES_REPLAY, None)
+        if self.discard_unavailable_turn(agent, assistant, usage):
+            return False
+        usage["input_through"] = input_through
+        if projected_user_rows is not None:
+            usage["projected_user_rows"] = projected_user_rows
+        usage["started_at_ms"] = started_at
+        usage["context_parts"] = context_parts(messages, tools, categories)
+        if forced:
+            return self.save_forced_turn(agent, assistant, usage, started, forced)
+        with self.changed:
+            if self.discard_superseded_turn(agent, assistant, usage, started):
+                return False
+        try:
+            calls = self.parse_calls(assistant)
+            if inspect and any(name not in INSPECTION_METHODS for _, _, name, _ in calls):
+                raise ModelError("The model requested a tool outside this read-only inspection.")
+        except ModelError as exc:
+            with self.changed:
+                if self.discard_superseded_turn(agent, assistant, usage, started):
+                    return False
+            exc.usage = usage
+            exc.reply = assistant
+            raise
+        usage["assistant_text_chars"] = len(assistant["content"].strip())
+        usage["tool_calls"] = len(calls)
+        usage["compacted"] = False
+        if self.stop_event.is_set():
+            return False
+        starting_version = agent.summary_version
+        changes = [recovery_call(name, args) for _, _, name, args in calls if tool_changes_workspace(name, args)]
+        with self.changed:
+            if self.discard_superseded_turn(agent, assistant, usage, started):
+                return False
+            if not calls and (not usage["assistant_text_chars"] or
+                              (agent.stop_confirmation and not usage.get("terminal_public_text", True))):
+                raise ModelError("The model returned neither a reply nor tools.", empty_reply=True, usage=usage,
+                                 reply=assistant)
+            if calls:
+                agent.stop_confirmation = None
+            if changes:
+                planned = limit_text("\n".join(changes), 0, 2400, hint="More tool calls were requested in this batch.")
+                self.append(agent, [row("_meta", planned, kind="tools_started")])
+        retained = []
+        result = []
+        workspace = WorkspaceTools(self, agent, task_cutoff=cutoff)
+        ratio = (usage.get("prompt_tokens") or 0) / usage.get("context_window", self.model.window)
+        result_budget = min(self.max_result_chars, 7000) if ratio >= self.hard else self.max_result_chars
+        remaining = result_budget
+        loaded_in_batch = set()
+        images = []
+        wait_for_event = False
+        tool_failed = False
+        spawned = 0
+        running_log_read = None
+        wait_on_log = False
+        for call, call_id, name, args in calls:
+            if self.discard_unavailable_turn(agent, assistant, usage):
+                return False
+            billing = None
+            feedback = None
+            try:
+                with self.changed:
+                    if (state := self.work.states.get(agent.path)) and state.stop:
+                        raise ToolError("The current work is stopping.")
+                response = self.invoke(agent, workspace, call_id, name, args)
+            except (OSError, ToolError, TypeError, ValueError, KeyError, re.error) as exc:
+                response = f"error: {exc}"
+                tool_failed = True
+            else:
+                wait_for_event |= ((name in {"compact", "tasks", "process"} and args.get("wait_for_event") is True) or
+                                   (name == "start_process" and args.get("wait_for_exit") is True))
+                if name == "process" and args.get("action", "spawn") == "spawn":
+                    spawned += 1
+                if name == "compact":
+                    continue
+            retained.append(call)
+            tool_meta = {}
+            if isinstance(response, ToolResult):
+                billing = response.billing_nano
+                feedback = response.feedback
+                if (skill := response.loaded_skill) is not None:
+                    if skill in loaded_in_batch:
+                        response.text = f'Skill "{skill}" is already loaded in the current context.'
+                    elif len(response.text) <= remaining:
+                        tool_meta["loaded_skill"] = skill
+                        loaded_in_batch.add(skill)
+                    else:
+                        if len(response.text) <= result_budget:
+                            hint = "Retry skill by itself."
+                        elif len(response.text) <= self.max_result_chars:
+                            hint = "Save a checkpoint with compact, then retry skill."
+                        else:
+                            hint = "The skill exceeds the tool result budget even on its own."
+                        response.text = f'error: Skill "{skill}" was not loaded. {hint}'
+                        tool_failed = True
+                if len(calls) == 1 and response.running_log is not None:
+                    selection = {key: value for key, value in args.items() if key not in {"file", "reason"}}
+                    running_log_read = (response.running_log, selection, response.text)
+                    wait_on_log = not projected_user_rows and running_log_read == agent.last_running_log_read
+                    if wait_on_log:
+                        response.text += "\nThe log read is unchanged. Waiting for the next event."
+                text = response.text
+                if response.image:
+                    if ratio >= self.extreme:
+                        text += (" [The read-only context is too full to attach this image.]" if inspect else
+                                 " [Image deferred until after the context checkpoint. Read this file again afterward.]")
+                    elif images:
+                        text += " [One image per tool batch. Read this file on its own to see it.]"
+                    else:
+                        images.append({"type": "image_url", "image_url": {"url": response.image}})
+                response = text
+            if remaining <= 0:
+                rendered = limit_text(str(response), 0, 220, hint="Read a narrower range to see details.")
+            else:
+                rendered = limit_text(str(response), 0, max(200, remaining))
+            remaining -= len(rendered)
+            if billing is not None:
+                tool_meta["billing_nano"] = billing
+            if feedback is not None:
+                tool_meta["feedback"] = feedback
+            result.append(row("tool", rendered, tool_call_id=call_id, name=name, **tool_meta))
+        if images:
+            result.append(row("user", [{"type": "text", "text": "Image from the preceding read call:"}, *images],
+                              kind="tool_image"))
+        agent.last_running_log_read = None if wait_on_log else running_log_read
+        follow = bool(calls) and (tool_failed or not (wait_for_event or wait_on_log))
+        usage["work_ms"] = round((time.monotonic() - started) * 1000)
+        usage["follow"] = follow
+        with self.changed:
+            if self.discard_unavailable_turn(agent, assistant, usage):
+                return False
+            if not calls and self.discard_superseded_turn(agent, assistant, usage, started):
+                return False
+            usage["compacted"] = agent.summary_version != starting_version
+            assistant.pop("tool_calls", None)
+            if retained:
+                assistant["tool_calls"] = retained
+            if retained or assistant["content"] or assistant.get("reasoning_content") or not usage["compacted"]:
+                result.insert(0, {**row("assistant", assistant["content"]), **assistant})
+                if native_replay is not None and not usage["compacted"]:
+                    result[0][RESPONSES_REPLAY] = native_replay
+            if usage["compacted"]:
+                for entry in result:
+                    entry["compact_version"] = agent.summary_version
+            result.append(row("_meta", "", kind="usage", usage=usage, run_started_ms=agent.turn_started_ms))
+            self.append(agent, result)
+            agent.usage = usage
+            if follow and spawned == len(calls) and agent.grace_due is None:
+                # Give quick exits the usual event collection window before requesting another model turn.
+                self.schedule(agent, self.high_delay, debounce=True)
+            follow = self.after_turn(agent, assistant, calls, inspect, cutoff, follow)
+            current_tokens = usage.get("prompt_tokens")
+            focused = ratio >= self.soft or 0 < self.focused_tokens <= (current_tokens or 0)
+            if ratio >= self.extreme and not inspect and agent.summary_version == starting_version and not usage["compacted"]:
+                agent.forced = "compact" if follow else "pressure"
+                self.receive(agent, "[EXTREME] The context is nearly full.",
+                             "high", "harness", kind="context_extreme")
+                follow = True
+            elif focused and not usage["compacted"] and calls:
+                band = "degrade" if ratio >= self.hard else "economic" if ratio >= self.economic else "focused"
+                next_step = {
+                    "focused": "Consider saving memory at a natural checkpoint.",
+                    "economic": "Cached input can still be billed each round. Save memory when you finish a phase "
+                                "or before you open a new line of work.",
+                    "degrade": "Finish the check already in progress, then use compact before starting new work. "
+                               "Save the decisions, evidence, and next action you need to resume.",
+                }[band]
+                if inspect:
+                    next_step = "Finish your read-only answer from the evidence you have."
+                warning = f"[{band.upper()}] Last input was {current_tokens:,} tokens ({ratio:.0%} of the window). {next_step}"
+                kind = f"context_{band}"
+                if kind not in agent.context_bands:
+                    agent.context_bands.add(kind)
+                    self.receive(agent, warning, None, "harness", kind=kind)
+        return follow
+
+    def save_forced_turn(self, agent, assistant, usage, started, forced):
+        text = (assistant.get("content") or "").strip()
+        if not text or assistant.get("tool_calls") or not usage.get("terminal_public_text", True):
+            raise ModelError("The required checkpoint did not return a complete tool-free reply.",
+                             retryable=True, empty_reply=True, usage=usage, reply=assistant)
+        with self.changed:
+            state = self.work.states.get(agent.path)
+            request = state.commands[0] if forced == "work_compact" else None
+            follow = forced == "compact" or (forced == "work_compact" and
+                     (not request.get("requested") or (bool(state.tasks) and not self.work.dependencies(agent))))
+            usage.update(compacted=True, follow=follow, tool_calls=0,
+                         work_ms=round((time.monotonic() - started) * 1000), checkpoint=forced)
+            reasoning = {key: assistant[key] for key in ("reasoning_content", "reasoning_provider", REASONING_ROUTE)
+                         if key in assistant}
+            self.append(agent, [row("assistant", assistant.get("content") or "", **reasoning),
+                               row("_meta", "", kind="usage", usage=usage, run_started_ms=agent.turn_started_ms)])
+            snapshot = self.snapshot(agent)
+            if forced == "stop":
+                # The stop closes old work. Queued assignments arrive only after the stop completes.
+                snapshot["work"]["tasks"] = []
+                self.work.finish_stop(agent, text, snapshot)
+            else:
+                requester = request["issuer"] if request and request.get("requested") else None
+                version = self.compact(agent, text, snapshot, delivered_to=(requester,))
+                if requester in self.agents:
+                    target = self.agents[requester]
+                    label = self.relative_agent_path(target, agent.path)
+                    self.receive(target, f"Working memory from Agent {label}:\n{text}", "high", agent.path,
+                                 kind="memory", version=version)
+                if forced == "work_compact":
+                    state.commands.pop(0)
+                    self.work.save((agent.path,))
+            agent.usage = usage
+        return follow
+
+    def after_turn(self, agent, assistant, calls, inspect, cutoff, follow):
+        state = self.work.states.get(agent.path)
+        if not state or not state.tasks or state.stop or inspect:
+            return follow
+        if (calls or state.commands or any(task["id"] > cutoff for task in state.tasks)
+                or any(entry.get("priority") == "high" for entry in agent.pending)):
+            agent.stop_confirmation = None
+            return follow
+        dependencies = self.work.dependencies(agent)
+        confirmation = "wait" if dependencies else "deliver"
+        if agent.stop_confirmation != confirmation:
+            changed = agent.stop_confirmation is not None
+            agent.stop_confirmation = confirmation
+            if dependencies:
+                prompt = ("You are proposing to wait. Active dependencies: "
+                          + json.dumps(dependencies, ensure_ascii=False) + ".")
+                if dependencies.keys() == {"processes"} and self.owner_parent(agent) is not None:
+                    prompt += ("\nYou can deliver once you have no active dependencies. If the work is ready and "
+                               'these processes only keep a preview available, call process(action="handoff", '
+                               'name=...) for each preview process your parent still needs. Handoff keeps the '
+                               "process running under your parent. Keep processes whose results you still need.")
+                prompt += ("\nLook at your active assignments above. What can you investigate, verify, or prepare "
+                           "now? Could you resequence independent work so less time is spent waiting? ")
+                if "subagents" in dependencies:
+                    prompt += ("If your next decision needs a child result and your saved working memory is current, "
+                               "call tasks(tasks=[], wait_for_event=true) to yield until new input. ")
+                prompt += ("If there is useful work, call a tool. Otherwise put your updated working memory in the "
+                           "reply itself and use no tools, including compact or memory. Your assignments and other "
+                           "active Harness-held items stay open.")
+            else:
+                assignment_ids = ", ".join(f"#{task['id']}" for task in state.tasks)
+                prompt = (f"There are no active dependencies. A second reply without tools closes every open "
+                          f"assignment ({assignment_ids}) and puts you in idle. Re-read the goals and requirements. "
+                          "What evidence shows the intended outcomes work at the required quality? "
+                          "Deliver this way only when every listed assignment is resolved. ")
+                if len(state.tasks) > 1:
+                    prompt += ('If only some assignments are ready, call compact with completed_task_ids '
+                               'for those IDs and include their acceptance evidence. ')
+                prompt += (
+                          "If you finished a slice and the larger outcome remains open, share the verified slice "
+                          "with its owner and take the next independent step. Use a timer if a concrete external "
+                          "condition needs rechecking.\n"
+                          "If ready to deliver, use no tools. Write the checkpoint as your own working memory "
+                          "for a future return to this directory. Keep consequential evidence, decisions, "
+                          "and hard-to-recover lessons. Your assignments and all Harness-held notes will be "
+                          "released on delivery. Carry forward any information from them you would need again.")
+            if changed:
+                prompt = "The active dependencies changed. The previous confirmation is invalid.\n" + prompt
+            self.receive(agent, prompt, "high", "harness", kind="work_confirm", confirmation=confirmation)
+            return True
+        agent.stop_confirmation = None
+        text = assistant["content"].strip()
+        snapshot = self.snapshot(agent)
+        if dependencies:
+            self.compact(agent, text, snapshot)
+            return False
+        snapshot["work"]["tasks"] = []
+        self.work.finish(agent, "delivered", cutoff, text, snapshot)
+        return False
+
+    def run_scheduler(self):
+        while not self.stop_event.is_set():
+            credentials_hold = self.credentials_hold
+            if credentials_hold is not None and not self.hold:
+                try:
+                    self.model.key()
+                except CredentialsUnavailable:
+                    with self.changed:
+                        self.changed.wait_for(self.stop_event.is_set, timeout=CREDENTIALS_RECHECK_S)
+                    continue
+                with self.changed:
+                    # A request already in flight may have rejected credentials during this check.
+                    if self.credentials_hold is credentials_hold:
+                        self.credentials_hold = None
+                        self.revision += 1
+                        self.changed.notify_all()
+            with self.changed:
+                if self.stop_event.is_set():
+                    return
+                if self.credentials_hold and not self.hold:
+                    continue
+                if self.non_probe_hold_reason or self.draining or self.balance_probe is not None:
+                    self.changed.wait()
+                    continue
+                now = time.monotonic()
+                if self.concurrency_resume_at > now:
+                    self.changed.wait(self.concurrency_resume_at - now)
+                    continue
+                if self.concurrency_probe_at is not None and now >= self.concurrency_probe_at:
+                    self.provider_turn_limit += 1
+                    self.concurrency_probe_at = (now + CONCURRENCY_RECOVERY_S
+                                                 if self.provider_turn_limit < self.turn_limit else None)
+                free = self.provider_turn_limit - sum(agent.active for agent in self.agents.values())
+                if free <= 0:
+                    self.changed.wait(None if self.concurrency_probe_at is None else self.concurrency_probe_at - now)
+                    continue
+                if self.balance_retry_at is not None:
+                    if self.balance_retry_at > now:
+                        self.changed.wait(self.balance_retry_at - now)
+                        continue
+                    free = 1
+                started, next_due = self.schedule_ready_turns(now, free)
+                if not started:
+                    self.changed.wait(None if next_due is None else max(0, next_due - now))
+
+    def scheduled_wakes(self):
+        for agent in self.agents.values():
+            due = agent.wake_at
+            state = self.work.states.get(agent.path)
+            stopping = state and state.stop and agent.forced != "stop"
+            if due is not None and not (agent.active or agent.paused or stopping or self.work.retired(agent.path)):
+                yield agent, due
+
+    def schedule_ready_turns(self, now, free):
+        ready = []
+        next_due = None
+        for agent, due in self.scheduled_wakes():
+            if due <= now:
+                ready.append((due, agent.path, agent))
+            elif next_due is None or due < next_due:
+                next_due = due
+        started = 0
+        for _, _, agent in sorted(ready):
+            self.set_active(agent, True)
+            if self.balance_retry_at is not None:
+                self.balance_probe = agent
+            self.workers.submit(self.execute_scheduled_turn, agent)
+            started += 1
+            if started == free:
+                break
+        return started, next_due
+
+    def accept_balance_probe(self, agent):
+        if self.balance_probe is agent:
+            with self.changed:
+                self.balance_probe = None
+                self.balance_retry_at = None
+                self.revision += 1
+                self.changed.notify_all()
+
+    def execute_scheduled_turn(self, agent):
+        try:
+            if self.stop_event.is_set():
+                return
+            if self.balance_probe is agent and hasattr(self.model, "account_balance"):
+                balance = self.account_balance()
+                if not balance.get("stale") and balance.get("available") is False:
+                    return
+            # A slow workspace should occupy only its worker slot, never the scheduler lock.
+            try:
+                storage_ready = agent.log_file.parent.is_dir()
+            except OSError:
+                storage_ready = False
+            if not storage_ready:
+                with self.changed:
+                    agent.storage_retry_at = time.monotonic() + DIRECTORY_CHECK_S
+                    if agent.queued_started_ms is None:
+                        agent.queued_started_ms = agent.grace_started_ms or time.time_ns() // 1_000_000
+                    agent.grace_started_ms = None
+                    if self.balance_probe is agent:
+                        self.balance_probe = None
+                return
+            self.run_turn(agent)
+        except Exception:
+            LOG.exception("Could not prepare a turn for %s", agent.directory)
+            with self.changed:
+                agent.paused = True
+                agent.turn_started_ms = None
+                self.report_pause(agent)
+        finally:
+            with self.changed:
+                if self.balance_probe is agent:
+                    self.balance_probe = None
+                    self.balance_retry_at = time.monotonic() + BALANCE_RETRY_S
+                self.set_active(agent, False)
+                self.release_locks_when_stopped()
+                self.changed.notify_all()
+
+    def run_turn(self, agent):
+        with self.changed:
+            if self.stop_event.is_set():
+                return
+            if agent.storage_retry_at:
+                agent.grace_started_ms = None
+            agent.storage_retry_at = 0.0
+            deadline = agent.wake_at
+            now = time.monotonic()
+            if (deadline is None or deadline > now or self.non_probe_hold_reason or self.draining
+                    or self.concurrency_resume_at > now
+                    or (self.balance_retry_at is not None and self.balance_probe is not agent)):
+                if self.balance_probe is agent:
+                    self.balance_probe = None
+                return
+            if (queued := agent.queued_started_ms) is not None:
+                when = timestamp()
+                if queued < milliseconds(when):
+                    self.record_metadata(agent, "scheduled_wait", when, wait_started_ms=queued)
+                agent.queued_started_ms = None
+            agent.turn_started_ms = agent.grace_started_ms or time.time_ns() // 1_000_000
+            self.bind_context(agent)
+            self.flush(agent)
+            # Visibility events added during binding are included in this request.
+            agent.due = None
+            agent.grace_due = None
+            agent.grace_started_ms = None
+            projected_user_rows = []
+            categories = {}
+            native_replay = getattr(self.model, "replay", None) == "native"
+            messages = self.messages(agent, projected_user_rows=projected_user_rows, categories=categories,
+                                     native_replay=native_replay)
+            forced = agent.forced
+            agent.forced = None
+            cutoff = self.work.sequence
+            if forced:
+                instruction = ("Save your final working memory now. The assignment was stopped; report actual "
+                               "progress and open work." if forced == "stop" else
+                               "Save what you need to remember when you resume. "
+                               "Keep your decisions, evidence, constraints, and unresolved work.")
+                categories[len(messages)] = "event"
+                messages.append({"role": "user", "content": instruction +
+                                 " Put the checkpoint directly in your response as plain text. Tools are unavailable."})
+            agent.last_request = [
+                {key: value for key, value in message.items() if key not in {RESPONSES_REPLAY, REASONING_ROUTE}}
+                if RESPONSES_REPLAY in message or REASONING_ROUTE in message else message
+                for message in messages
+            ] if native_replay else messages
+            input_through = len(agent.rows)
+            agent.input_through = input_through  # A subsequent event can arrive before this request's receipt.
+            inspect = agent.inspect_assignment
+        try:
+            follow = self.perform_turn(agent, messages, input_through,
+                                       inspect=inspect, categories=categories,
+                                       projected_user_rows=projected_user_rows, forced=forced, cutoff=cutoff)
+        except ModelError as exc:
+            with self.changed:
+                run_started_ms = agent.turn_started_ms
+                agent.turn_started_ms = None
+                deferred = {}
+                if isinstance(exc, CredentialsUnavailable):
+                    self.interrupt_pending_grace()
+                    self.credentials_hold = object()
+                    deferred = {"credentials_unavailable": True, "balance_insufficient": False}
+                elif isinstance(exc, InsufficientBalance):
+                    self.interrupt_pending_grace()
+                    self.balance_retry_at = time.monotonic() + BALANCE_RETRY_S
+                    deferred = {"credentials_unavailable": False, "balance_insufficient": True}
+                elif isinstance(exc, ConcurrencyLimit):
+                    now = time.monotonic()
+                    self.provider_turn_limit = min(self.provider_turn_limit, exc.limit)
+                    if self.provider_turn_limit < self.turn_limit:
+                        self.concurrency_probe_at = now + CONCURRENCY_RECOVERY_S
+                    self.concurrency_resume_at = now + min(self.retry_delay, 5)
+                    deferred = {"provider_concurrency_limit": exc.limit}
+                if self.discard_unavailable_turn(agent, exc.reply, exc.usage):
+                    return
+                self.flush(agent)
+                if deferred:
+                    if isinstance(exc, (CredentialsUnavailable, InsufficientBalance)):
+                        deferred["provider_hold"] = self.provider
+                    agent.forced = forced
+                    self.schedule(agent, 0)
+                    self.append(agent, [row("_meta", str(exc), kind="error", paused=False,
+                                            faults=agent.faults, short_retry=agent.short_retry,
+                                            retry_checkpoint=forced, input_through=input_through,
+                                            run_started_ms=run_started_ms, usage=exc.usage, **deferred)])
+                    return
+                if exc.usage:
+                    agent.usage = exc.usage
+                fresh_assignment = agent.assignment_index >= input_through
+                transport = isinstance(exc, ModelTransportError)
+                transport_receipt = {}
+                if transport:
+                    agent.transport_faults += 1
+                    delay = (max(0.1, exc.retry_at - time.time()) if isinstance(exc, RoutesWaiting)
+                             else self.transport_retry_delay(agent))
+                    agent.transport_retry_at = time.monotonic() + delay
+                    transport_receipt = {"transport_faults": agent.transport_faults,
+                                         "transport_retry_epoch": time.time() + delay}
+                else:
+                    agent.transport_faults = 0
+                    agent.transport_retry_at = 0.0
+                    agent.faults += 1
+                retryable = transport or (exc.retryable and agent.faults <= 4 and not exc.overflow)
+                if forced and not retryable:
+                    agent.paused = True
+                    agent.short_retry = False
+                    if forced == "stop":
+                        self.work.states[agent.path].stop["phase"] = "blocked"
+                        self.work.save((agent.path,))
+                elif fresh_assignment and not forced and not transport:
+                    agent.resume()
+                elif not forced and (exc.output_limited or exc.empty_reply) and agent.faults == 1:
+                    agent.short_retry = True
+                    if agent.stop_confirmation:
+                        next_step = ("Your pending confirmation still applies. If ready to wait or deliver, "
+                                     "write a shorter working checkpoint in your reply without tools. "
+                                     "If useful work remains, take one concrete step.")
+                    else:
+                        next_step = ("Finish your read-only answer from the evidence you have."
+                                     if inspect else "Take one small next step.")
+                    if exc.output_limited and not inspect and not agent.stop_confirmation:
+                        reply_calls = (exc.reply or {}).get("tool_calls")
+                        dispatch = isinstance(reply_calls, list) and any(
+                            isinstance(call, dict) and isinstance(function := call.get("function"), dict)
+                            and function.get("name") == "tasks" for call in reply_calls
+                        )
+                        if dispatch:
+                            next_step = ("Send the highest-impact task update first. State the change in a short "
+                                         "paragraph and cite the earlier assignment or evidence. Omit unchanged "
+                                         "compact for open work. Send other updates in separate calls.")
+                        else:
+                            next_step += (" For a file change, write one small line range with overwrite=true "
+                                          "on an existing file, or edit one match. Preserve the rest of the file.")
+                    failure = "was empty" if exc.empty_reply else "exhausted its output budget"
+                    self.receive(agent, f"The previous answer {failure}. {next_step} No previous tools ran.",
+                                 "high", "harness", kind="empty_reply" if exc.empty_reply else "output_limit")
+                elif retryable:
+                    agent.forced = forced
+                    if exc.protocol_error or (forced and (exc.output_limited or exc.empty_reply)):
+                        agent.short_retry = True
+                    delay = 0 if transport else self.retry_delay
+                    if exc.protocol_error and agent.faults == 1:
+                        delay = 0
+                    due = time.monotonic() + delay
+                    agent.due = min(agent.due, due) if agent.due is not None else due
+                    if str(exc).startswith("Invalid tool"):
+                        self.receive(agent, str(exc), "high", "harness", kind="validation")
+                else:
+                    agent.paused = True
+                    agent.short_retry = False
+                rejected = {"model_reply": exc.reply} if exc.reply else {}
+                if forced and retryable:
+                    rejected["retry_checkpoint"] = forced
+                self.append(agent, [row("_meta", str(exc), kind="error", usage=exc.usage,
+                                        paused=agent.paused, faults=agent.faults, short_retry=agent.short_retry,
+                                        input_through=input_through, run_started_ms=run_started_ms,
+                                        **rejected, **transport_receipt)])
+                if agent.paused:
+                    self.report_pause(agent)
+            return
+        except Exception as exc:
+            with self.changed:
+                run_started_ms = agent.turn_started_ms
+                agent.turn_started_ms = None
+                if self.discard_unavailable_turn(agent):
+                    return
+                LOG.exception("Agent %s failed", agent.path)
+                self.flush(agent)
+                self.append(agent, [row("_meta", f"{type(exc).__name__}: {exc}", kind="error", paused=True,
+                                        requires_tool_review=True, input_through=input_through,
+                                        run_started_ms=run_started_ms)])
+                agent.paused = True
+                agent.requires_tool_review = True
+                agent.short_retry = False
+                self.report_pause(agent)
+            return
+        with self.changed:
+            agent.turn_started_ms = None
+            if self.discard_unavailable_turn(agent):
+                return
+            self.flush(agent)
+            agent.faults = 0
+            agent.transport_faults = 0
+            agent.transport_retry_at = 0.0
+            agent.short_retry = False
+            if follow:
+                agent.due = time.monotonic()
+
+    def wait_for_idle(self, timeout, *, summary=False):
+        def idle():
+            return not self.processes.running and all(
+                not agent.active and (agent.wake_at is None or agent.paused)
+                and not self.work.active(agent.path)
+                and not any(note["due"] is not None for note in self.work.view(agent, details=False)["memories"])
+                for agent in self.agents.values() if not self.work.retired(agent.path)
+            )
+
+        with self.changed:
+            self.changed.wait_for(lambda: idle() or self.stop_event.is_set(), timeout=timeout)
+            if summary:
+                held = self.hold_reason is not None or self.stop_event.is_set()
+                due = None if held else min((due for _, due in self.scheduled_wakes()), default=None)
+                return {"workspace": str(self.root), "idle": idle(),
+                        "active_turns": sum(agent.active for agent in self.agents.values()),
+                        "managed_processes": len(self.processes.running),
+                        "scheduling_held": held,
+                        "next_agent_wake_in_s": None if due is None else max(0, round(due - time.monotonic()))}
+        present = self.present_agent_paths()
+        with self.changed:
+            return {**self.overview(present=present), "idle": idle()}
+
+    def overview(self, *, previews=True, present=None):
+        with self.changed:
+            present = self.present_agent_paths() if present is None else present
+            now = time.monotonic()
+            wall = time.time_ns() // 1_000_000
+            processes = [self.process_view(record) for record in self.processes.running.values() if record["agent"] in present]
+            running, busy = self.live_state(wall, present)
+            children = {}
+            if previews:
+                for member in self.agents.values():
+                    if member.path in present and not self.work.retired(member.path):
+                        children.setdefault(self.owner_parent(member), []).append(member)
+            states = []
+            for agent in self.agents.values():
+                if agent.path not in present:
+                    continue
+                cutoff = agent.activity.compact_ms
+                before, after = agent.usage_index.split(cutoff)
+                work, work_after = agent.work_index.split(wall, cutoff, running.get(agent.path))
+                nonidle, nonidle_after = agent.active_index.split(wall, cutoff, busy.get(agent.path))
+                timing = {"run_ms": work, "non_idle_ms": nonidle,
+                          "run_since_compact_ms": work_after, "non_idle_since_compact_ms": nonidle_after,
+                          "run_live": running.get(agent.path, wall) < wall,
+                          "non_idle_live": busy.get(agent.path, wall) < wall}
+                parent = self.owner_parent(agent)
+                state = {"path": agent.path, "parent": parent, "directory": str(agent.directory),
+                               "label": posixpath.relpath(agent.path, parent) if parent else str(agent.directory),
+                               "status": ("decommissioned" if self.work.retired(agent.path)
+                                          else self.state_name(agent.path, running, busy)),
+                               "work": deepcopy(self.work.view(agent, children.get(agent.path, ()), details=previews)),
+                               "pending": len(agent.pending), "paused": agent.paused,
+                               "before_compact": before, "since_compact": after,
+                               "timing": timing,
+                               "wake_in_s": None if agent.wake_at is None else max(0, round(agent.wake_at - now)),
+                               "latest": agent.rows[-1]["time"] if agent.rows else None,
+                               "usage": agent.usage, "rows": len(agent.rows)}
+                if previews:
+                    reply = agent.last_assistant
+                    compact_time = agent.rows[agent.summary_version - 1]["time"] if agent.summary_version else None
+                    state.update(summary=agent.summary, summary_time=compact_time,
+                                 last_assistant={"time": reply["time"], "content": reply["content"][:1600]} if reply else None,
+                                 visible_paths=[*(member.path for member in self.ancestors(agent)),
+                                                agent.path, *(member.path for member in children.get(agent.path, ()))])
+                states.append(state)
+            return {"workspace": str(self.root), "model": self.model.model,
+                    "provider": self.provider, "reasoning_effort": getattr(self.model, "effort", None),
+                    "reasoning_replay": getattr(self.model, "replay", self.model.mode),
+                    "context_window": self.model.window,
+                    "entry_skill": self.entry_skill_info.copy() if self.entry_skill_info else None,
+                    "revision": self.revision, "agents": states, "scheduling_held": self.hold_reason is not None,
+                    "scheduling_hold_reason": self.hold_reason,
+                    "processes": processes}
+
+    def workspace_overview(self, overview):
+        """Translate internal history keys at the HTTP boundary."""
+        root = self.agents["/"]
+
+        def path(key):
+            if key is None:
+                return None
+            if key.startswith("/"):
+                # Internal registry keys are already normalized, workspace-relative paths.
+                return key[1:] or "."
+            return self.relative_agent_path(root, key)
+
+        for agent in overview["agents"]:
+            agent["path"] = path(agent["path"])
+            agent["parent"] = path(agent["parent"])
+            if "visible_paths" in agent:
+                agent["visible_paths"] = [path(key) for key in agent["visible_paths"]]
+            for task in agent["work"].get("tasks", ()):
+                task["issuer"] = path(task["issuer"])
+            for child in agent["work"].get("subagents", ()):
+                child["path"] = path(child["path"])
+                for task in child["tasks"]:
+                    task["issuer"] = path(task["issuer"])
+        for process in overview["processes"]:
+            process["agent"] = path(process["agent"])
+            process["status"] = "run"
+        return overview
