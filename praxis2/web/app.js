@@ -605,9 +605,12 @@ async function refreshBalance() {
             if (window?.fresh === false && window.reset_at != null && window.reset_at <= Date.now() / 1000) {
               return windowLabels.get(name) + " 已到重置时间，待读数";
             }
-            return windowLabels.get(name) + " " + (window?.fresh === false
+            const reading = windowLabels.get(name) + " " + (window?.fresh === false
               ? "读数已过期" : window?.remaining_percent == null
                 ? "暂无读数" : percent.format(window.remaining_percent) + "%");
+            return window?.fresh && window.reset_at != null
+              ? reading + "（" + new Date(window.reset_at * 1000).toLocaleString() + " 重置）"
+              : reading;
           }).join(" / ");
         }
         const exhausted = (route.windows || []).filter(window => window.exhausted);

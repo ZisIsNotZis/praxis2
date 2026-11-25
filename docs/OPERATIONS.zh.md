@@ -56,6 +56,10 @@ PRAXIS2_MODEL_BASE_URL=https://example.net/v1 PRAXIS2_MODEL_ID=MODEL \
 
 所有候选线路都在等待时，项目至多等一分钟就重新检查共享路由状态和已配置的本地额度文件。其他项目报告的线路恢复或新额度可以提前解除等待，服务端冷却仍按原定时间执行。
 
+额度采集需要核对账号和额度池。ChatGPT 可在 [Usage](https://chatgpt.com/settings/usage) 查看应用限制。公开的 Sign in with ChatGPT 接口说明了额度拒绝和恢复流程，未提供 Praxis2 可调用的周百分比查询。仅当额度来源明确覆盖当前 Praxis2 授权消耗的额度池时，才将周读数用于保留判断。Codex 的周读数和相同的登录邮箱不足以建立这个对应。参见 [OpenAI 额度错误说明](https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery)。
+
+火山按账号从 [Coding Plan 控制台](https://docs.volcengine.com/docs/ark/coding-plan-personal-faq?lang=zh) 或已登录且身份匹配的 `arkcli usage plan --product coding-plan` 读取 5 小时、周和月三个窗口。Pi 中的推理 Key 缺少查询所需的控制面身份。服务端明确报出某个窗口耗尽及重置时间时，可显示该窗口 0%，其他窗口仍各自等待读数。DeepSeek 官方线路通过 [余额接口](https://api-docs.deepseek.com/zh-cn/api/get-user-balance/) 读取币种和金额，需要官方 API Key。
+
 2026-11-25 20:10:33 至 20:30（UTC+8），Vibe 根目录与一级项目轨迹的抽样中，224 条等待回执的最长间隔约 30 秒。等待回执可以只反映本地重新选路，实际线路请求单看该回执的尝试列表。同期 343 条 ChatGPT 成功用量回执中，336 条请求使用了至少一项历史原生重放，其余 7 条没有可计入的历史重放项。样本未记录重放降级。成功请求的输入中位数为 68,410 token，输入总计 22,653,334 token，其中 7,315,584 token 命中缓存（约 32.3%）。请求耗时中位数约 14.6 秒。此处的 token 统计用于比较上下文成本，订阅余量以额度窗口读数为准。
 
 同日 21:19（UTC+8），火山主账号在耗尽冷却截至 21:19:19 后重新可选，首条成功请求于 21:19:57 开始。约 21:21 的根目录与一级项目轨迹抽样中，已见 22 条该账号成功回执，涉及根和四个项目，其中三条带 ChatGPT 失败尝试。根线路为自动选择且当前选中火山。这验证了实际回退与恢复请求，套餐百分比仍缺测。
