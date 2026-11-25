@@ -2471,7 +2471,11 @@ class Harness:
                     self.record_metadata(agent, "scheduled_wait", when, wait_started_ms=queued)
                 agent.queued_started_ms = None
             agent.turn_started_ms = agent.grace_started_ms or time.time_ns() // 1_000_000
-            self.bind_context(agent)
+            previous = agent.rows[-1] if len(agent.rows) else {}
+            waiting = (self.model.recheck_wait(agent.path)
+                       if isinstance(self.model, RoutedModel) and previous.get("route_wait") else None)
+            if waiting is None:
+                self.bind_context(agent)
             self.flush(agent)
             # Visibility events added during binding are included in this request.
             agent.due = None
@@ -2479,29 +2483,32 @@ class Harness:
             agent.grace_started_ms = None
             projected_user_rows = []
             categories = {}
-            native_replay = getattr(self.model, "replay", None) == "native"
-            messages = self.messages(agent, projected_user_rows=projected_user_rows, categories=categories,
-                                     native_replay=native_replay)
             forced = agent.forced
             agent.forced = None
             cutoff = self.work.sequence
-            if forced:
-                instruction = ("Save your final working memory now. The assignment was stopped; report actual "
-                               "progress and open work." if forced == "stop" else
-                               "Save what you need to remember when you resume. "
-                               "Keep your decisions, evidence, constraints, and unresolved work.")
-                categories[len(messages)] = "event"
-                messages.append({"role": "user", "content": instruction +
-                                 " Put the checkpoint directly in your response as plain text. Tools are unavailable."})
-            agent.last_request = [
-                {key: value for key, value in message.items() if key not in {RESPONSES_REPLAY, REASONING_ROUTE}}
-                if RESPONSES_REPLAY in message or REASONING_ROUTE in message else message
-                for message in messages
-            ] if native_replay else messages
+            if waiting is None:
+                native_replay = getattr(self.model, "replay", None) == "native"
+                messages = self.messages(agent, projected_user_rows=projected_user_rows, categories=categories,
+                                         native_replay=native_replay)
+                if forced:
+                    instruction = ("Save your final working memory now. The assignment was stopped; report actual "
+                                   "progress and open work." if forced == "stop" else
+                                   "Save what you need to remember when you resume. "
+                                   "Keep your decisions, evidence, constraints, and unresolved work.")
+                    categories[len(messages)] = "event"
+                    messages.append({"role": "user", "content": instruction +
+                                     " Put the checkpoint directly in your response as plain text. Tools are unavailable."})
+                agent.last_request = [
+                    {key: value for key, value in message.items() if key not in {RESPONSES_REPLAY, REASONING_ROUTE}}
+                    if RESPONSES_REPLAY in message or REASONING_ROUTE in message else message
+                    for message in messages
+                ] if native_replay else messages
             input_through = len(agent.rows)
             agent.input_through = input_through  # A subsequent event can arrive before this request's receipt.
             inspect = agent.inspect_assignment
         try:
+            if waiting is not None:
+                raise waiting
             follow = self.perform_turn(agent, messages, input_through,
                                        inspect=inspect, categories=categories,
                                        projected_user_rows=projected_user_rows, forced=forced, cutoff=cutoff)

@@ -148,7 +148,7 @@ class Router:
                 deadline = max(deadline, now + self._quota_recheck)
         return deadline
 
-    def select(self, project, *, manual=None, exclude=(), probe_seconds=None):
+    def select(self, project, *, manual=None, exclude=(), probe_seconds=None, preview=False):
         """Return the sticky eligible route, or the earliest probe deadline.
 
         Exclusions apply to this call only. The caller owns the single timer and
@@ -176,6 +176,8 @@ class Router:
                 if route.label in excluded and deadline <= now:
                     continue
                 if deadline <= now:
+                    if preview:
+                        return Selection(route)
                     dirty = False
                     probe = None
                     if probe_seconds is not None and account.get("retry_at"):

@@ -122,6 +122,21 @@ class RoutedModel:
             })
         return projected
 
+    @staticmethod
+    def waiting(selection, attempts):
+        recheck_at = time.time() + 60
+        return RoutesWaiting(min(selection.retry_at or recheck_at, recheck_at), attempts)
+
+    def recheck_wait(self, project):
+        """Refresh a pending route wait without preparing input or claiming a probe."""
+        try:
+            self.refresh_quota()
+            selection = self.router.select(self.workspace + self.project(project), preview=True)
+        except (OSError, ValueError):
+            # The normal request path reports routing-state failures.
+            return None
+        return self.waiting(selection, []) if selection.route is None else None
+
     def complete(self, messages, tools, *, short_retry=False, project="/", can_attempt=None):
         self.refresh_quota()
         attempts = []
@@ -132,10 +147,7 @@ class RoutedModel:
             selection = self.router.select(self.workspace + self.project(project), exclude=excluded, probe_seconds=900)
             route = selection.route
             if route is None:
-                recheck_at = time.time() + 60
-                # Another project or collector may change shared readiness before this deadline.
-                # Selection still enforces account cooldowns on each local recheck.
-                raise RoutesWaiting(min(selection.retry_at or recheck_at, recheck_at), attempts)
+                raise self.waiting(selection, attempts)
             excluded.add(route.label)
             begin = time.monotonic()
             try:

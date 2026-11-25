@@ -156,6 +156,36 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(errors[1]["usage"]["route_attempts"], [attempt])
         self.assertEqual(len(engine.model.messages), 6)
 
+    def test_cooling_route_recheck_does_not_rebuild_input(self):
+        from praxis2.routed_model import RoutedModel
+        from praxis2.routing import Route, Router
+
+        now = time.time()
+        provider = ScriptedModel([{"role": "assistant", "content": "Recovered."}])
+        router = Router(Path(self.folder.name) / "routes.json", [Route("plan", provider)], clock=lambda: now)
+        router.cooldown("plan", now + 25)
+        model = RoutedModel(router)
+        with closing(Harness(self.folder.name, model)) as engine:
+            with engine.changed, patch.object(engine, "messages", wraps=engine.messages) as projection:
+                root = engine.agents["/"]
+                engine.user_input("/", "Continue the pending work.")
+                self.assertTrue(engine.changed.wait_for(
+                    lambda: len(root.rows) > 0 and root.rows[-1].get("route_wait"), 5))
+                self.assertEqual(projection.call_count, 1)
+                self.assertEqual(provider.messages, [])
+                root.transport_retry_at = 0
+                engine.run_turn(root)
+                self.assertEqual(projection.call_count, 1)
+                self.assertEqual(provider.messages, [])
+                self.assertEqual(sum(bool(row.get("route_wait")) for row in root.rows), 1)
+                now += 30
+                root.transport_retry_at = 0
+                engine.changed.notify_all()
+                self.assertTrue(engine.changed.wait_for(lambda: len(provider.messages) == 1, 5))
+                self.assertEqual(projection.call_count, 2)
+                self.assertEqual(sum("Continue the pending work." in (m.get("content") or "")
+                                     for m in provider.messages[0]), 1)
+
     def test_hold_keeps_an_assignment_waiting_until_normal_restart(self):
         held_model = ScriptedModel([])
         with_hold = Harness(self.folder.name, held_model, hold=True)
