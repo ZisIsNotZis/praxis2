@@ -144,6 +144,12 @@ class Activity:
         kind = entry.get("kind")
         usage = entry.get("usage")
         run_start = entry.get("run_started_ms")
+        if kind == "usage" and usage:
+            self.requests.counts["completed_model_turns"] += 1
+        elif kind == "error" and usage:
+            self.requests.counts["failed_model_turns_with_usage"] += 1
+        elif kind == "error" and entry.get("route_wait"):
+            self.requests.counts["route_wait_receipts"] += 1
         if entry["role"] == "compact":
             self.compact_ms = milliseconds(entry["time"])
         if usage:
