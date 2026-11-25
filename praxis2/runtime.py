@@ -2471,7 +2471,8 @@ class Harness:
                     self.record_metadata(agent, "scheduled_wait", when, wait_started_ms=queued)
                 agent.queued_started_ms = None
             agent.turn_started_ms = agent.grace_started_ms or time.time_ns() // 1_000_000
-            previous = agent.rows[-1] if len(agent.rows) else {}
+            # Local events can arrive after the last model outcome during a route wait.
+            previous = agent.rows[agent.last_turn_row] if agent.last_turn_row is not None else {}
             waiting = (self.model.recheck_wait(agent.path)
                        if isinstance(self.model, RoutedModel) and previous.get("route_wait") else None)
             if waiting is None:

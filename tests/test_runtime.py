@@ -178,6 +178,11 @@ class RuntimeTest(unittest.TestCase):
                 self.assertEqual(projection.call_count, 1)
                 self.assertEqual(provider.messages, [])
                 self.assertEqual(sum(bool(row.get("route_wait")) for row in root.rows), 1)
+                engine.append(root, [row("_meta", "", kind="scheduled_wait")])
+                root.transport_retry_at = 0
+                engine.run_turn(root)
+                self.assertEqual(projection.call_count, 1)
+                self.assertEqual(provider.messages, [])
                 now += 30
                 root.transport_retry_at = 0
                 engine.changed.notify_all()
