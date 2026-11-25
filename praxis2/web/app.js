@@ -666,6 +666,11 @@ async function refreshBalance() {
       });
       node.replaceChildren(select);
       if (data.usage_url) node.append(" ", usageLink(data.usage_url, "ChatGPT 用量"));
+      if (data.routes.some(route => route.label.startsWith("Volcengine ("))) {
+        node.append(" ", usageLink(
+          "https://ark.volcengine.com/region:cn-beijing/openManagement?advancedActiveKey=subscribe",
+          "火山套餐用量"));
+      }
       node.title = "查看配置的账号和额度，或固定当前项目的线路";
       return;
     }
