@@ -3,7 +3,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
 from unittest import TestCase
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from praxis2.model import InsufficientBalance, ModelError, RESPONSES_REPLAY
 from praxis2.routed_model import REASONING_ROUTE, RoutedModel, RoutesWaiting
@@ -101,6 +101,22 @@ class RoutedModelTests(TestCase):
         self.assertEqual(switcher.complete([], [])[1]["route"], "fallback")
         self.assertEqual(switcher.status()["routes"][0]["remaining_percent"], 15)
         primary.complete.assert_not_called()
+
+    def test_quota_feed_retries_same_revision_after_io_failure(self):
+        feed = self.state.with_name("feed.json")
+        feed.write_text(json.dumps({"primary": [{
+            "scope": "subscription", "name": "weekly",
+            "used_percent": 80, "observed_at": time.time(),
+        }]}), encoding="utf-8")
+        route = Route("primary", model(), reserve=15, require_quota=True,
+                      quota_window_names=("weekly",))
+        switcher = RoutedModel(Router(self.state, [route]), quota_file=feed)
+        with patch.object(Path, "read_text", side_effect=OSError("transient")), self.assertLogs(
+                "praxis2.routed_model", level="WARNING"):
+            self.assertFalse(switcher.status()["routes"][0]["eligible"])
+        route_status = switcher.status()["routes"][0]
+        self.assertTrue(route_status["eligible"])
+        self.assertEqual(route_status["remaining_percent"], 20)
 
     def test_invalid_account_snapshot_preserves_the_previous_reserve(self):
         feed = self.state.with_name("feed.json")

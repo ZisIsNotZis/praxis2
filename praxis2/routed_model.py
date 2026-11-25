@@ -87,7 +87,12 @@ class RoutedModel:
                     # Quota errors can update one window between collector reads.
                     # Merge named readings independently of that account-wide timestamp.
                     self.observe(label, windows)
-            except (OSError, ValueError, TypeError):
+            except OSError:
+                # A transient read or state-write failure must not hide this
+                # revision until the collector replaces the file again.
+                self.quota_revision = None
+                LOG.warning("Unable to read or apply the subscription quota feed.")
+            except (ValueError, TypeError):
                 LOG.warning("Unable to read the subscription quota feed.")
 
     @staticmethod
