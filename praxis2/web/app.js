@@ -232,7 +232,13 @@ function renderCards() {
     name.append(path);
     const status = element("span", "status " + agent.status, agent.paused ? "paused" :
       agent.status === "decommissioned" ? "解任" : agent.status);
-    if (agent.pending) status.title = agent.pending + " 条待写入";
+    const statusDetails = [];
+    if (agent.pending) statusDetails.push(agent.pending + " 条待写入");
+    if (agent.status === "wait" && agent.model_retry_at != null) {
+      status.textContent = "待线路";
+      statusDetails.push("下次检查 " + new Date(agent.model_retry_at * 1000).toLocaleString());
+    }
+    status.title = statusDetails.join(" · ");
     const windowTokens = overview.context_window;
     const usage = agent.usage;
     const percent = windowTokens && usage?.prompt_tokens != null ? usage.prompt_tokens / windowTokens * 100 : null;

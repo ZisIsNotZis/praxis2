@@ -2697,6 +2697,8 @@ class Harness:
                                "before_compact": before, "since_compact": after,
                                "timing": timing,
                                "wake_in_s": None if agent.wake_at is None else max(0, round(agent.wake_at - now)),
+                               "model_retry_at": (wall / 1000 + agent.transport_retry_at - now
+                                                  if agent.transport_retry_at > now else None),
                                "latest": agent.rows[-1]["time"] if agent.rows else None,
                                "usage": agent.usage, "rows": len(agent.rows)}
                 if previews:
