@@ -66,6 +66,7 @@ class RoutedModel:
                         continue
                     windows = [entry for entry in entries if isinstance(entry, dict)
                                and entry.get("scope") == "subscription"]
+                    names = [entry.get("name") for entry in windows if entry.get("name") is not None]
                     if any(not isinstance(entry, dict) for entry in entries) or any(
                         type(entry.get("observed_at")) not in (int, float)
                         or not 0 < entry["observed_at"] <= now + 30
@@ -76,7 +77,11 @@ class RoutedModel:
                             or not abs(entry["reset_at"]) <= float_info.max
                         ))
                         for entry in windows
-                    ):
+                    ) or (names and (
+                        len(names) != len(windows)
+                        or any(name not in ("5-hour", "weekly", "monthly") for name in names)
+                        or len(set(names)) != len(names)
+                    )):
                         LOG.warning("Ignoring an invalid account snapshot in the subscription quota feed.")
                         continue
                     # Quota errors can update one window between collector reads.

@@ -118,6 +118,16 @@ class RoutedModelTests(TestCase):
                     route = switcher.status()["routes"][0]
                 self.assertEqual(route["remaining_percent"], 15)
                 self.assertFalse(route["eligible"])
+        newer = {**weekly, "observed_at": now + 1, "used_percent": 10}
+        for ambiguous in ([newer, {**newer, "used_percent": 20}],
+                          [newer, {**monthly, "name": None}],
+                          [newer, {**monthly, "name": "wekly"}]):
+            with self.subTest(ambiguous=ambiguous):
+                feed.write_text(json.dumps({"primary": ambiguous}))
+                with self.assertLogs("praxis2.routed_model", level="WARNING"):
+                    route = switcher.status()["routes"][0]
+                self.assertEqual(route["remaining_percent"], 15)
+                self.assertFalse(route["eligible"])
 
     def test_quota_feed_rechecks_while_a_project_is_held_until_reset(self):
         primary = model(({"role": "assistant", "content": "resumed"}, {}))
