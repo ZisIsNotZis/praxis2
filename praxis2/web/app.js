@@ -630,6 +630,11 @@ async function refreshBalance() {
           remaining = amounts.length ? "余额 " + amounts.join(" / ")
             : balanceErrors[route.balance.error] || "暂无余额读数";
           if (amounts.length && route.balance.stale) remaining += "（上次读数）";
+          if (amounts.length && route.balance.available === false) remaining += "（服务端标为不可用）";
+        }
+        if (expected.some(name => !windows.get(name)?.fresh && !windows.get(name)?.exhausted)) {
+          if (route.label === "ChatGPT") remaining += " · 需同一订阅池的周额度来源";
+          if (route.label.startsWith("Volcengine (")) remaining += " · 需对应账号的套餐用量授权";
         }
         const retryAt = route.retry_at || route.cooldown_until;
         const missingRequiredReading = route.remaining_percent == null || expected.some(name => {
