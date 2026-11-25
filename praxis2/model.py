@@ -271,14 +271,21 @@ class Model:
                 raise CredentialsUnavailable("No API key available for this endpoint.")
             if not self.official:
                 raise CredentialsUnavailable("Set PRAXIS2_MODEL_API_KEY for this endpoint.")
-            try:
-                configured_path = setting("AUTH_FILE", "").strip()
-                path = Path(configured_path).expanduser() if configured_path else Path.home() / ".agents" / "auth.json"
-                key = json.loads(path.read_text(encoding="utf-8-sig"))["deepseek"]["key"]
-            except (OSError, ValueError, KeyError, TypeError, RuntimeError) as exc:
-                raise CredentialsUnavailable("No DeepSeek key found in the configured auth.json.") from exc
-            if not isinstance(key, str) or not key.strip():
-                raise CredentialsUnavailable("The DeepSeek key in the configured auth.json is empty.")
+            configured_path = setting("AUTH_FILE", "").strip()
+            paths = [Path(configured_path).expanduser()] if configured_path else [
+                Path.home() / ".agents" / "auth.json",
+                Path(setting("PI_AUTH_FILE", str(Path.home() / ".pi" / "agent" / "auth.json"))).expanduser(),
+            ]
+            for path in paths:
+                try:
+                    candidate = json.loads(path.read_text(encoding="utf-8-sig"))["deepseek"]["key"]
+                except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+                    continue
+                if isinstance(candidate, str) and candidate.strip():
+                    key = candidate.strip()
+                    break
+            if not key:
+                raise CredentialsUnavailable("No DeepSeek key found in the configured auth.json.")
         if self._rejected_credential is not None and self._rejected_credential == sha256(key.encode()).digest():
             raise CredentialsUnavailable(self._rejected_message)
         return key

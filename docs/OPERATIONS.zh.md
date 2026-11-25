@@ -52,13 +52,17 @@ PRAXIS2_MODEL_BASE_URL=https://example.net/v1 PRAXIS2_MODEL_ID=MODEL \
 
 后台直连 ChatGPT 不可达时，可用 `PRAXIS2_CHATGPT_HTTPS_PROXY` 指定现有且已获授权的回环 HTTP(S) 代理。它用于 ChatGPT 的令牌交换和 Responses 请求，其他供应商仍沿用自己的网络配置。Vibe 曾在直连遇到网络不可达，用该选项从同一宿主通过了最小订阅请求。
 
-订阅余量缺测时标为未知。有授权的采集器可原子更新 `PRAXIS2_QUOTA_FILE` 指向的 JSON。键为 `routes` 返回的线路标签，值为该账号本次观测的所有窗口。每个窗口给出 `scope: "subscription"`、`used_percent`、Unix 秒 `observed_at` 和可选的 Unix 秒 `reset_at`。用 `name` 标记 `5-hour`、`weekly` 或 `monthly`，工作台会分窗口显示。API 请求速率计数另记在用量回执。设 `PRAXIS2_AUTO_REQUIRE_QUOTA=1` 时，自动模式只有拿到有效订阅数据才使用相应云线路。只要求 ChatGPT 严格预留时，用 `PRAXIS2_CHATGPT_REQUIRE_QUOTA=1`。ChatGPT 额度缺测或过期时，自动模式可继续使用合格的火山线路。ChatGPT 默认要求有效的周读数来执行 15% 预留。只有明确接受缺测时自动消耗 ChatGPT 额度，才设 `PRAXIS2_CHATGPT_REQUIRE_QUOTA=0`，且保持全局严格开关关闭。
+订阅余量缺测时标为未知。有授权的采集器可原子更新 `PRAXIS2_QUOTA_FILE` 指向的 JSON，默认与路由状态同目录的 `quota.json`。键为 `routes` 返回的线路标签，值为该账号本次观测的所有窗口。每个窗口给出 `scope: "subscription"`、`used_percent`、Unix 秒 `observed_at` 和可选的 Unix 秒 `reset_at`。用 `name` 标记 `5-hour`、`weekly` 或 `monthly`，工作台会分窗口显示。API 请求速率计数另记在用量回执。设 `PRAXIS2_AUTO_REQUIRE_QUOTA=1` 时，自动模式只有拿到有效订阅数据才使用相应云线路。只要求 ChatGPT 严格预留时，用 `PRAXIS2_CHATGPT_REQUIRE_QUOTA=1`。ChatGPT 额度缺测或过期时，自动模式可继续使用合格的火山线路。ChatGPT 默认要求有效的周读数来执行 15% 预留。只有明确接受缺测时自动消耗 ChatGPT 额度，才设 `PRAXIS2_CHATGPT_REQUIRE_QUOTA=0`，且保持全局严格开关关闭。
 
 所有候选线路都在等待时，项目至多等一分钟就重新检查共享路由状态和已配置的本地额度文件。其他项目报告的线路恢复或新额度可以提前解除等待，服务端冷却仍按原定时间执行。连续的同一无请求等待只保留首条恢复记录，后续检查时间走内存调度。真实请求的失败尝试及收到的新输入仍写入轨迹。 隔离实例实测等待计时跨过一次检查而轨迹仍只有一条等待记录。正常停止并重启后加入回环线路，原输入在唯一一次 HTTP 推理请求中出现一次，成功回复和用量各自入轨迹。
 
 额度采集需要核对账号和额度池。ChatGPT 可在 [Usage](https://chatgpt.com/settings/usage) 查看应用限制。公开的 Sign in with ChatGPT 接口说明了额度拒绝和恢复流程，未提供 Praxis2 可调用的周百分比查询。仅当额度来源明确覆盖当前 Praxis2 授权消耗的额度池时，才将周读数用于保留判断。Codex 的周读数和相同的登录邮箱不足以建立这个对应。参见 [OpenAI 额度错误说明](https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery)。
 
 火山按账号从 [Coding Plan 控制台](https://docs.volcengine.com/docs/ark/coding-plan-personal-faq?lang=zh) 或已登录且身份匹配的 `arkcli usage plan --product coding-plan` 读取 5 小时、周和月三个窗口。Pi 中的推理 Key 缺少查询所需的控制面身份。服务端明确报出某个窗口耗尽及重置时间时，可显示该窗口 0%，其他窗口仍各自等待读数。DeepSeek 官方线路通过 [余额接口](https://api-docs.deepseek.com/zh-cn/api/get-user-balance/) 读取币种和金额，需要官方 API Key。
+
+拿到每个火山账号已登录的官方 CLI 快照后，可用 `python -m praxis2.quota_import --coding-plan PI_ENTRY VOLC_ACCOUNT_ID SNAPSHOT.json` 转换。重复 `--coding-plan` 可一次转换多个账号。先核对该账号对应的 Pi 推理入口，转换器会比较快照中的账号 ID，并要求三个不同窗口及五分钟内的观测。输出只有额度和线路名。采集器须合并其他来源的读数，再把完整 JSON 写到同目录临时文件并原子替换；查询失败时原读数按既有时限过期。
+
+DeepSeek 余额读取优先使用显式 API Key 或显式凭证文件。两者都未设置时依次查旧的本地凭证文件和 Pi 的 `deepseek` 条目。自动模式只查询余额，官方 DeepSeek 推理仍需手动选择。
 
 2026-11-25 20:10:33 至 20:30（UTC+8），Vibe 根目录与一级项目轨迹的抽样中，224 条等待回执的最长间隔约 30 秒。等待回执可以只反映本地重新选路，实际线路请求单看该回执的尝试列表。同期 343 条 ChatGPT 成功用量回执中，336 条请求使用了至少一项历史原生重放，其余 7 条没有可计入的历史重放项。样本未记录重放降级。成功请求的输入中位数为 68,410 token，输入总计 22,653,334 token，其中 7,315,584 token 命中缓存（约 32.3%）。请求耗时中位数约 14.6 秒。此处的 token 统计用于比较上下文成本，订阅余量以额度窗口读数为准。
 

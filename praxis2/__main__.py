@@ -141,7 +141,7 @@ def main():
                     default_state = root / ".praxis2" / "routing-preview.json"
                 routing_file = Path(setting("ROUTING_STATE", str(default_state))).expanduser()
                 workspace_id = sha256(os.fsencode(root)).hexdigest()
-                quota_file = setting("QUOTA_FILE", "")
+                quota_file = setting("QUOTA_FILE", str(routing_file.with_name("quota.json")))
                 model = RoutedModel(Router(routing_file, routes), workspace_id,
                                     Path(quota_file).expanduser() if quota_file else None)
             else:
