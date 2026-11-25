@@ -6304,5 +6304,26 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(self.harness().agents["/"].activity.diagnostics(), summary)
 
 
+    def test_route_wait_receipts_are_distinct_from_model_turns_after_reload(self):
+        engine = self.harness()
+        agent = engine.agents["/"]
+        with engine.changed:
+            engine.append(agent, [
+                row("_meta", "", kind="usage", usage={"prompt_tokens": 100}),
+                row("_meta", "route failed", kind="error", usage={
+                    "route_attempts": [{"route": "coding", "status": 429}],
+                }),
+                row("_meta", "route waiting", kind="error", route_wait=True, paused=False),
+            ])
+        summary = agent.activity.diagnostics()
+        self.assertEqual(summary["requests"], 2)
+        self.assertEqual(summary["completed_model_turns"], 1)
+        self.assertEqual(summary["failed_model_turns_with_usage"], 1)
+        self.assertEqual(summary["route_wait_receipts"], 1)
+        self.assertEqual(summary["failed_routes"]["coding"]["reasons"], {"HTTP 429": 1})
+        engine.close()
+        self.assertEqual(self.harness(hold=True).agents["/"].activity.diagnostics(), summary)
+
+
 if __name__ == "__main__":
     unittest.main()
