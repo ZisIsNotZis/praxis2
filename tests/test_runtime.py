@@ -4526,6 +4526,27 @@ class RuntimeTest(unittest.TestCase):
             self.assertFalse(any(r.get("kind") == "assignment_directory" for r in root.rows))
             self.assertEqual(len(engine.work.states["/project"].tasks), 2)
 
+    def test_operator_dispatch_can_reuse_the_saved_checkpoint(self):
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        (root.directory / "child").mkdir()
+        with engine.changed:
+            version = engine.compact(root, "Keep the release evidence.", engine.snapshot(root))
+        body = {"path": ".", "tasks": [{"path": "child", "task": "Verify the release."}], "reuse_memory": True}
+        with Server(("127.0.0.1", 0), engine) as server:
+            serving = threading.Thread(target=server.serve_forever, daemon=True)
+            serving.start()
+            try:
+                request = Request(f"http://127.0.0.1:{server.server_port}/api/dispatch",
+                                  data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+                with urlopen(request, timeout=3) as response:
+                    self.assertIn("child", json.load(response)["targets"])
+            finally:
+                server.shutdown()
+                serving.join(timeout=3)
+        self.assertEqual(root.summary_version, version)
+        self.assertEqual(engine.work.states["/child"].tasks[0]["task"], "Verify the release.")
+
     def test_storage_io_failure_keeps_agents_visible_and_recovery_changes_status_tag(self):
         engine = self.harness(hold=True)
         root = engine.agents["/"]

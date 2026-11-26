@@ -256,7 +256,8 @@ class Handler(BaseHTTPRequestHandler):
                         result = engine.select_route(agent, label)
                     elif self.path == "/api/dispatch":
                         result["targets"] = engine.dispatch_tasks(agent, body.get("tasks"), compact=body.get("compact"),
-                                                                  structured=True)
+                                                                  structured=True,
+                                                                  reuse_memory=body.get("reuse_memory", False))
                     elif self.path == "/api/recover":
                         result["status"] = engine.operator_compact(agent.path, body.get("summary"))
                     else:

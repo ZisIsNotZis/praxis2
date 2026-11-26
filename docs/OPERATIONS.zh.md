@@ -24,6 +24,8 @@ python -m praxis2 wait --seconds 30 --summary
 python -m praxis2 send --file input.md --path .
 ```
 
+通过 `POST /api/dispatch` 重新派工时，已有合适的上级检查点可传 `reuse_memory: true` 并省略 `compact`。只有仍能用原检查点时才复用。
+
 路径相对工作区，`.` 对应根目录。工作台可以查轨迹、进程、用量和工具。轨迹及照应调试的请求材料属于本地工作区，可能包含私人输入或工具数据。按需查看，采样后脱敏再分享。
 
 `wait --summary` 适合轮询，返回工作区、空闲状态、活跃模型回合与受管进程计数，以及调度是否暂停。若有待调度的 Agent 回合，`next_agent_wake_in_s` 给出最早排定的唤醒时间，以秒计。实际开始还取决于并发槽；暂停时该字段为空。省略该选项可获得完整视图。
