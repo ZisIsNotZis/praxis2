@@ -1284,6 +1284,8 @@ class WorkspaceTools:
         on a running process. Its logs and exit notification are still available.
         Periodic output uses the normal wake delay even with wait_for_event. For urgent readiness,
         use a short managed check that exits when ready and wait for its exit receipt.
+        For finite checks that depend on browsers or other external processes, have the program enforce
+        a deadline, report its last completed step on failure, and clean up its own children.
         For programs that produce a report or verbose diagnostics, print the decisive result and its path.
         Successful exits default to a short log excerpt. Set output_chars on spawn for a specific excerpt size.
         Use output_chars=0 if you only need the exit code and log path.
