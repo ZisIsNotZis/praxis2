@@ -4264,7 +4264,8 @@ class RuntimeTest(unittest.TestCase):
         current_state = engine.wait_for_idle
         with (
             Server(("127.0.0.1", 0), engine) as server,
-            patch.object(engine, "wait_for_idle", side_effect=lambda seconds: current_state(0)) as wait_for_idle,
+            patch.object(engine, "wait_for_idle",
+                         side_effect=lambda seconds, **options: current_state(0, **options)) as wait_for_idle,
         ):
             serving = threading.Thread(target=server.serve_forever, daemon=True)
             serving.start()
@@ -4276,14 +4277,16 @@ class RuntimeTest(unittest.TestCase):
                 self.assertFalse(state["idle"])
                 self.assertEqual(state["agents"][0]["path"], ".")
                 self.assertTrue(state["agents"][0]["work"]["tasks"])
-                cli = subprocess.run(
-                    [sys.executable, "-X", "utf8", "-B", "-m", "praxis2", "--port", str(server.server_port),
-                     "wait", "--seconds", "60"],
-                    capture_output=True, encoding="utf-8", timeout=5,
-                )
-                self.assertEqual(cli.returncode, 0, cli.stderr)
-                self.assertFalse(json.loads(cli.stdout)["idle"])
-                self.assertEqual([call.args for call in wait_for_idle.call_args_list], [(45,), (45,)])
+                cli = [sys.executable, "-X", "utf8", "-B", "-m", "praxis2", "--port", str(server.server_port),
+                       "wait", "--seconds", "60"]
+                for options, expect_details in (([], False), (["--summary"], False), (["--details"], True)):
+                    with self.subTest(options=options):
+                        result = subprocess.run(cli + options, capture_output=True, encoding="utf-8", timeout=5)
+                        self.assertEqual(result.returncode, 0, result.stderr)
+                        output = json.loads(result.stdout)
+                        self.assertFalse(output["idle"])
+                        self.assertEqual("agents" in output, expect_details)
+                self.assertEqual([call.args for call in wait_for_idle.call_args_list], [(45,)] * 4)
                 for value in ("-1", "nan", "inf"):
                     with self.assertRaises(HTTPError) as error:
                         urlopen(url + value, timeout=3)

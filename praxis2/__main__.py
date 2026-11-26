@@ -117,7 +117,9 @@ def main():
     wait = sub.add_parser("wait", help="Wait until all scheduled Agent work and managed processes are idle.")
     wait.add_argument("--seconds", type=float, metavar="SECONDS", default=30,
                       help=f"Return after at most {MAX_WAIT_SECONDS} seconds, even if work is still active.")
-    wait.add_argument("--summary", action="store_true", help="Return idle state and counts without project details.")
+    wait_view = wait.add_mutually_exclusive_group()
+    wait_view.add_argument("--summary", action="store_true", help="Return idle state and counts (default).")
+    wait_view.add_argument("--details", action="store_true", help="Return the full workspace overview.")
     wait.add_argument("--path", help="Wait for one Agent directory and its descendants, returning a summary.")
     for name in ("tail", "chatml", "stats"):
         item = sub.add_parser(name)
@@ -227,7 +229,9 @@ def main():
         params = {"seconds": seconds}
         if args.path is not None:
             params["path"] = args.path
-        if args.summary:
+        if args.details and args.path is not None:
+            parser.error("wait --details cannot be combined with --path")
+        if not args.details:
             params["view"] = "summary"
         reply = client(args.port, "wait", params, timeout=seconds + 5)
     elif args.command == "tail":
