@@ -4650,6 +4650,7 @@ class RuntimeTest(unittest.TestCase):
         self.assertIsNotNone(second.wake_at)
         self.assertTrue(any("Check the project." in r.get("content", "") for r in second.rows))
         self.assertFalse(second.active)
+        self.assertEqual(engine.status(second), "wait")
         self.assertNotIn(second.path, {agent.path for agent, _ in engine.scheduled_wakes()})
         with self.assertRaises(ToolError):
             engine.set_scheduling_projects(str(workspace), [".."], seconds=2)

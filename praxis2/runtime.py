@@ -881,7 +881,8 @@ class Harness:
             state = self.work.states.get(path)
             wake = member.wake_at
             scheduled = wake is not None and not member.paused
-            starting = (scheduled and not held and member.queued_started_ms is None
+            starting = (scheduled and not held and self.in_scheduling_scope(path)
+                        and not self.turn_draining(path) and member.queued_started_ms is None
                         and (member.grace_due is not None or wake <= now))
             executing = member.turn_started_ms is not None or (member.active and self.balance_probe is not member)
             if starting or executing:
