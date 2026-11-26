@@ -1751,12 +1751,13 @@ class Harness:
             sections.append("Use the skill explicitly selected by the user in the first user message.")
         return "\n\n".join(sections)
 
-    @staticmethod
-    def tool_specs(agent, *, inspect=False):
+    def tool_specs(self, agent, *, inspect=False):
         specs = INSPECTION_SPECS if inspect else SPECS
         result = []
         for tool in specs:
             function = tool["function"]
+            if function["name"] in {"search", "fetch"} and not getattr(self.model, "official", False):
+                continue
             if function["name"] == "message" and agent.parent is None:
                 continue
             if function["name"] == "skill":

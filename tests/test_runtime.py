@@ -6053,7 +6053,11 @@ class RuntimeTest(unittest.TestCase):
                  call("empty", "search", query="none")]
         engine = self.harness({"role": "assistant", "content": "", "tool_calls": calls},
                               {"role": "assistant", "content": "Done."})
+        root = engine.agents["/"]
+        web = {"search", "fetch"}
+        self.assertFalse(web & {spec["function"]["name"] for spec in engine.tool_specs(root)})
         engine.model.official = True
+        self.assertTrue(web <= {spec["function"]["name"] for spec in engine.tool_specs(root)})
         engine.model.key = lambda: "test-key"
         def reply(req, **kwargs):
             obj = json.loads(req.data)
