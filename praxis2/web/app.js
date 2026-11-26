@@ -687,8 +687,12 @@ async function refreshBalance() {
       return;
     }
     if (data.provider === "chatgpt") {
-      node.replaceChildren(usageLink(data.usage_url,
-        data.usage_limited ? "ChatGPT 用量已达上限" : "ChatGPT 订阅用量"));
+      const remaining = data.remaining_percent;
+      const percent = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+      const label = data.usage_limited ? "ChatGPT 用量已达上限"
+        : remaining != null ? "ChatGPT 周额度剩余 " + percent.format(remaining) + "%"
+        : data.weekly && !data.weekly.fresh ? "ChatGPT 周额度读数已过期" : "ChatGPT 周额度暂无读数";
+      node.replaceChildren(usageLink(data.usage_url, label));
       node.title = "在 ChatGPT 设置中查看剩余用量";
       return;
     }

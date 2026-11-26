@@ -154,7 +154,9 @@ def main():
         try:
             routes = provider_routes(args.provider, pi_auth_entries=args.pi_auth_entry or (),
                                      effort=args.reasoning_effort)
-            if args.provider == "auto":
+            model = routes[0].model
+            quota_status = None
+            if args.provider in {"auto", "chatgpt"}:
                 root = args.root.resolve()
                 default_state = Path.home() / ".local" / "state" / "praxis2" / "routing.json"
                 if args.port == 0 and args.hold:
@@ -162,10 +164,12 @@ def main():
                 routing_file = Path(setting("ROUTING_STATE", str(default_state))).expanduser()
                 workspace_id = sha256(os.fsencode(root)).hexdigest()
                 quota_file = setting("QUOTA_FILE", str(routing_file.with_name("quota.json")))
-                model = RoutedModel(Router(routing_file, routes), workspace_id,
-                                    Path(quota_file).expanduser() if quota_file else None)
-            else:
-                model = routes[0].model
+                routing = RoutedModel(Router(routing_file, routes), workspace_id,
+                                      Path(quota_file).expanduser() if quota_file else None)
+                if args.provider == "auto":
+                    model = routing
+                else:
+                    quota_status = routing.status
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
         logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
@@ -179,7 +183,7 @@ def main():
                 engine = Harness(args.root, model=model, entry_skill=args.entry_skill,
                                  entry_skill_root=args.entry_skill_root, hold=args.hold,
                                  reserve_cny=args.reserve_cny, projects=args.project,
-                                 resume_project_scope=args.resume_project_scope)
+                                 resume_project_scope=args.resume_project_scope, quota_status=quota_status)
             except ToolError as exc:
                 raise SystemExit(str(exc)) from None
             try:

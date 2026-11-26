@@ -297,7 +297,7 @@ class Agent:
 
 class Harness:
     def __init__(self, root, model=None, *, entry_skill=None, entry_skill_root=False, hold=False,
-                 reserve_cny=None, projects=(), resume_project_scope=False):
+                 reserve_cny=None, projects=(), resume_project_scope=False, quota_status=None):
         if entry_skill_root and not entry_skill:
             raise ValueError("entry_skill_root requires an entry_skill name.")
         self.root = Path(root).resolve(strict=True)
@@ -305,6 +305,7 @@ class Harness:
         self.project_scope_state = self.internal / "project-scope.json" if resume_project_scope else None
         self.locks = {}
         self.model = model or Model()
+        self.quota_status = quota_status
         self.provider = getattr(self.model, "provider", None) or (
             "chatgpt" if getattr(self.model, "chatgpt", False) else "deepseek"
         )
@@ -433,9 +434,14 @@ class Harness:
                     break
             return {"supported": True, "provider": "auto", **status}
         if getattr(self.model, "chatgpt", False):
+            routes = self.quota_status(path)["routes"] if self.quota_status else ()
+            weekly = next((window for route in routes for window in route["windows"]
+                           if window["name"] == "weekly"), None)
+            remaining = weekly["remaining_percent"] if weekly and (weekly["fresh"] or weekly["exhausted"]) else None
             return {"supported": True, "provider": "chatgpt",
                     "usage_limited": self.balance_retry_at is not None,
-                    "remaining_percent": None, "usage_url": chatgpt_usage_url}
+                    "remaining_percent": remaining, "usage_url": chatgpt_usage_url,
+                    **({"weekly": weekly} if weekly is not None else {})}
         if not getattr(self.model, "official", False):
             return {"supported": False}
         return {"supported": True, **self.deepseek_balance(self.model)}
