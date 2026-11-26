@@ -49,6 +49,7 @@ class LineRange(TypedDict, total=False):
 
 class LineChange(LineRange):
     text: str
+    expected: NotRequired[str]
 
 
 class Replacement(TypedDict):
@@ -156,6 +157,8 @@ def check_line_ranges(ranges, *, writing=False):
         if writing and not isinstance(item.get("text"), str):
             raise ToolError(f'Write range #{index} needs a string "text". '
                             'Use an empty string to delete the selected lines.')
+        if writing and "expected" in item and not isinstance(item["expected"], str):
+            raise ToolError(f'Write range #{index} needs "expected" as the current text.')
 
 
 @dataclass
@@ -997,6 +1000,8 @@ class WorkspaceTools:
         ranges=[{"start":3,"end":4,"text":"new line\n"}]. Bounds are zero-based Python slices in the original file.
         Use start=-1, end=null for the last line. Equal bounds insert.
         For a partial edit give a concrete bound. An unbounded range replaces the whole file.
+        Use expected with the current text of a range to catch stale or incorrect bounds.
+        Include any trailing line break. LF and CRLF compare equally. A mismatch leaves the file untouched.
         Use append by itself to add at the end. Include a leading newline if the file does not end with one.
         End replacement text with a newline to keep the following line separate.
         """
@@ -1023,7 +1028,7 @@ class WorkspaceTools:
             return f"appended {len(suffix)} bytes to {file}"
         original = original_text.splitlines(keepends=True)
         changes = []
-        for change in ranges:
+        for index, change in enumerate(ranges, 1):
             if "offset" in change or "limit" in change:
                 if "start" in change or "end" in change:
                     raise ToolError("Use start/end or offset/limit in one range.")
@@ -1035,6 +1040,11 @@ class WorkspaceTools:
             else:
                 start, end, _ = slice(change.get("start"), change.get("end")).indices(len(original))
                 end = max(start, end)
+            if "expected" in change:
+                current = "".join(original[start:end]).replace("\r\n", "\n")
+                if current != change["expected"].replace("\r\n", "\n"):
+                    raise ToolError(f"Write range #{index} does not match expected text. "
+                                    "Read the current lines and retry with their bounds and text.")
             changes.append((start, end, change["text"]))
         data = bom + self.splice(original, changes).encode(encoding)
         write_atomic(path, data, before=before, compare=True)

@@ -5876,6 +5876,23 @@ class RuntimeTest(unittest.TestCase):
         tools.write("report.txt", [{"start": 99, "end": -99, "text": "clipped\r\n"}], overwrite=True)
         self.assertEqual(path.read_bytes(), b"first\r\nlast\r\nclipped\r\n")
 
+    def test_write_expected_text_rejects_stale_bounds_atomically(self):
+        engine = self.harness()
+        root = engine.agents["/"]
+        tools = WorkspaceTools(engine, root)
+        path = root.directory / "report.txt"
+        original = b"first\r\ninserted\r\nsecond\r\n"
+        path.write_bytes(original)
+        ranges = [{"start": 0, "end": 1, "expected": "first\n", "text": "updated\r\n"},
+                  {"start": 1, "end": 2, "expected": "second\n", "text": ""}]
+        args = {"file": "report.txt", "ranges": ranges, "overwrite": True}
+        with self.assertRaisesRegex(ToolError, "range #2 does not match expected text"):
+            engine.invoke(root, tools, "stale-bounds", "write", args)
+        self.assertEqual(path.read_bytes(), original)
+        ranges[1].update(start=2, end=3)
+        engine.invoke(root, tools, "fresh-bounds", "write", args)
+        self.assertEqual(path.read_bytes(), b"updated\r\ninserted\r\n")
+
     def test_write_whole_file_text_preserves_overwrite_and_parameter_checks(self):
         engine = self.harness()
         root = engine.agents["/"]
