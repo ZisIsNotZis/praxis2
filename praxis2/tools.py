@@ -989,12 +989,14 @@ class WorkspaceTools:
     def write(self, file: str, ranges: list[LineChange] | None = None,
               overwrite: Annotated[bool, {"description": "Required as true to change an existing file with text "
                                                          "or ranges, including edits to a single line."}] = False,
-              append: str | None = None, *, text: str | None = None):
+              append: Annotated[str | None, {"description": "The actual text to append. Supply it without text, ranges or overwrite."}] = None,
+              *, text: str | None = None):
         r"""Create UTF-8 text or modify UTF-8 and BOM-marked UTF-16 text in its existing encoding.
         Use text for the whole file and ranges for selected lines.
         Replace displayed line 4 in an existing file with overwrite=true and
         ranges=[{"start":3,"end":4,"text":"new line\n"}]. Bounds are zero-based Python slices in the original file.
-        Use start=-1, end=null for the last line. Equal bounds insert. An unbounded range replaces the whole file.
+        Use start=-1, end=null for the last line. Equal bounds insert.
+        For a partial edit give a concrete bound. An unbounded range replaces the whole file.
         Use append by itself to add at the end. Include a leading newline if the file does not end with one.
         End replacement text with a newline to keep the following line separate.
         """

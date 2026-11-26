@@ -2665,7 +2665,8 @@ class Harness:
                                          "compact for open work. Send other updates in separate calls.")
                         else:
                             next_step += (" For a file change, write one small line range with overwrite=true "
-                                          "on an existing file, or edit one match. Preserve the rest of the file.")
+                                          "and explicit start and end bounds, or edit one match. To add at the "
+                                          "end, put only the new text in append. Preserve the rest of the file.")
                     failure = "was empty" if exc.empty_reply else "exhausted its output budget"
                     self.receive(agent, f"The previous answer {failure}. {next_step} No previous tools ran.",
                                  "high", "harness", kind="empty_reply" if exc.empty_reply else "output_limit")
