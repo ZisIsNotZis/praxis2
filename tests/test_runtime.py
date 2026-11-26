@@ -4251,6 +4251,12 @@ class RuntimeTest(unittest.TestCase):
         engine.user_input("/", "Keep a separate assignment open.", track_task=True)
         self.assertFalse(engine.wait_for_idle(0, summary=True)["idle"])
         self.assertTrue(engine.wait_for_idle(0, path="child")["idle"])
+        with engine.changed, patch.dict(engine.processes.running, {"outside": {"agent": "/"}}):
+            engine.scheduling_projects = ("/child",)
+            scheduled = engine.wait_for_idle(0, summary=True)
+            self.assertTrue(scheduled["idle"])
+            self.assertEqual(scheduled["managed_processes"], 0)
+            self.assertEqual(engine.wait_for_idle(0, path=".")["managed_processes"], 1)
 
     def test_http_wait_caps_a_long_poll_and_returns_busy_state(self):
         engine = self.harness(hold=True)

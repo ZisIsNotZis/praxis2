@@ -2803,9 +2803,9 @@ class Harness:
                 return {"workspace": str(self.root), "idle": idle(),
                         **({"path": branch.lstrip("/") or "."} if branch is not None else {}),
                         "active_turns": sum(agent.active for agent in self.agents.values()
-                                            if branch is None or in_scope(agent.path)),
+                                            if in_scope(agent.path)),
                         "managed_processes": sum(1 for record in self.processes.running.values()
-                                                 if branch is None or in_scope(record["agent"])),
+                                                 if in_scope(record["agent"])),
                         "scheduling_held": held,
                         "next_agent_wake_in_s": None if due is None else max(0, round(due - time.monotonic()))}
         present = self.present_agent_paths()
