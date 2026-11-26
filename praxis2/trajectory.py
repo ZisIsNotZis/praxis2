@@ -80,7 +80,7 @@ class Trajectory:
     def replay(self):
         if not self.path.exists():
             return
-        with self.path.open("r+b") as stream:
+        with self.path.open("r+b", buffering=1024 * 1024) as stream:
             offset = 0
             while chunk := stream.readline():
                 start = offset
