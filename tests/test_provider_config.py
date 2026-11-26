@@ -1,3 +1,6 @@
+from contextlib import redirect_stderr, redirect_stdout
+from datetime import datetime, timezone
+from io import StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -8,7 +11,7 @@ from unittest.mock import patch
 from praxis2.__main__ import main
 from praxis2.model import CredentialsUnavailable
 from praxis2.provider_config import VOLCENGINE_CODING_URL, provider_routes
-from praxis2.quota_import import coding_plan_snapshot
+from praxis2.quota_import import coding_plan_snapshot, main as import_quota
 from praxis2.routed_model import RoutedModel
 from praxis2.routing import QuotaWindow, Router
 
@@ -47,6 +50,47 @@ class ProviderConfigTest(TestCase):
         self.assertEqual([item["name"] for item in status["windows"]], ["weekly"])
         self.assertEqual(status["remaining_percent"], 58)
         self.assertFalse(status["eligible"])
+
+    def test_quota_import_separates_accounts_and_rejects_identity_mismatch(self):
+        now = time.time()
+        reset = datetime.fromtimestamp(now + 3600, timezone.utc).isoformat()
+        args = ["quota_import"]
+        for entry, account, weekly in (("volcengine", "100", 100), ("volcengine2", "200", 51)):
+            source = self.auth.with_name(f"{entry}.json")
+            source.write_text(json.dumps({
+                "viewer": {"account_id": account},
+                "items": [{
+                    "product": "coding-plan", "subscribed": True, "updated_at": int(now * 1000),
+                    "periods": [
+                        {"label": name, "percent": used, "reset_at": reset}
+                        for name, used in (("session", 12), ("weekly", weekly), ("monthly", 4))
+                    ],
+                }],
+            }), encoding="utf-8")
+            args.extend(("--coding-plan", entry, account, str(source)))
+
+        output = StringIO()
+        with patch.dict("os.environ", {**self.env, "PRAXIS2_AUTO_REQUIRE_QUOTA": "1"}, clear=True):
+            with patch("sys.argv", args), redirect_stdout(output):
+                import_quota()
+            routes = provider_routes(pi_auth_entries=("volcengine", "volcengine2"))
+        feed = self.auth.with_name("quota.json")
+        feed.write_text(output.getvalue(), encoding="utf-8")
+        router = Router(self.auth.with_name("routes.json"), routes)
+        status = {route["label"]: route for route in RoutedModel(router, quota_file=feed).status()["routes"]}
+        for label, weekly, eligible in (("volcengine", 0, False), ("volcengine2", 49, True)):
+            route = status[f"Volcengine ({label})"]
+            self.assertEqual({w["name"]: w["remaining_percent"] for w in route["windows"]},
+                             {"5-hour": 88, "weekly": weekly, "monthly": 96})
+            self.assertEqual(route["eligible"], eligible)
+
+        wrong_identity = [*args[:-2], "wrong", args[-1]]
+        rejected = StringIO()
+        with patch.dict("os.environ", self.env, clear=True), patch("sys.argv", wrong_identity):
+            with redirect_stderr(StringIO()), redirect_stdout(rejected), self.assertRaises(SystemExit) as error:
+                import_quota()
+        self.assertEqual(error.exception.code, 2)
+        self.assertEqual(rejected.getvalue(), "")
 
     def test_auto_discovers_eligible_accounts_in_numeric_order(self):
         with patch.dict("os.environ", self.env, clear=True):
