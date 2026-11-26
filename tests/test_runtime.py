@@ -6560,6 +6560,7 @@ class RuntimeTest(unittest.TestCase):
                     scheduled = json.load(response)
                 self.assertEqual(scheduled["scope"], "scheduled")
                 self.assertEqual(scheduled["directories"], 1)
+                self.assertEqual(scheduled["paths"], ["child"])
                 self.assertEqual(scheduled["completed_model_turns"], 1)
                 self.assertEqual(scheduled["prompt_tokens"], 900)
                 self.assertEqual(scheduled["cache_hit_rate"], 0)

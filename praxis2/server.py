@@ -188,9 +188,11 @@ class Handler(BaseHTTPRequestHandler):
                 if "path" in params:
                     raise ValueError("Choose either a statistics scope or a directory path.")
                 with engine.changed:
-                    stats = (agent.activity.requests for agent in engine.agents.values()
-                             if scope == "workspace" or engine.in_scheduling_scope(agent.path))
-                    value = RequestStats.workspace_view(stats, scope=scope)
+                    agents = [agent for agent in engine.agents.values()
+                              if scope == "workspace" or engine.in_scheduling_scope(agent.path)]
+                    value = RequestStats.workspace_view((agent.activity.requests for agent in agents), scope=scope)
+                    if scope == "scheduled":
+                        value["paths"] = sorted(agent.path.lstrip("/") or "." for agent in agents)
                 self.send_json(value)
                 return
             with engine.changed:
