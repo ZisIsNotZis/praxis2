@@ -2696,7 +2696,11 @@ class Harness:
                     else:
                         next_step = ("Finish your read-only answer from the evidence you have."
                                      if inspect else "Take one small next step.")
-                    if exc.output_limited and not inspect and not agent.stop_confirmation:
+                    spent = exc.usage or {}
+                    reasoning = spent.get("reasoning_tokens")
+                    reasoning_only = (exc.output_limited and type(reasoning) is int and reasoning > 0
+                                      and reasoning == spent.get("completion_tokens"))
+                    if exc.output_limited and not reasoning_only and not inspect and not agent.stop_confirmation:
                         reply_calls = (exc.reply or {}).get("tool_calls")
                         dispatch = isinstance(reply_calls, list) and any(
                             isinstance(call, dict) and isinstance(function := call.get("function"), dict)
@@ -2711,7 +2715,8 @@ class Harness:
                                           "and explicit start and end bounds, or edit one match. To add at the "
                                           "end, put only the new text in append. Preserve the rest of the file.")
                     failure = "was empty" if exc.empty_reply else "exhausted its output budget"
-                    self.receive(agent, f"The previous answer {failure}. {next_step} No previous tools ran.",
+                    detail = " The provider counted the whole budget as reasoning." if reasoning_only else ""
+                    self.receive(agent, f"The previous answer {failure}.{detail} {next_step} No previous tools ran.",
                                  "high", "harness", kind="empty_reply" if exc.empty_reply else "output_limit")
                 elif retryable:
                     agent.forced = forced

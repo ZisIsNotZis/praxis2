@@ -2518,6 +2518,18 @@ class RuntimeTest(unittest.TestCase):
         self.assertIn("one small line range with overwrite=true", retry)
         self.assertIn("Preserve the rest of the file.", retry)
 
+    def test_reasoning_exhaustion_does_not_suggest_splitting_a_file_write(self):
+        error = ModelError("truncated", output_limited=True,
+                           usage={"completion_tokens": 8192, "reasoning_tokens": 8192})
+        engine = self.harness(error, {"role": "assistant", "content": "I took the next small step."})
+        engine.user_input("/", "Continue the project.")
+        self.assertTrue(engine.wait_for_idle(4)["idle"])
+        retry = next(msg["content"] for msg in engine.model.messages[1]
+                     if "No previous tools ran." in msg.get("content", ""))
+        self.assertIn("whole budget as reasoning", retry)
+        self.assertNotIn("overwrite=true", retry)
+        self.assertEqual(engine.model.short_retries, [False, True])
+
     def test_truncated_dispatch_recovers_without_executing_the_partial_batch(self):
         attempted = call("cut", "tasks", tasks=[{"path": "worker", "task": "Investigate."}],
                          compact="Stable context")
