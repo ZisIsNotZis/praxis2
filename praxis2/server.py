@@ -181,11 +181,16 @@ class Handler(BaseHTTPRequestHandler):
             if url.path not in {"/api/chatml", "/api/stats", "/api/preview", "/api/instructions"}:
                 self.send_json({"error": "Not found."}, 404)
                 return
-            if url.path == "/api/stats" and params.get("scope") == "workspace":
+            if url.path == "/api/stats" and "scope" in params:
+                scope = params["scope"]
+                if scope not in {"workspace", "scheduled"}:
+                    raise ValueError("Use scope=workspace or scope=scheduled.")
                 if "path" in params:
-                    raise ValueError("Choose either workspace scope or a directory path.")
+                    raise ValueError("Choose either a statistics scope or a directory path.")
                 with engine.changed:
-                    value = RequestStats.workspace_view(agent.activity.requests for agent in engine.agents.values())
+                    stats = (agent.activity.requests for agent in engine.agents.values()
+                             if scope == "workspace" or engine.in_scheduling_scope(agent.path))
+                    value = RequestStats.workspace_view(stats, scope=scope)
                 self.send_json(value)
                 return
             with engine.changed:

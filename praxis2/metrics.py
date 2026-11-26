@@ -115,7 +115,7 @@ class RequestStats:
         return result
 
     @staticmethod
-    def workspace_view(stats):
+    def workspace_view(stats, *, scope="workspace"):
         """Summarize committed activity without reopening any trajectories."""
         counts, sums = Counter(), Counter()
         directories = 0
@@ -126,7 +126,7 @@ class RequestStats:
         count_fields = ("requests", "completed_model_turns", "failed_model_turns_with_usage", "route_wait_receipts")
         token_fields = ("prompt_tokens", "completion_tokens", "cache_hit_tokens", "cache_miss_tokens")
         return {
-            "scope": "workspace",
+            "scope": scope,
             "directories": directories,
             **{key: counts[key] for key in count_fields},
             **{key: sums.get(key) for key in token_fields},

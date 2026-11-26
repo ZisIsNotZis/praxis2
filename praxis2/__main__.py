@@ -117,6 +117,7 @@ def main():
         selection.add_argument("--path", default=".", help="Workspace-relative or absolute Agent directory.")
         if name == "stats":
             selection.add_argument("--workspace", action="store_true", help="Summarize all directories.")
+            selection.add_argument("--scheduled", action="store_true", help="Summarize directories in the current scheduling scope.")
         if name == "tail":
             item.add_argument("--limit", type=int, default=30)
             item.add_argument("--json", action="store_true")
@@ -227,8 +228,8 @@ def main():
                     content = f"{usage['prompt_tokens']} in / {usage['completion_tokens']} out · {usage['cache_hit_tokens']} cached"
                 print(f"{entry['time']} {entry['role']} {entry.get('source_relative', entry.get('source', ''))} {content}")
             return
-    elif args.command == "stats" and args.workspace:
-        reply = client(args.port, "stats", {"scope": "workspace"})
+    elif args.command == "stats" and (args.workspace or args.scheduled):
+        reply = client(args.port, "stats", {"scope": "workspace" if args.workspace else "scheduled"})
     else:
         reply = client(args.port, args.command, {"path": args.path} if hasattr(args, "path") else None)
     print(json.dumps(reply, ensure_ascii=False, indent=2))
