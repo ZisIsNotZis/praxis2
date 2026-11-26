@@ -90,7 +90,7 @@ python -m praxis2 --port 8787 stop --root /path/to/workspace --drain-seconds 60
 
 编辑运行指令后，用 `python -m praxis2 --port 8787 reload-instructions --root /path/to/workspace --drain-seconds 30` 在轮次边界重读。它只更新已登记的指令来源，包括新建或移除的 `.agents/AGENTS.md`，保留进程、任务和轨迹。读取失败时保留上一份完整快照。Python 代码和启动配置仍通过正常排空重启加载。
 
-只推进本批项目时，启动时重复传入 `--project PROJECT`。这些目录及其下级可获得模型轮次，父目录及其他目录的现有任务继续保留。省略该参数运行整个工作区。状态接口的 `scheduling_projects` 列出限制的目录，`wait` 的空闲判断也以该范围为准。 用 `stats --scheduled` 查看该范围内各目录的累计用量，包含这些目录之前的轮次。比较批次起止消耗时取两次采样的差值。 换入下一项目时，用 `set-projects --root ROOT --project FIRST --project SECOND --drain-seconds 30` 传入新范围的所有项目。只等待即将移出范围的在途轮次。保留范围内的项目继续运行，移出的任务保留，无需重启。下次启动时以当时传入的 `--project` 为准。
+只推进本批项目时，启动时重复传入 `--project PROJECT`。这些目录及其下级可获得模型轮次，父目录及其他目录的现有任务继续保留。省略该参数运行整个工作区。状态接口的 `scheduling_projects` 列出限制的目录。不指定路径时，`wait` 的空闲判断以该范围为准。只等一个项目交付时，用 `wait --path PROJECT --seconds 45` 等该目录及下级；命令返回空闲状态和数量，不含其他项目的轨迹。 用 `stats --scheduled` 查看该范围内各目录的累计用量，包含这些目录之前的轮次。比较批次起止消耗时取两次采样的差值。 换入下一项目时，用 `set-projects --root ROOT --project FIRST --project SECOND --drain-seconds 30` 传入新范围的所有项目。只等待即将移出范围的在途轮次。保留范围内的项目继续运行，移出的任务保留，无需重启。下次启动时以当时传入的 `--project` 为准。
 
 用后台服务启动时，在该服务的进程环境里检查项目需要的解释器。交互终端的版本管理器可能只替该终端设置 PATH。复用现有工具链时，把解析后的稳定安装目录放进该服务自己的 PATH，再从受管进程验证版本。Vibe 实跑中，后台服务沿用默认 PATH 时，多项目重复遇到搜索工具缺少 ripgrep 的错误，项目进程也找不到 Node。服务改为显式 PATH 后，使用稳定的 Node 安装目录和用户目录里的 ripgrep、uv；检查服务自身的环境和工具回执，避免把交互终端的结果当成部署证据。
 

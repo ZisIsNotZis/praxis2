@@ -4209,6 +4209,20 @@ class RuntimeTest(unittest.TestCase):
             with self.assertRaises(OSError):
                 bind_again()
 
+    def test_wait_for_a_project_finishes_while_other_work_is_pending(self):
+        engine = self.harness({"role": "assistant", "content": "Verified."},
+                              {"role": "assistant", "content": "Ready."})
+        (engine.root / "child").mkdir()
+        engine.operator_dispatch("/", "Check the project.", [{"path": "/child"}])
+        done = engine.wait_for_idle(3, path="child")
+        self.assertTrue(done["idle"])
+        self.assertEqual(done["path"], "child")
+        with engine.changed:
+            engine.draining = True
+        engine.user_input("/", "Keep a separate assignment open.", track_task=True)
+        self.assertFalse(engine.wait_for_idle(0, summary=True)["idle"])
+        self.assertTrue(engine.wait_for_idle(0, path="child")["idle"])
+
     def test_http_wait_caps_a_long_poll_and_returns_busy_state(self):
         engine = self.harness(hold=True)
         engine.user_input("/", "An active assignment.", track_task=True)

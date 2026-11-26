@@ -160,8 +160,8 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if url.path == "/api/wait":
                 timeout = bounded_wait_seconds(float(params.get("seconds", 30)))
-                if params.get("view") == "summary":
-                    self.send_json(engine.wait_for_idle(timeout, summary=True))
+                if params.get("view") == "summary" or "path" in params:
+                    self.send_json(engine.wait_for_idle(timeout, summary=True, path=params.get("path")))
                 else:
                     self.send_json(engine.workspace_overview(engine.wait_for_idle(timeout)))
                 return

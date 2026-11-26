@@ -2744,24 +2744,36 @@ class Harness:
             if follow:
                 agent.due = time.monotonic()
 
-    def wait_for_idle(self, timeout, *, summary=False):
+    def wait_for_idle(self, timeout, *, summary=False, path=None):
+        with self.changed:
+            branch = self.workspace_agent(path).path if path is not None else None
+
+        def in_scope(owner):
+            if branch is None:
+                return self.in_scheduling_scope(owner)
+            return branch == "/" or owner == branch or owner.startswith(branch + "/")
+
         def idle():
-            return not any(self.in_scheduling_scope(record["agent"]) for record in self.processes.running.values()) and all(
+            return not any(in_scope(record["agent"]) for record in self.processes.running.values()) and all(
                 not agent.active and (agent.wake_at is None or agent.paused)
                 and not self.work.active(agent.path)
                 and not any(note["due"] is not None for note in self.work.view(agent, details=False)["memories"])
                 for agent in self.agents.values()
-                if self.in_scheduling_scope(agent.path) and not self.work.retired(agent.path)
+                if in_scope(agent.path) and not self.work.retired(agent.path)
             )
 
         with self.changed:
             self.changed.wait_for(lambda: idle() or self.stop_event.is_set(), timeout=timeout)
-            if summary:
+            if summary or branch is not None:
                 held = self.hold_reason is not None or self.stop_event.is_set()
-                due = None if held else min((due for _, due in self.scheduled_wakes()), default=None)
+                due = None if held else min((due for agent, due in self.scheduled_wakes()
+                                             if in_scope(agent.path)), default=None)
                 return {"workspace": str(self.root), "idle": idle(),
-                        "active_turns": sum(agent.active for agent in self.agents.values()),
-                        "managed_processes": len(self.processes.running),
+                        **({"path": branch.lstrip("/") or "."} if branch is not None else {}),
+                        "active_turns": sum(agent.active for agent in self.agents.values()
+                                            if branch is None or in_scope(agent.path)),
+                        "managed_processes": sum(1 for record in self.processes.running.values()
+                                                 if branch is None or in_scope(record["agent"])),
                         "scheduling_held": held,
                         "next_agent_wake_in_s": None if due is None else max(0, round(due - time.monotonic()))}
         present = self.present_agent_paths()

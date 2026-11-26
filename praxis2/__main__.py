@@ -116,6 +116,7 @@ def main():
     wait.add_argument("--seconds", type=float, metavar="SECONDS", default=30,
                       help=f"Return after at most {MAX_WAIT_SECONDS} seconds, even if work is still active.")
     wait.add_argument("--summary", action="store_true", help="Return idle state and counts without project details.")
+    wait.add_argument("--path", help="Wait for one Agent directory and its descendants, returning a summary.")
     for name in ("tail", "chatml", "stats"):
         item = sub.add_parser(name)
         selection = item.add_mutually_exclusive_group() if name == "stats" else item
@@ -221,6 +222,8 @@ def main():
         except ValueError as exc:
             parser.error(str(exc))
         params = {"seconds": seconds}
+        if args.path is not None:
+            params["path"] = args.path
         if args.summary:
             params["view"] = "summary"
         reply = client(args.port, "wait", params, timeout=seconds + 5)
