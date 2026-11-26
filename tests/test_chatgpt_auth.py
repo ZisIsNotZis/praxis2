@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
 from urllib.request import urlopen
@@ -21,7 +22,10 @@ def tokens(access, refresh):
 
 class ChatGPTAuthTests(unittest.TestCase):
     def test_serve_chatgpt_exposes_plan_status(self):
-        with TemporaryDirectory() as directory, subprocess.Popen(
+        with TemporaryDirectory() as directory, patch.dict(os.environ, {
+            "PRAXIS2_QUOTA_FILE": str(Path(directory) / "quota.json"),
+            "PRAXIS2_ROUTING_STATE": str(Path(directory) / "routing.json"),
+        }), subprocess.Popen(
             [sys.executable, "-u", "-m", "praxis2", "--port", "0", "serve",
              "--root", directory, "--provider", "chatgpt", "--hold"],
             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
@@ -33,6 +37,34 @@ class ChatGPTAuthTests(unittest.TestCase):
                 with urlopen(base_url + "/api/balance", timeout=3) as response:
                     usage = json.load(response)
                 self.assertEqual(usage["provider"], "chatgpt")
+                self.assertIsNone(usage["remaining_percent"])
+
+                now = time.time()
+                windows = [
+                    {"name": "weekly", "scope": "subscription", "used_percent": 25,
+                     "observed_at": now, "reset_at": now + 3600},
+                    {"name": "5-hour", "scope": "subscription", "used_percent": 99,
+                     "observed_at": now, "reset_at": now + 600},
+                ]
+                quota_file = Path(directory) / "quota.json"
+
+                def publish_quota():
+                    pending = quota_file.with_suffix(".pending")
+                    pending.write_text(json.dumps({"ChatGPT": windows}), encoding="utf-8")
+                    pending.replace(quota_file)
+
+                publish_quota()
+                with urlopen(base_url + "/api/balance", timeout=3) as response:
+                    usage = json.load(response)
+                self.assertEqual(usage["remaining_percent"], 75)
+                self.assertTrue(usage["weekly"]["fresh"])
+
+                windows[0]["reset_at"] = now - 1
+                publish_quota()
+                with urlopen(base_url + "/api/balance", timeout=3) as response:
+                    usage = json.load(response)
+                self.assertIsNone(usage["remaining_percent"])
+                self.assertFalse(usage["weekly"]["fresh"])
                 with urlopen(base_url + "/api/status", timeout=3) as response:
                     status = json.load(response)
                 self.assertEqual(status["model"], "gpt-6.2-sol")
