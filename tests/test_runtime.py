@@ -4579,6 +4579,42 @@ class RuntimeTest(unittest.TestCase):
                 server.shutdown()
                 serving.join(3)
 
+    def test_instruction_reload_applies_one_complete_snapshot(self):
+        engine = self.harness(hold=True)
+        agent = engine.agents["/"]
+        folder = engine.root / ".agents"
+        folder.mkdir(exist_ok=True)
+        source = folder / "AGENTS.md"
+        source.write_text("New review boundary.", encoding="utf-8")
+        rows = len(agent.rows)
+        self.assertEqual(1, engine.reload_instructions(str(engine.root)))
+        self.assertIn("New review boundary.", engine.system_prompt(agent))
+        self.assertEqual(0, engine.reload_instructions(str(engine.root)))
+        source.write_bytes(b"\xff")
+        with self.assertRaisesRegex(ToolError, "Cannot reload instructions"):
+            engine.reload_instructions(str(engine.root))
+        self.assertIn("New review boundary.", engine.system_prompt(agent))
+        source.unlink()
+        self.assertEqual(1, engine.reload_instructions(str(engine.root)))
+        self.assertNotIn("New review boundary.", engine.system_prompt(agent))
+        self.assertEqual(rows, len(agent.rows))
+        self.assertFalse(engine.stop_event.is_set())
+
+    def test_project_scope_leaves_other_assignments_queued(self):
+        workspace = Path(self.folder.name)
+        for name in ("first", "second"):
+            (workspace / name).mkdir()
+        model = ScriptedModel(({"role": "assistant", "content": "First project inspected."},))
+        engine = Harness(workspace, model, projects=("first",))
+        self.addCleanup(engine.close)
+        engine.operator_dispatch("/", "Check the project.", [{"path": "/first"}, {"path": "/second"}])
+        first, second = engine.agents["/first"], engine.agents["/second"]
+        self.wait_for(lambda: any(r.get("content") == "First project inspected." for r in first.rows))
+        self.assertIsNotNone(second.wake_at)
+        self.assertTrue(any("Check the project." in r.get("content", "") for r in second.rows))
+        self.assertFalse(second.active)
+        self.assertNotIn(second.path, {agent.path for agent, _ in engine.scheduled_wakes()})
+
     def test_local_stop_refuses_wrong_workspace_or_active_turn(self):
         entered = threading.Event()
         release = threading.Event()

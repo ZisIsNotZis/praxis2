@@ -63,6 +63,8 @@ def main():
     serve.add_argument("--reasoning-effort", help="Send this effort if the selected protocol supports it.")
     serve.add_argument("--pi-auth-entry", action="append", help="Select a Coding Plan account by its Pi auth.json entry name.")
     serve.add_argument("--root", type=Path, default=Path.cwd())
+    serve.add_argument("--project", action="append", default=[],
+                       help="Schedule only this workspace project and its children. Repeat to select multiple projects.")
     serve.add_argument("--entry-skill", help="Load a named skill at startup for the root Agent's user-facing entry.")
     serve.add_argument("--entry-skill-root", action="store_true",
                        help="Require the named entry in <root>/SKILL.md and inject its exact UTF-8 text.")
@@ -101,6 +103,10 @@ def main():
     stop.add_argument("--root", type=Path, required=True)
     stop.add_argument("--drain-seconds", type=int, choices=range(301), metavar="0–300", default=0,
                       help="Wait this long for current turns without starting new ones.")
+    reload_instructions = sub.add_parser("reload-instructions", help="Reload instruction files on a live instance.")
+    reload_instructions.add_argument("--root", type=Path, required=True)
+    reload_instructions.add_argument("--drain-seconds", type=int, choices=range(301), metavar="0–300", default=0,
+                                     help="Wait this long for current turns before reloading.")
     wait = sub.add_parser("wait", help="Wait until all scheduled Agent work and managed processes are idle.")
     wait.add_argument("--seconds", type=float, metavar="SECONDS", default=30,
                       help=f"Return after at most {MAX_WAIT_SECONDS} seconds, even if work is still active.")
@@ -161,7 +167,7 @@ def main():
             try:
                 engine = Harness(args.root, model=model, entry_skill=args.entry_skill,
                                  entry_skill_root=args.entry_skill_root, hold=args.hold,
-                                 reserve_cny=args.reserve_cny)
+                                 reserve_cny=args.reserve_cny, projects=args.project)
             except ToolError as exc:
                 raise SystemExit(str(exc)) from None
             try:
@@ -198,9 +204,9 @@ def main():
             reply = client(args.port, "routes", body={"path": args.path, "route": args.pin})
         else:
             reply = client(args.port, "routes", params={"path": args.path})
-    elif args.command == "stop":
-        reply = client(args.port, "stop", body={"root": str(args.root.resolve()),
-                                                "drain_seconds": args.drain_seconds},
+    elif args.command in {"stop", "reload-instructions"}:
+        reply = client(args.port, args.command, body={"root": str(args.root.resolve()),
+                                                      "drain_seconds": args.drain_seconds},
                        timeout=args.drain_seconds + 10)
     elif args.command == "wait":
         try:

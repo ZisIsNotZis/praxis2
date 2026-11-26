@@ -296,10 +296,18 @@ class Agent:
 
 
 class Harness:
-    def __init__(self, root, model=None, *, entry_skill=None, entry_skill_root=False, hold=False, reserve_cny=None):
+    def __init__(self, root, model=None, *, entry_skill=None, entry_skill_root=False, hold=False,
+                 reserve_cny=None, projects=()):
         if entry_skill_root and not entry_skill:
             raise ValueError("entry_skill_root requires an entry_skill name.")
         self.root = Path(root).resolve(strict=True)
+        selected = set()
+        for path in projects:
+            directory = (self.root / path).resolve()
+            if directory == self.root or not directory.is_relative_to(self.root) or not directory.is_dir():
+                raise ToolError(f"Select a project directory inside the workspace: {path}")
+            selected.add(directory_key(self.root, directory))
+        self.scheduling_projects = frozenset(selected)
         self.internal = self.root / ".praxis2"
         self.locks = {}
         self.model = model or Model()
@@ -316,7 +324,7 @@ class Harness:
         self.balance_retry_at = None
         self.balance_probe = None
         self.credentials_hold = None
-        self.prompt = (ROOT / "AGENTS.md").read_text(encoding="utf-8").strip()
+        self.prompt = (ROOT / "AGENTS.md").read_text(encoding="utf-8-sig").strip()
         self.entry_skill = None
         self.entry_skill_info = None
         self.resources = {}
@@ -508,36 +516,71 @@ class Harness:
                 stream.close()
             self.locks.clear()
 
+    def _wait_for_turn_boundary(self, root, seconds):
+        """Called with changed held through the caller's boundary operation."""
+        if not isinstance(root, str) or Path(root).resolve() != self.root:
+            raise ToolError("The expected workspace root does not match this instance.")
+        if type(seconds) is not int or not 0 <= seconds <= 300:
+            raise ToolError("Drain time must be between 0 and 300 seconds.")
+        if self.draining:
+            raise ToolError("Praxis2 is already waiting for current turns to finish.")
+
+        def ready():
+            return not any(agent.active for agent in self.agents.values())
+
+        if seconds:
+            self.draining = True
+            self.changed.notify_all()
+            try:
+                if not self.changed.wait_for(ready, timeout=seconds):
+                    raise ToolError("Timed out waiting for current turns. Work has resumed.")
+            finally:
+                self.draining = False
+                self.changed.notify_all()
+        if not ready():
+            raise ToolError("An Agent is still running. Wait for the current turn to finish.")
+
     def stop_when_idle(self, root, seconds=0):
         with self.changed:
-            if not isinstance(root, str) or Path(root).resolve() != self.root:
-                raise ToolError("The expected workspace root does not match this instance.")
-            if type(seconds) is not int or not 0 <= seconds <= 300:
-                raise ToolError("Drain time must be between 0 and 300 seconds.")
-            if self.draining:
-                raise ToolError("Praxis2 is already waiting for current turns to finish.")
-
-            def ready():
-                return not any(agent.active for agent in self.agents.values())
-
-            if seconds:
-                self.draining = True
-                self.changed.notify_all()
-                try:
-                    if not self.changed.wait_for(ready, timeout=seconds):
-                        raise ToolError("Timed out waiting for current turns. Work has resumed.")
-                finally:
-                    self.draining = False
-                    self.changed.notify_all()
-            if not ready():
-                raise ToolError("An Agent is still running. Wait for the current turn before stopping.")
+            self._wait_for_turn_boundary(root, seconds)
             self.stop_event.set()
             self.changed.notify_all()
 
+    def instruction_resources(self, directory):
+        hierarchy = [directory, *(p for p in directory.parents if p.is_relative_to(self.root))]
+        return [*(p / ".agents" for p in hierarchy), Path.home() / ".agents", ROOT]
+
+    def reload_instructions(self, root, seconds=0):
+        with self.changed:
+            self._wait_for_turn_boundary(root, seconds)
+            # Read every source before publishing changes to any agent.
+            instructions = {}
+            for resource in self.resources:
+                path = resource / "AGENTS.md"
+                try:
+                    instructions[resource] = path.read_text(encoding="utf-8-sig").strip()
+                except FileNotFoundError:
+                    if resource == ROOT:
+                        raise ToolError(f"Harness instructions are missing: {path}") from None
+                    instructions[resource] = ""
+                except (OSError, UnicodeError) as exc:
+                    raise ToolError(f"Cannot reload instructions from {path}: {exc}") from None
+            count = sum(instructions[resource] != stored[1] for resource, stored in self.resources.items())
+            if count:
+                self.prompt = instructions[ROOT]
+                self.resources = {resource: (skills, instructions[resource])
+                                  for resource, (skills, _) in self.resources.items()}
+                for agent in self.agents.values():
+                    agent.instruction_sources = [(resource / "AGENTS.md", instructions[resource])
+                                                 for resource in self.instruction_resources(agent.directory)
+                                                 if instructions[resource]]
+                self.revision += 1
+                self.changed.notify_all()
+            return count
+
     def read_agent(self, path, directory, parent, *, entry_skill=None, entry_skill_root=False):
         agent = Agent(path, directory, parent)
-        hierarchy = [directory, *(p for p in directory.parents if p.is_relative_to(self.root))]
-        resources = [*(p / ".agents" for p in hierarchy), Path.home() / ".agents", ROOT]
+        resources = self.instruction_resources(directory)
         for resource in resources:
             if resource not in self.resources:
                 instruction = resource / "AGENTS.md"
@@ -2377,8 +2420,15 @@ class Harness:
                 if not started:
                     self.changed.wait(None if next_due is None else max(0, next_due - now))
 
+    def in_scheduling_scope(self, path):
+        return not self.scheduling_projects or any(
+            path == project or path.startswith(project + "/") for project in self.scheduling_projects
+        )
+
     def scheduled_wakes(self):
         for agent in self.agents.values():
+            if not self.in_scheduling_scope(agent.path):
+                continue
             due = agent.wake_at
             state = self.work.states.get(agent.path)
             stopping = state and state.stop and agent.forced != "stop"
@@ -2661,11 +2711,12 @@ class Harness:
 
     def wait_for_idle(self, timeout, *, summary=False):
         def idle():
-            return not self.processes.running and all(
+            return not any(self.in_scheduling_scope(record["agent"]) for record in self.processes.running.values()) and all(
                 not agent.active and (agent.wake_at is None or agent.paused)
                 and not self.work.active(agent.path)
                 and not any(note["due"] is not None for note in self.work.view(agent, details=False)["memories"])
-                for agent in self.agents.values() if not self.work.retired(agent.path)
+                for agent in self.agents.values()
+                if self.in_scheduling_scope(agent.path) and not self.work.retired(agent.path)
             )
 
         with self.changed:
@@ -2734,6 +2785,7 @@ class Harness:
                     "context_window": self.model.window,
                     "entry_skill": self.entry_skill_info.copy() if self.entry_skill_info else None,
                     "revision": self.revision, "agents": states, "scheduling_held": self.hold_reason is not None,
+                    "scheduling_projects": [path.lstrip("/") for path in sorted(self.scheduling_projects)],
                     "scheduling_hold_reason": self.hold_reason,
                     "processes": processes}
 
