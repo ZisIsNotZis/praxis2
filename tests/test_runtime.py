@@ -4628,6 +4628,34 @@ class RuntimeTest(unittest.TestCase):
         self.wait_for(lambda: any(r.get("content") == "Second project inspected." for r in second.rows))
         self.assertFalse(engine.stop_event.is_set())
 
+    def test_project_rotation_while_retained_turn_is_running(self):
+        workspace = Path(self.folder.name)
+        for name in ("retained", "leaving", "entering"):
+            (workspace / name).mkdir()
+        started = threading.Event()
+        release = threading.Event()
+
+        def answer():
+            started.set()
+            if not release.wait(5):
+                raise AssertionError("retained turn was not released")
+            return {"role": "assistant", "content": "Retained turn completed."}
+
+        engine = Harness(workspace, ScriptedModel((answer,)), projects=("retained", "leaving"))
+        self.addCleanup(engine.close)
+        self.addCleanup(release.set)
+        engine.operator_dispatch("/", "Check the retained project.", [{"path": "/retained"}])
+        self.assertTrue(started.wait(3))
+        with self.assertRaisesRegex(ToolError, "still running"):
+            engine.set_scheduling_projects(str(workspace), ["entering"])
+        self.assertEqual(engine.scheduling_projects, frozenset({"/retained", "/leaving"}))
+        self.assertEqual(engine.set_scheduling_projects(str(workspace), ["retained", "entering"]),
+                         ["entering", "retained"])
+        retained = engine.agents["/retained"]
+        self.assertTrue(retained.active)
+        release.set()
+        self.wait_for(lambda: any(r.get("content") == "Retained turn completed." for r in retained.rows))
+
     def test_local_stop_refuses_wrong_workspace_or_active_turn(self):
         entered = threading.Event()
         release = threading.Event()

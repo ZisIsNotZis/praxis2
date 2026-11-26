@@ -90,7 +90,7 @@ python -m praxis2 --port 8787 stop --root /path/to/workspace --drain-seconds 60
 
 编辑运行指令后，用 `python -m praxis2 --port 8787 reload-instructions --root /path/to/workspace --drain-seconds 30` 在轮次边界重读。它只更新已登记的指令来源，包括新建或移除的 `.agents/AGENTS.md`，保留进程、任务和轨迹。读取失败时保留上一份完整快照。Python 代码和启动配置仍通过正常排空重启加载。
 
-只推进本批项目时，启动时重复传入 `--project PROJECT`。这些目录及其下级可获得模型轮次，父目录及其他目录的现有任务继续保留。省略该参数运行整个工作区。状态接口的 `scheduling_projects` 列出限制的目录，`wait` 的空闲判断也以该范围为准。 用 `stats --scheduled` 查看该范围内各目录的累计用量，包含这些目录之前的轮次。比较批次起止消耗时取两次采样的差值。 换入下一项目时，用 `set-projects --root ROOT --project FIRST --project SECOND --drain-seconds 30` 传入新范围的所有项目。指令在当前轮次结束后切换范围，无需重启；旧任务保留。下次启动时以当时传入的 `--project` 为准。
+只推进本批项目时，启动时重复传入 `--project PROJECT`。这些目录及其下级可获得模型轮次，父目录及其他目录的现有任务继续保留。省略该参数运行整个工作区。状态接口的 `scheduling_projects` 列出限制的目录，`wait` 的空闲判断也以该范围为准。 用 `stats --scheduled` 查看该范围内各目录的累计用量，包含这些目录之前的轮次。比较批次起止消耗时取两次采样的差值。 换入下一项目时，用 `set-projects --root ROOT --project FIRST --project SECOND --drain-seconds 30` 传入新范围的所有项目。只等待即将移出范围的在途轮次。保留范围内的项目继续运行，移出的任务保留，无需重启。下次启动时以当时传入的 `--project` 为准。
 
 用后台服务启动时，在该服务的进程环境里检查项目需要的解释器。交互终端的版本管理器可能只替该终端设置 PATH。复用现有工具链时，把解析后的稳定安装目录放进该服务自己的 PATH，再从受管进程验证版本。Vibe 实跑曾在交互终端找到满足项目要求的 Node，而后台项目进程找不到它。
 
@@ -154,4 +154,4 @@ WSL 启动 Windows 浏览器时，每次验收分配独立配置目录。为启�
 
 2026-11-26 10:06（UTC+8），Vibe 排空上线 `set-projects` 和写入重试提示。30 个目录与五项目范围保持一致，四个仍运行的子进程接回，另一个 asyncs7 测试命令在排空过程中有退出回执。该命令末尾是 `head`，回执的 0 来自管道，测试正文有失败。运行实例拒绝空的调度范围且保留现有范围。全量回归 307 项，1 项跳过。
 
-2026-11-26，验收后的 goSeamCarve 已退出，交接给 monopoly12 时，`set-projects --drain-seconds 60` 因保留范围内的其他在途轮次而超时。原范围自动恢复，150 秒重试成功。轮换只需要等待即将移出范围的在途轮次；保留范围内的轮次可以继续。应为此增加长轮次回归，再缩小排空范围。
+2026-11-26，验收后的 goSeamCarve 已退出，交接给 monopoly12 时，`set-projects --drain-seconds 60` 因保留范围内的其他在途轮次而超时。原范围自动恢复，150 秒重试成功。回归模拟保留项目中的长轮次，验证在途轮次不阻塞项目轮换。

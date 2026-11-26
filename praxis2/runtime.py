@@ -343,6 +343,7 @@ class Harness:
         self.stop_event = threading.Event()
         self.hold = hold
         self.draining = False
+        self.draining_to = None
         self.turn_limit = setting("MAX_CONCURRENT_TURNS", 32, int)
         self.provider_turn_limit = self.turn_limit
         self.concurrency_probe_at = None
@@ -510,26 +511,31 @@ class Harness:
                 stream.close()
             self.locks.clear()
 
-    def _wait_for_turn_boundary(self, root, seconds):
+    def _wait_for_turn_boundary(self, root, seconds, *, projects=None):
         """Called with changed held through the caller's boundary operation."""
         if not isinstance(root, str) or Path(root).resolve() != self.root:
             raise ToolError("The expected workspace root does not match this instance.")
         if type(seconds) is not int or not 0 <= seconds <= 300:
             raise ToolError("Drain time must be between 0 and 300 seconds.")
-        if self.draining:
+        if self.draining or self.draining_to is not None:
             raise ToolError("Praxis2 is already waiting for current turns to finish.")
 
         def ready():
-            return not any(agent.active for agent in self.agents.values())
+            return not any(
+                agent.active and (projects is None or not self.project_selected(agent.path, projects))
+                for agent in self.agents.values()
+            )
 
-        if seconds:
-            self.draining = True
+        if seconds and not ready():
+            self.draining = projects is None
+            self.draining_to = projects
             self.changed.notify_all()
             try:
                 if not self.changed.wait_for(ready, timeout=seconds):
                     raise ToolError("Timed out waiting for current turns. Work has resumed.")
             finally:
                 self.draining = False
+                self.draining_to = None
                 self.changed.notify_all()
         if not ready():
             raise ToolError("An Agent is still running. Wait for the current turn to finish.")
@@ -555,8 +561,8 @@ class Harness:
         if not isinstance(projects, list) or not projects:
             raise ToolError("Provide at least one project path to schedule.")
         with self.changed:
-            self._wait_for_turn_boundary(root, seconds)
             selected = self._project_scope(projects)
+            self._wait_for_turn_boundary(root, seconds, projects=selected)
             if self.scheduling_projects != selected:
                 self.scheduling_projects = selected
                 self.revision += 1
@@ -2107,7 +2113,7 @@ class Harness:
         tools = [] if forced else self.tool_specs(agent, inspect=inspect)
         short_retry = agent.short_retry or self.repeated_output_limits(agent.rows)
         try:
-            route_options = ({"project": agent.path, "can_attempt": lambda: not self.draining and not self.stop_event.is_set()}
+            route_options = ({"project": agent.path, "can_attempt": lambda: not self.turn_draining(agent.path) and not self.stop_event.is_set()}
                              if isinstance(self.model, RoutedModel) else {})
             assistant, usage = self.model.complete(messages, tools, short_retry=short_retry, **route_options)
         except ModelError as exc:
@@ -2438,9 +2444,17 @@ class Harness:
                 if not started:
                     self.changed.wait(None if next_due is None else max(0, next_due - now))
 
+    @staticmethod
+    def project_selected(path, projects):
+        return not projects or any(path == project or path.startswith(project + "/") for project in projects)
+
     def in_scheduling_scope(self, path):
-        return not self.scheduling_projects or any(
-            path == project or path.startswith(project + "/") for project in self.scheduling_projects
+        return self.project_selected(path, self.scheduling_projects)
+
+    def turn_draining(self, path):
+        projects = self.draining_to
+        return self.draining or (
+            projects is not None and not self.project_selected(path, projects)
         )
 
     def scheduled_wakes(self):
@@ -2457,6 +2471,8 @@ class Harness:
         ready = []
         next_due = None
         for agent, due in self.scheduled_wakes():
+            if self.draining_to is not None and not self.project_selected(agent.path, self.draining_to):
+                continue
             if due <= now:
                 ready.append((due, agent.path, agent))
             elif next_due is None or due < next_due:
@@ -2527,7 +2543,7 @@ class Harness:
             agent.storage_retry_at = 0.0
             deadline = agent.wake_at
             now = time.monotonic()
-            if (deadline is None or deadline > now or self.non_probe_hold_reason or self.draining
+            if (deadline is None or deadline > now or self.non_probe_hold_reason or self.turn_draining(agent.path)
                     or self.concurrency_resume_at > now
                     or (self.balance_retry_at is not None and self.balance_probe is not agent)):
                 if self.balance_probe is agent:
