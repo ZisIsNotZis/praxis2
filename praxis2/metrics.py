@@ -123,7 +123,10 @@ class RequestStats:
             counts.update(request_stats.counts)
             sums.update(request_stats.sums)
             directories += 1
-        count_fields = ("requests", "completed_model_turns", "failed_model_turns_with_usage", "route_wait_receipts")
+        count_fields = (
+            "requests", "completed_model_turns", "failed_model_turns_with_usage", "route_wait_receipts",
+            "turns_with_compaction_data", "compacted_turns",
+        )
         token_fields = ("prompt_tokens", "completion_tokens", "cache_hit_tokens", "cache_miss_tokens")
         return {
             "scope": scope,

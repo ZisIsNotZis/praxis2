@@ -6540,7 +6540,8 @@ class RuntimeTest(unittest.TestCase):
             root.activity.record(root.path, row("_meta", "", kind="usage",
                                                 usage={"prompt_tokens": 100, "cache_hit_tokens": 100}))
             child.activity.record(child.path, row("_meta", "", kind="usage",
-                                                  usage={"prompt_tokens": 900, "cache_hit_tokens": 0}))
+                                                  usage={"prompt_tokens": 900, "cache_hit_tokens": 0,
+                                                         "compacted": True}))
             child.activity.record(child.path, row("_meta", "", kind="error", route_wait=True))
         with Server(("127.0.0.1", 0), engine) as server:
             worker = threading.Thread(target=server.serve_forever)
@@ -6562,6 +6563,9 @@ class RuntimeTest(unittest.TestCase):
                 self.assertEqual(scheduled["directories"], 1)
                 self.assertEqual(scheduled["paths"], ["child"])
                 self.assertEqual(scheduled["completed_model_turns"], 1)
+                self.assertEqual(scheduled["turns_with_compaction_data"], 1)
+                self.assertEqual(scheduled["compacted_turns"], 1)
+                self.assertEqual(workspace["turns_with_compaction_data"], 1)
                 self.assertEqual(scheduled["prompt_tokens"], 900)
                 self.assertEqual(scheduled["cache_hit_rate"], 0)
             finally:
