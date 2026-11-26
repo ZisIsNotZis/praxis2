@@ -297,12 +297,12 @@ class Agent:
 
 class Harness:
     def __init__(self, root, model=None, *, entry_skill=None, entry_skill_root=False, hold=False,
-                 reserve_cny=None, projects=()):
+                 reserve_cny=None, projects=(), resume_project_scope=False):
         if entry_skill_root and not entry_skill:
             raise ValueError("entry_skill_root requires an entry_skill name.")
         self.root = Path(root).resolve(strict=True)
-        self.scheduling_projects = self._project_scope(projects)
         self.internal = self.root / ".praxis2"
+        self.project_scope_state = self.internal / "project-scope.json" if resume_project_scope else None
         self.locks = {}
         self.model = model or Model()
         self.provider = getattr(self.model, "provider", None) or (
@@ -358,6 +358,7 @@ class Harness:
         try:
             with self.changed:
                 self.take_directory_lock(self.root)
+                self.scheduling_projects = self._project_scope(self.restore_project_scope(projects))
                 self.work = Work(self)
                 self.load_agents(entry_skill=entry_skill, entry_skill_root=entry_skill_root)
                 self.work.recover_deliveries()
@@ -557,17 +558,36 @@ class Harness:
             selected.add(directory_key(self.root, directory))
         return frozenset(selected)
 
+    def restore_project_scope(self, fallback):
+        if self.project_scope_state is None:
+            return fallback
+        try:
+            projects = json.loads(self.project_scope_state.read_bytes())
+        except FileNotFoundError:
+            return fallback
+        except (OSError, ValueError) as exc:
+            raise ToolError(f"Cannot read saved project scope: {exc}") from None
+        if not isinstance(projects, list) or not projects:
+            raise ToolError("Saved project scope must list at least one project.")
+        return projects
+
     def set_scheduling_projects(self, root, projects, seconds=0):
         if not isinstance(projects, list) or not projects:
             raise ToolError("Provide at least one project path to schedule.")
         with self.changed:
             selected = self._project_scope(projects)
             self._wait_for_turn_boundary(root, seconds, projects=selected)
+            paths = sorted(path.lstrip("/") for path in selected)
+            if self.project_scope_state is not None:
+                try:
+                    write_atomic(self.project_scope_state, (json.dumps(paths, ensure_ascii=False) + "\n").encode("utf-8"))
+                except OSError as exc:
+                    raise ToolError(f"Cannot save project scope: {exc}") from None
             if self.scheduling_projects != selected:
                 self.scheduling_projects = selected
                 self.revision += 1
                 self.changed.notify_all()
-            return sorted(path.lstrip("/") for path in selected)
+            return paths
 
     def instruction_resources(self, directory):
         hierarchy = [directory, *(p for p in directory.parents if p.is_relative_to(self.root))]

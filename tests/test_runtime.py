@@ -4659,6 +4659,24 @@ class RuntimeTest(unittest.TestCase):
         self.wait_for(lambda: any(r.get("content") == "Second project inspected." for r in second.rows))
         self.assertFalse(engine.stop_event.is_set())
 
+    def test_project_scope_can_resume_after_a_restart(self):
+        workspace = Path(self.folder.name)
+        for name in ("first", "second"):
+            (workspace / name).mkdir()
+        initial = {"hold": True, "projects": ("first",)}
+        with closing(Harness(workspace, ScriptedModel(()), **initial, resume_project_scope=True)) as engine:
+            with patch("praxis2.runtime.write_atomic", side_effect=OSError("disk full")):
+                with self.assertRaisesRegex(ToolError, "disk full"):
+                    engine.set_scheduling_projects(str(workspace), ["second"])
+            self.assertEqual(engine.scheduling_projects, frozenset({"/first"}))
+            engine.set_scheduling_projects(str(workspace), ["second"])
+        (workspace / "first").rmdir()
+        with closing(Harness(workspace, ScriptedModel(()), **initial, resume_project_scope=True)) as engine:
+            self.assertEqual(engine.scheduling_projects, frozenset({"/second"}))
+        (workspace / "first").mkdir()
+        with closing(Harness(workspace, ScriptedModel(()), **initial)) as engine:
+            self.assertEqual(engine.scheduling_projects, frozenset({"/first"}))
+
     def test_project_rotation_while_retained_turn_is_running(self):
         workspace = Path(self.folder.name)
         for name in ("retained", "leaving", "entering"):

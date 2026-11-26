@@ -65,6 +65,8 @@ def main():
     serve.add_argument("--root", type=Path, default=Path.cwd())
     serve.add_argument("--project", action="append", default=[],
                        help="Schedule only this workspace project and its children. Repeat to select multiple projects.")
+    serve.add_argument("--resume-project-scope", action="store_true",
+                       help="Restore the last scope saved by set-projects. Use --project as the starting scope.")
     serve.add_argument("--entry-skill", help="Load a named skill at startup for the root Agent's user-facing entry.")
     serve.add_argument("--entry-skill-root", action="store_true",
                        help="Require the named entry in <root>/SKILL.md and inject its exact UTF-8 text.")
@@ -174,7 +176,8 @@ def main():
             try:
                 engine = Harness(args.root, model=model, entry_skill=args.entry_skill,
                                  entry_skill_root=args.entry_skill_root, hold=args.hold,
-                                 reserve_cny=args.reserve_cny, projects=args.project)
+                                 reserve_cny=args.reserve_cny, projects=args.project,
+                                 resume_project_scope=args.resume_project_scope)
             except ToolError as exc:
                 raise SystemExit(str(exc)) from None
             try:
