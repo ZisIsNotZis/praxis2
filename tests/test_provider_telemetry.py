@@ -103,14 +103,16 @@ class ProviderTelemetryTests(unittest.TestCase):
         model = Model(base_url=VOLCENGINE_CODING_URL, model="test", credential_supplier=lambda: "local-test-key")
         message = "You have exceeded the weekly usage quota. It will reset at 2026-11-25 08:00:00 +0800 CST."
         now = 1795564740
-        for status, code, limited, has_window in (
-            (429, "QuotaExceeded", True, True),
-            (429, "AccountQuotaExceeded", True, True),
-            (429, "ServerOverloaded", False, False),
-            (422, "QuotaExceeded", False, False),
+        for status, code, detail, limited, has_window in (
+            (429, "QuotaExceeded", message, True, True),
+            (429, "AccountQuotaExceeded", message, True, True),
+            (429, "ServerOverloaded", message, False, False),
+            (422, "QuotaExceeded", message, True, True),
+            (422, "QuotaExceeded", "Invalid request.", False, False),
+            (422, "InvalidParameter", message, False, False),
         ):
-            with self.subTest(status=status, code=code):
-                payload = {"error": {"code": code, "message": message}}
+            with self.subTest(status=status, code=code, detail=detail):
+                payload = {"error": {"code": code, "message": detail}}
                 fault = HTTPError(model.url, status, "", Message(), BytesIO(json.dumps(payload).encode()))
                 with patch("praxis2.model.time.time", return_value=now), \
                         patch("praxis2.model.urlopen", side_effect=fault), self.assertRaises(ModelError) as caught:

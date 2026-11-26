@@ -143,18 +143,19 @@ def coding_plan_quota(detail, telemetry):
     """Recognize the documented exhausted-window message from the Coding Plan endpoint."""
     match = CODING_PLAN_EXHAUSTED.search(detail) if isinstance(detail, str) else None
     if match is None:
-        return
+        return False
     try:
         reset_at = datetime.strptime(match[2], "%Y-%m-%d %H:%M:%S %z").timestamp()
     except (ValueError, OverflowError, OSError):
-        return
+        return False
     now = time.time()
     if reset_at <= now:
-        return
+        return False
     window = {"name": match[1], "scope": "subscription", "used_percent": 100,
               "observed_at": now, "reset_at": reset_at}
     telemetry["quota_windows"] = [*telemetry.get("quota_windows", []), window]
     telemetry["retry_after"] = max(telemetry.get("retry_after", 0), reset_at - now)
+    return True
 
 
 def error_diagnostics(key, *parts):
@@ -356,8 +357,9 @@ class Model:
             except ValueError:
                 code, parameter = None, None
             coding_plan = self.url == VOLCENGINE_CODING_URL
-            if coding_plan and exc.code == 429 and code in {"QuotaExceeded", "AccountQuotaExceeded"}:
-                coding_plan_quota(detail, telemetry)
+            quota_exhausted = (coding_plan and exc.code in {422, 429}
+                               and code in {"QuotaExceeded", "AccountQuotaExceeded"}
+                               and coding_plan_quota(detail, telemetry))
             if coding_plan and exc.code == 400 and code == "InvalidSubscription":
                 raise InsufficientBalance("Volcengine Coding Plan is missing or expired.",
                                           status=400, code=code, **telemetry) from None
@@ -377,10 +379,10 @@ class Model:
                 term in detail.lower() for term in ("maximum context", "context length", "context window")
             )
             depleted = any(window.get("remaining") == 0 for window in telemetry.get("quota_windows", []))
-            account_limited = exc.code == 429 and (
+            account_limited = quota_exhausted or (exc.code == 429 and (
                 self.official or code == "rate_limit_exceeded" or (code is None and depleted)
                 or (coding_plan and code in VOLCENGINE_ACCOUNT_LIMITS)
-            )
+            ))
             raise ModelError(message, retryable=exc.code in RETRYABLE_HTTP_STATUSES, overflow=overflow,
                              account_limited=account_limited and not overflow, **error_fields) from None
         except CONNECTION_ERRORS as exc:
