@@ -64,6 +64,8 @@ PRAXIS2_MODEL_BASE_URL=https://example.net/v1 PRAXIS2_MODEL_ID=MODEL \
 
 拿到每个火山账号已登录的官方 CLI 快照后，可用 `python -m praxis2.quota_import --coding-plan PI_ENTRY VOLC_ACCOUNT_ID SNAPSHOT.json` 转换。重复 `--coding-plan` 可一次转换多个账号。先核对该账号对应的 Pi 推理入口，转换器会比较快照中的账号 ID，并要求至少一个已识别窗口及五分钟内的观测。已知窗口单独更新，严格选路仍要求三个有效窗口。输出只有额度和线路名。采集器须合并其他来源的读数，再把完整 JSON 写到同目录临时文件并原子替换；查询失败时原读数按既有时限过期。
 
+本机的三个火山账号通过 `scripts/arkcli-account.sh PI_ENTRY auth login` 各自完成登录。该入口用 `bwrap` 把独立状态目录挂到 Ark CLI 的配置路径，保留默认登录。本机的 `praxis2-ark-quota.timer` 每 90 秒调用 `python -m praxis2.ark_quota_refresh`，按私有绑定核对快照账号 ID 后更新 `quota.json`。运行中的 Praxis2 在下一次读取时接收新快照，无需重启。绑定与登录状态保存在本机私有目录。若某账号需要重新授权，只重登对应入口。
+
 DeepSeek 余额读取优先使用显式 API Key 或显式凭证文件。两者都未设置时依次查旧的本地凭证文件和 Pi 的 `deepseek` 条目。自动模式只查询余额，官方 DeepSeek 推理仍需手动选择。
 
 2026-11-25 20:10:33 至 20:30（UTC+8），Vibe 根目录与一级项目轨迹的抽样中，224 条等待回执的最长间隔约 30 秒。等待回执可以只反映本地重新选路，实际线路请求单看该回执的尝试列表。同期 343 条 ChatGPT 成功用量回执中，336 条请求使用了至少一项历史原生重放，其余 7 条没有可计入的历史重放项。样本未记录重放降级。成功请求的输入中位数为 68,410 token，输入总计 22,653,334 token，其中 7,315,584 token 命中缓存（约 32.3%）。请求耗时中位数约 14.6 秒。此处的 token 统计用于比较上下文成本，订阅余量以额度窗口读数为准。
