@@ -3483,6 +3483,22 @@ class RuntimeTest(unittest.TestCase):
                 tools.process("preview", action="check", call_id="unknown-action")
             start.assert_not_called()
 
+    def test_unnamed_process_returns_pid_and_exit_result(self):
+        launch = {"role": "assistant", "content": "", "tool_calls": [
+            call("spawn", "process", argv=[sys.executable, "-c", "print(input())"],
+                 stdin="unnamed result\n", wait_for_event=True),
+        ]}
+        engine = self.harness(launch, {"role": "assistant", "content": "Verified."})
+        engine.user_input("/", "Verify the result.")
+        self.assertTrue(engine.wait_for_idle(5)["idle"])
+        rows = engine.agents["/"].rows
+        receipt = next(r["content"] for r in rows if r["role"] == "tool" and r.get("tool_call_id") == "spawn")
+        pid = receipt.split()[2].rstrip(".")
+        self.assertTrue(pid.isdecimal(), receipt)
+        result = next(r for r in rows if r.get("process_exit_name") == pid)
+        self.assertIn(f"Process {pid} exited with code 0.", result["content"])
+        self.assertIn("unnamed result", result["content"])
+
     def test_periodic_process_update_requires_new_output(self):
         engine = self.harness()
         root = engine.agents["/"]

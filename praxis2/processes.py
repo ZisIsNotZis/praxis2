@@ -217,8 +217,9 @@ class Processes:
         record = {"agent": agent.path, "pid": process.pid, "created": created, "started_at": date.isoformat(),
                   "argv": argv, "cwd": str(workdir), "output": str(output), "call_id": call_id,
                   "interval": interval, "deadline": deadline, "cursor": 0, "warned": False, "reason": reason}
+        record.update(spawn_path=cwd, stdin=stdin)
         if name is not None:
-            record.update(name=name, spawn_name=name, spawn_path=cwd, stdin=stdin)
+            record.update(name=name, spawn_name=name)
         if output_chars is not None:
             record["output_chars"] = output_chars
         with self.engine.changed:
@@ -283,7 +284,7 @@ class Processes:
             cpu = psutil.cpu_percent(interval=.1)
             return (f"Host resources: {memory.available / 2**30:.1f} / {memory.total / 2**30:.1f} GiB RAM available. "
                     f"CPU {cpu:.0f}% over 100 ms.")
-        if name is not None or action != "status":
+        if name is not None or action not in {"status", "spawn"}:
             if not isinstance(name, str) or not name.strip() or len(name) > 160 or "\n" in name or "\r" in name:
                 raise ToolError("Provide a short process name.")
             name = name.strip()
@@ -470,7 +471,7 @@ class Processes:
         event_id = f"process-exit:{pid}:{record['created']}"
         if event_id in owner.work_receipts or any(event["id"] == event_id for event in work.outbox):
             return False
-        name = record.get("name", pid)
+        name = str(record.get("name", pid))
         content = f"Process {name} {status}. Output: {self.log_label(owner, record['output'])}"
         if output:
             content += f"\n{output}"

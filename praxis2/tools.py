@@ -1265,7 +1265,8 @@ class WorkspaceTools:
         Check status before launching a duplicate or scanning the host. Give a name to check one process,
         or omit it to list yours.
         Use action="resources" to sample host RAM and CPU before starting heavy work. It accepts only reason.
-        Other actions need a short name. At spawn, choose a name describing the work.
+        At spawn, choose a short name or use the process ID returned in the receipt.
+        Give that name or ID for report, interrupt, kill or handoff.
         Spawn takes argv without a shell and path as cwd (default .).
         Status updates default to 300s. The 3600s soft timeout sends one reminder and leaves the process running.
         At spawn, use report_interval_s=0 for previews whose logs only show routine access, and soft_timeout_s=0
