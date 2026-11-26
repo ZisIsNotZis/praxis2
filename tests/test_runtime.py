@@ -3041,11 +3041,13 @@ class RuntimeTest(unittest.TestCase):
         self.assertFalse(engine.processes.running)
 
     def test_process_exit_starts_a_follow_up_turn_and_log_is_readable(self):
-        process = call("p", "process", name="verification", argv=[sys.executable, "-c", "print('WORK-DONE')"])
+        process = call("p", "process", name="verification", path="verify-cwd",
+                       argv=[sys.executable, "-c", "from pathlib import Path; print(Path.cwd().name)"])
         engine = self.harness({"role": "assistant", "content": "ready"},
                               {"role": "assistant", "content": "", "tool_calls": [process]},
                               {"role": "assistant", "content": "waiting"}, {"role": "assistant", "content": "done"})
         root = engine.agents["/"]
+        (root.directory / "verify-cwd").mkdir()
         (root.directory / "child").mkdir()
         engine.operator_dispatch("/", "The child is ready to observe.", [{"path": "/child"}])
         child = engine.agents["/child"]
@@ -3054,7 +3056,9 @@ class RuntimeTest(unittest.TestCase):
         self.wait_for(lambda: any(m.get("call_id") == "p" and "exited with code 0" in m["content"] for m in root.rows),
                       timeout=15)
         exit_report = next(r for r in root.rows if r.get("kind") == "process" and r.get("call_id") == "p")
-        self.assertIn("WORK-DONE", exit_report["content"])
+        self.assertIn("verify-cwd", exit_report["content"])
+        self.assertTrue(any("(project-relative)" in r["content"] for r in root.rows
+                            if r.get("tool_call_id") == "p"))
         self.assertEqual(exit_report["priority"], "high")
         events = [r for r in root.rows if r.get("kind") == "process_started" and r.get("pid") == exit_report["pid"]]
         self.assertEqual(len(events), 1)
@@ -3063,7 +3067,7 @@ class RuntimeTest(unittest.TestCase):
         log = next(root.log_file.parent.glob("process/*/*.txt"))
         self.assertEqual(log.name, "run-verification.txt")
         self.assertIn(f"Output: {log.relative_to(root.directory).as_posix()}", exit_report["content"])
-        self.assertEqual(WorkspaceTools(engine, root).read(str(log)), "WORK-DONE")
+        self.assertEqual(WorkspaceTools(engine, root).read(str(log)), "verify-cwd")
         with self.assertRaises(ToolError):
             WorkspaceTools(engine, root).write(str(log), [{"text": "oops"}], overwrite=True)
 

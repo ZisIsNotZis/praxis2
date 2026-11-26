@@ -235,7 +235,7 @@ class Processes:
             self.engine.process_update(record, "started")
             self.monitor(record, process)
         return (f"Started process {name if name is not None else process.pid}. "
-                f"Output: {self.log_label(agent, output)}\n"
+                f"Output: {self.log_label(agent, output)} (project-relative)\n"
                 "The exit notification includes the result.")
 
     @staticmethod
