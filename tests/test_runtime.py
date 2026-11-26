@@ -3276,6 +3276,23 @@ class RuntimeTest(unittest.TestCase):
             engine.append(agent, [result])
             self.assertEqual(engine.messages(agent)[-1]["content"], result["content"])
 
+    def test_unnamed_process_exit_references_large_launch_arguments(self):
+        script = "print('verified')  # " + "large argument " * 30
+        launch = call("unnamed-process", "process", argv=[sys.executable, "-c", script],
+                      reason="Run a local check.", wait_for_event=True)
+        engine = self.harness({"role": "assistant", "content": "", "tool_calls": [launch]},
+                              {"role": "assistant", "content": "Observed the result."})
+        agent = engine.agents["/"]
+        engine.user_input(agent.path, "Run the local check.")
+        self.assertTrue(engine.wait_for_idle(8)["idle"])
+        result = next(entry for entry in agent.rows if entry.get("process_exit_name"))
+        self.assertIn(script, result["content"])
+        projected = next(m["content"] for m in engine.model.messages[-1]
+                         if m["role"] == "user" and m["content"].startswith(f'Process {result["pid"]} exited'))
+        self.assertIn("verified", projected)
+        self.assertIn("Original process call unnamed-process above contains argv.", projected)
+        self.assertNotIn(script, projected)
+
     def test_process_preview_and_read_handle_native_and_utf8_output(self):
         engine = self.harness()
         root = engine.agents["/"]

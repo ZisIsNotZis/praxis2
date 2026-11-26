@@ -1911,7 +1911,8 @@ class Harness:
                 message["content"] = self.project_task_delivery(entry)
             if kind == "process" and (release_start := entry.get("process_release_start")) is not None:
                 if launch := process_calls.get(entry.get("call_id")):
-                    message["content"] = self.project_process_exit(entry["content"], release_start, launch)
+                    message["content"] = self.project_process_exit(
+                        entry["content"], release_start, launch, pid=entry.get("pid"))
             if categories is not None and entry["role"] == "user" and kind not in {None, "input"}:
                 categories[len(result)] = "event"
             result.append(message)
@@ -1934,7 +1935,7 @@ class Harness:
         return result
 
     @staticmethod
-    def project_process_exit(content, release_start, launch):
+    def project_process_exit(content, release_start, launch, *, pid=None):
         if not isinstance(content, str) or not content.endswith("\n" + RELEASE):
             return content
         output, release = content[:release_start], content[release_start:]
@@ -1950,7 +1951,12 @@ class Harness:
         except (KeyError, TypeError, ValueError):
             return content
         if (not isinstance(original, dict) or not isinstance(started, dict)
-                or original.get("action", "spawn") != "spawn" or original.get("name") != started.get("name")):
+                or original.get("action", "spawn") != "spawn"):
+            return content
+        expected_name = original.get("name")
+        if expected_name is None and isinstance(pid, int):
+            expected_name = str(pid)
+        if expected_name is None or started.get("name") != expected_name:
             return content
         shared = []
         for key in ("argv", "stdin"):
