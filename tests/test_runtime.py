@@ -4608,7 +4608,10 @@ class RuntimeTest(unittest.TestCase):
         workspace = Path(self.folder.name)
         for name in ("first", "second"):
             (workspace / name).mkdir()
-        model = ScriptedModel(({"role": "assistant", "content": "First project inspected."},))
+        model = ScriptedModel((
+            {"role": "assistant", "content": "First project inspected."},
+            {"role": "assistant", "content": "Second project inspected."},
+        ))
         engine = Harness(workspace, model, projects=("first",))
         self.addCleanup(engine.close)
         engine.operator_dispatch("/", "Check the project.", [{"path": "/first"}, {"path": "/second"}])
@@ -4618,6 +4621,12 @@ class RuntimeTest(unittest.TestCase):
         self.assertTrue(any("Check the project." in r.get("content", "") for r in second.rows))
         self.assertFalse(second.active)
         self.assertNotIn(second.path, {agent.path for agent, _ in engine.scheduled_wakes()})
+        with self.assertRaises(ToolError):
+            engine.set_scheduling_projects(str(workspace), [".."], seconds=2)
+        self.assertEqual(engine.scheduling_projects, frozenset({first.path}))
+        self.assertEqual(engine.set_scheduling_projects(str(workspace), ["second"], seconds=2), ["second"])
+        self.wait_for(lambda: any(r.get("content") == "Second project inspected." for r in second.rows))
+        self.assertFalse(engine.stop_event.is_set())
 
     def test_local_stop_refuses_wrong_workspace_or_active_turn(self):
         entered = threading.Event()

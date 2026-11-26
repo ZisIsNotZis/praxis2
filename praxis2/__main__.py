@@ -107,6 +107,11 @@ def main():
     reload_instructions.add_argument("--root", type=Path, required=True)
     reload_instructions.add_argument("--drain-seconds", type=int, choices=range(301), metavar="0–300", default=0,
                                      help="Wait this long for current turns before reloading.")
+    projects = sub.add_parser("set-projects", help="Replace a running instance's scheduling scope without restarting.")
+    projects.add_argument("--root", type=Path, required=True)
+    projects.add_argument("--project", action="append", required=True, help="Repeat for every project in the new scope.")
+    projects.add_argument("--drain-seconds", type=int, choices=range(301), metavar="0–300", default=0,
+                          help="Wait this long for current turns before changing the scope.")
     wait = sub.add_parser("wait", help="Wait until all scheduled Agent work and managed processes are idle.")
     wait.add_argument("--seconds", type=float, metavar="SECONDS", default=30,
                       help=f"Return after at most {MAX_WAIT_SECONDS} seconds, even if work is still active.")
@@ -205,10 +210,11 @@ def main():
             reply = client(args.port, "routes", body={"path": args.path, "route": args.pin})
         else:
             reply = client(args.port, "routes", params={"path": args.path})
-    elif args.command in {"stop", "reload-instructions"}:
-        reply = client(args.port, args.command, body={"root": str(args.root.resolve()),
-                                                      "drain_seconds": args.drain_seconds},
-                       timeout=args.drain_seconds + 10)
+    elif args.command in {"stop", "reload-instructions", "set-projects"}:
+        body = {"root": str(args.root.resolve()), "drain_seconds": args.drain_seconds}
+        if args.command == "set-projects":
+            body["projects"] = args.project
+        reply = client(args.port, args.command, body=body, timeout=args.drain_seconds + 10)
     elif args.command == "wait":
         try:
             seconds = bounded_wait_seconds(args.seconds)

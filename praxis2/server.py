@@ -212,7 +212,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.allowed():
             return
-        if self.path not in {"/api/input", "/api/recover", "/api/dispatch", "/api/stop", "/api/reload-instructions", "/api/review", "/api/routes"}:
+        if self.path not in {"/api/input", "/api/recover", "/api/dispatch", "/api/stop", "/api/reload-instructions",
+                             "/api/review", "/api/routes", "/api/set-projects"}:
             self.send_json({"error": "Not found."}, 404)
             return
         if self.headers.get_content_type() != "application/json":
@@ -239,6 +240,10 @@ class Handler(BaseHTTPRequestHandler):
                 elif self.path == "/api/reload-instructions":
                     count = engine.reload_instructions(body.get("root"), body.get("drain_seconds", 0))
                     result = {"status": "reloaded", "workspace": str(engine.root), "changed_sources": count}
+                elif self.path == "/api/set-projects":
+                    projects = engine.set_scheduling_projects(body.get("root"), body.get("projects"),
+                                                              body.get("drain_seconds", 0))
+                    result = {"status": "updated", "workspace": str(engine.root), "scheduling_projects": projects}
                 elif self.path == "/api/review":
                     result = self.server.update_review(body)
                 else:

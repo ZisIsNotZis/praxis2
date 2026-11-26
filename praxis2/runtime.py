@@ -301,13 +301,7 @@ class Harness:
         if entry_skill_root and not entry_skill:
             raise ValueError("entry_skill_root requires an entry_skill name.")
         self.root = Path(root).resolve(strict=True)
-        selected = set()
-        for path in projects:
-            directory = (self.root / path).resolve()
-            if directory == self.root or not directory.is_relative_to(self.root) or not directory.is_dir():
-                raise ToolError(f"Select a project directory inside the workspace: {path}")
-            selected.add(directory_key(self.root, directory))
-        self.scheduling_projects = frozenset(selected)
+        self.scheduling_projects = self._project_scope(projects)
         self.internal = self.root / ".praxis2"
         self.locks = {}
         self.model = model or Model()
@@ -545,6 +539,29 @@ class Harness:
             self._wait_for_turn_boundary(root, seconds)
             self.stop_event.set()
             self.changed.notify_all()
+
+    def _project_scope(self, projects):
+        selected = set()
+        for path in projects:
+            if not isinstance(path, str) or not path:
+                raise ToolError("Project paths must be nonempty strings.")
+            directory = (self.root / path).resolve()
+            if directory == self.root or not directory.is_relative_to(self.root) or not directory.is_dir():
+                raise ToolError(f"Select a project directory inside the workspace: {path}")
+            selected.add(directory_key(self.root, directory))
+        return frozenset(selected)
+
+    def set_scheduling_projects(self, root, projects, seconds=0):
+        if not isinstance(projects, list) or not projects:
+            raise ToolError("Provide at least one project path to schedule.")
+        with self.changed:
+            self._wait_for_turn_boundary(root, seconds)
+            selected = self._project_scope(projects)
+            if self.scheduling_projects != selected:
+                self.scheduling_projects = selected
+                self.revision += 1
+                self.changed.notify_all()
+            return sorted(path.lstrip("/") for path in selected)
 
     def instruction_resources(self, directory):
         hierarchy = [directory, *(p for p in directory.parents if p.is_relative_to(self.root))]
