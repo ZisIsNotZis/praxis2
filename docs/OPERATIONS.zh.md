@@ -62,6 +62,8 @@ PRAXIS2_MODEL_BASE_URL=https://example.net/v1 PRAXIS2_MODEL_ID=MODEL \
 
 额度采集需要核对账号和额度池。ChatGPT 可在 [Usage](https://chatgpt.com/settings/usage) 查看应用限制。公开的 Sign in with ChatGPT 接口说明了额度拒绝和恢复流程，未提供 Praxis2 可调用的周百分比查询。仅当额度来源明确覆盖当前 Praxis2 授权消耗的额度池时，才将周读数用于保留判断。Codex 的周读数和相同的登录邮箱不足以建立这个对应。参见 [OpenAI 额度错误说明](https://developers.openai.com/siwc/token-sharing-open-source/errors-and-recovery)。
 
+2026-11-28 约 03:39（UTC+8），HyperMaker 的真实 Codex 旁白验收停在工作区发现。无凭据的回查中，直连 ChatGPT 超时，现有 ChatGPT 代理访问首页返回 200，工作区发现返回 451，Codex 模型入口对 GET 返回 405，Codex 额度入口返回 401。这些结果用于定位各入口的连通性。账户授权、Praxis2 订阅余量与真实模型生成仍分别以各自的回执为准。此前成功的真实文字产物来自 11 月 27 日的独立试跑。
+
 火山按账号从 [Coding Plan 控制台](https://docs.volcengine.com/docs/ark/coding-plan-personal-faq?lang=zh) 或已登录且身份匹配的 `arkcli usage plan --product coding-plan` 读取 5 小时、周和月三个窗口。Pi 中的推理 Key 缺少查询所需的控制面身份。服务端明确报出某个窗口耗尽及重置时间时，可显示该窗口 0%，其他窗口仍各自等待读数。DeepSeek 官方线路通过 [余额接口](https://api-docs.deepseek.com/zh-cn/api/get-user-balance/) 读取币种和金额，需要官方 API Key。
 
 拿到每个火山账号已登录的官方 CLI 快照后，可用 `python -m praxis2.quota_import --coding-plan PI_ENTRY VOLC_ACCOUNT_ID SNAPSHOT.json` 转换。重复 `--coding-plan` 可一次转换多个账号。先核对该账号对应的 Pi 推理入口，转换器会比较快照中的账号 ID，并要求至少一个已识别窗口及五分钟内的观测。已知窗口单独更新，严格选路仍要求三个有效窗口。输出只有额度和线路名。采集器须合并其他来源的读数，再把完整 JSON 写到同目录临时文件并原子替换；查询失败时原读数按既有时限过期。
