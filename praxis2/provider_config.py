@@ -88,6 +88,7 @@ def coding_plan_route(path, entry, number, effort, *, automatic):
         deepseek_compatible=False, reasoning_replay="strip",
         credential_supplier=lambda: coding_plan_key(path, entry),
         timeout=timeout,
+        window=setting("CONTEXT_WINDOW_TOKENS", 1_000_000, int),
     )
     model.provider = "volcengine"
     return Route(f"Volcengine ({entry})", model, priority=number, account=entry, automatic=automatic, tier=1,

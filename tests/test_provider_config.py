@@ -101,6 +101,7 @@ class ProviderConfigTest(TestCase):
         self.assertEqual(routes[0].model.effort, "high")
         self.assertEqual(routes[0].reserve, 15)
         self.assertEqual(routes[1].model.url, VOLCENGINE_CODING_URL)
+        self.assertEqual([r.model.window for r in routes[1:-1]], [1_000_000] * 3)
         self.assertTrue(all(r.automatic for r in routes[:-1]))
         self.assertEqual(routes[-1].label, "DeepSeek")
         self.assertTrue(routes[-1].automatic)
@@ -191,8 +192,15 @@ class ProviderConfigTest(TestCase):
             (chatgpt,) = provider_routes("chatgpt", effort="medium")
             self.assertTrue(deepseek.model.official)
             self.assertEqual(volcengine.model.key(), "fixture-two")
+            self.assertEqual(volcengine.model.window, 1_000_000)
             self.assertEqual(chatgpt.model.effort, "medium")
             self.assertFalse(any(r.automatic for r in (deepseek, volcengine, chatgpt)))
+
+    def test_explicit_context_window_still_overrides_coding_plan_default(self):
+        env = {**self.env, "PRAXIS2_CONTEXT_WINDOW_TOKENS": "200000"}
+        with patch.dict("os.environ", env, clear=True):
+            (route,) = provider_routes("volcengine", pi_auth_entries=("volcengine2",))
+            self.assertEqual(route.model.window, 200_000)
 
     def test_explicit_official_endpoint_waits_at_peak_without_a_request(self):
         afternoon = datetime(2026, 11, 27, 14, tzinfo=BEIJING).timestamp()

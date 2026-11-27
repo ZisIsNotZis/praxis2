@@ -225,7 +225,7 @@ def context_parts(messages, tools, categories=None):
 class Model:
     def __init__(self, *, base_url=None, model=None, effort=None, reasoning_replay=None,
                  credential_supplier=None, deepseek_compatible=None, allow_unauthenticated=False,
-                 timeout=None, off_peak_only=False):
+                 timeout=None, off_peak_only=False, window=None):
         legacy_endpoint = base_url is None and model is None
         self.url = (base_url if base_url is not None
                     else setting("MODEL_BASE_URL", "https://api.deepseek.com")).rstrip("/")
@@ -247,7 +247,8 @@ class Model:
             raise ValueError("Reasoning replay must be strip, keep or off")
         self.timeout = timeout if timeout is not None else setting("MODEL_TIMEOUT_S", 300, float)
         self.max_output = setting("MAX_OUTPUT_TOKENS", 8192, int)
-        self.window = setting("CONTEXT_WINDOW_TOKENS", 1_000_000 if self.official else 128_000, int)
+        self.window = window if window is not None else setting(
+            "CONTEXT_WINDOW_TOKENS", 1_000_000 if self.official else 128_000, int)
 
     def account_balance(self):
         """Read the balance exposed by the official account endpoint."""
