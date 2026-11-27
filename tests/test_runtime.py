@@ -6650,10 +6650,12 @@ class RuntimeTest(unittest.TestCase):
             engine.agents[child.path] = child
             engine.scheduling_projects = frozenset({child.path})
             root.activity.record(root.path, row("_meta", "", kind="usage",
-                                                usage={"prompt_tokens": 100, "cache_hit_tokens": 100}))
+                                                usage={"prompt_tokens": 100, "cache_hit_tokens": 100,
+                                                       "billing_nano": {"input_hit": 500}}))
             child.activity.record(child.path, row("_meta", "", kind="usage",
                                                   usage={"prompt_tokens": 900, "cache_hit_tokens": 0,
                                                          "compacted": True}))
+            child.activity.record(child.path, row("tool", "Found a result", billing_nano={"search": 700}))
             child.activity.record(child.path, row("_meta", "", kind="error", route_wait=True))
         with Server(("127.0.0.1", 0), engine) as server:
             worker = threading.Thread(target=server.serve_forever)
@@ -6669,6 +6671,9 @@ class RuntimeTest(unittest.TestCase):
                 self.assertEqual(workspace["completed_model_turns"], 2)
                 self.assertEqual(workspace["route_wait_receipts"], 1)
                 self.assertEqual(workspace["cache_hit_rate"], 0.1)
+                self.assertEqual(workspace["billing"]["requests"], 3)
+                self.assertEqual(workspace["billing"]["priced"], 2)
+                self.assertEqual(workspace["billing"]["cost_nano"], 1200)
                 with urlopen(base + "?scope=scheduled", timeout=5) as response:
                     scheduled = json.load(response)
                 self.assertEqual(scheduled["scope"], "scheduled")
@@ -6680,6 +6685,10 @@ class RuntimeTest(unittest.TestCase):
                 self.assertEqual(workspace["turns_with_compaction_data"], 1)
                 self.assertEqual(scheduled["prompt_tokens"], 900)
                 self.assertEqual(scheduled["cache_hit_rate"], 0)
+                self.assertEqual(scheduled["billing"]["requests"], 2)
+                self.assertEqual(scheduled["billing"]["priced"], 1)
+                self.assertEqual(scheduled["billing"]["billing_nano"]["search"], 700)
+                self.assertEqual(scheduled["billing"]["cost_nano"], 700)
             finally:
                 server.shutdown()
                 worker.join()

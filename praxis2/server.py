@@ -9,7 +9,7 @@ import socket
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
-from .metrics import RequestStats
+from .metrics import Activity
 from .tools import ToolError, write_atomic
 
 
@@ -194,7 +194,7 @@ class Handler(BaseHTTPRequestHandler):
                 with engine.changed:
                     agents = [agent for agent in engine.agents.values()
                               if scope == "workspace" or engine.in_scheduling_scope(agent.path)]
-                    value = RequestStats.workspace_view((agent.activity.requests for agent in agents), scope=scope)
+                    value = Activity.workspace_view((agent.activity for agent in agents), scope=scope)
                     if scope == "scheduled":
                         value["paths"] = sorted(agent.path.lstrip("/") or "." for agent in agents)
                 self.send_json(value)
