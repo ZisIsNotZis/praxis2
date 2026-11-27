@@ -1280,6 +1280,7 @@ class WorkspaceTools:
         At spawn, choose a short name or use the process ID returned in the receipt.
         Give that name or ID for report, interrupt, kill or handoff.
         Spawn takes argv without a shell and path as cwd (default .).
+        Start previews in the foreground. On Linux, the supervisor can reap children after the command exits.
         Status updates default to 300s. The 3600s soft timeout sends one reminder and leaves the process running.
         At spawn, use report_interval_s=0 for previews whose logs only show routine access, and soft_timeout_s=0
         if a reminder would be unnecessary. Use action="report" with report_interval_s to change periodic updates

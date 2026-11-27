@@ -7,7 +7,12 @@ import signal
 import subprocess
 import sys
 from tempfile import NamedTemporaryFile
+from time import monotonic, sleep
 from uuid import uuid4
+
+
+STOP_TREE = getattr(signal, "SIGUSR1", None)
+PR_SET_CHILD_SUBREAPER = 36
 
 
 def launch(argv, *, cwd, stdin, output, stream, env):
@@ -27,10 +32,11 @@ def launch(argv, *, cwd, stdin, output, stream, env):
         os.close(writer)
     with os.fdopen(reader, "rb") as response:
         startup = json.load(response)
-    if startup is not None:
+    if "errno" in startup:
         process.wait()
         raise OSError(startup["errno"], startup["message"])
-    return process, {"exit_receipt": str(receipt), "exit_token": token}
+    return process, {"exit_receipt": str(receipt), "exit_token": token,
+                     "reaps_descendants": startup["reaps_descendants"]}
 
 
 def read_code(record):
@@ -47,6 +53,45 @@ def read_code(record):
     return None
 
 
+def adopt_descendants():
+    children = Path("/proc/thread-self/children")
+    if not sys.platform.startswith("linux") or not children.is_file():
+        return None
+    import ctypes
+
+    # Linux reparents orphaned descendants to this supervisor, including children
+    # that started another session. A new Harness process is never their owner.
+    if ctypes.CDLL(None).prctl(PR_SET_CHILD_SUBREAPER, 1, 0, 0, 0) == 0:
+        return children
+    return None
+
+
+def reap_descendants(children):
+    terminate_until = monotonic() + .25
+    kill_until = terminate_until + 1
+    terminated = set()
+    while True:
+        try:
+            while os.waitpid(-1, os.WNOHANG)[0]:
+                pass
+        except ChildProcessError:
+            return
+        now = monotonic()
+        # Only signal our own children. Until we reap them their PIDs cannot be reused.
+        remaining = {int(pid) for pid in children.read_text().split()}
+        killing = now >= terminate_until
+        for pid in remaining if killing else remaining - terminated:
+            try:
+                os.kill(pid, signal.SIGKILL if killing else signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+        terminated = remaining
+        if now >= kill_until:
+            print("Praxis2 could not reap all command descendants before the exit deadline.", file=sys.stderr)
+            return
+        sleep(.02)
+
+
 def supervise(startup_fd, receipt, token, argv):
     # The worker inherits the process group, but exec restores default handlers.
     # Keep this supervisor alive long enough to observe an interrupted worker.
@@ -57,12 +102,20 @@ def supervise(startup_fd, receipt, token, argv):
         signal.signal(signum, wait_for_worker)
     with os.fdopen(int(startup_fd), "w", encoding="utf-8") as startup:
         try:
+            children = adopt_descendants()
             worker = subprocess.Popen(argv)
         except (OSError, ValueError) as error:
             json.dump({"errno": getattr(error, "errno", None), "message": str(error)}, startup)
             return
-        json.dump(None, startup)
+        if children is not None:
+            signal.signal(STOP_TREE, lambda *_: worker.kill())
+        json.dump({"reaps_descendants": children is not None}, startup)
     code = worker.wait()
+    if children is not None:
+        try:
+            reap_descendants(children)
+        except OSError as error:
+            print(f"Praxis2 could not finish cleaning up command descendants: {error}", file=sys.stderr)
     target = NamedTemporaryFile(mode="w", encoding="utf-8", dir=Path(receipt).parent,
                                 prefix=".process-exit-", delete=False)
     try:

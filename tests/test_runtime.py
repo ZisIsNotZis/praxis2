@@ -4276,6 +4276,47 @@ class RuntimeTest(unittest.TestCase):
         self.assertFalse(any(r.get("pid") == pid for r in child.rows))
         self.assertIsNone(child.due)
 
+    @unittest.skipUnless(sys.platform.startswith("linux") and Path("/proc/self/task").is_dir(),
+                         "Linux process tree supervision")
+    def test_process_exit_reaps_detached_descendants(self):
+        import psutil
+
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        tools = WorkspaceTools(engine, root)
+        worker = """
+import subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], start_new_session=True)
+Path(sys.argv[1]).write_text(str(child.pid))
+if sys.argv[1] == "forced":
+    time.sleep(30)
+sys.exit(7)
+"""
+        for name, code in (("ordinary", 7), ("forced", -9)):
+            with self.subTest(name=name):
+                tools.process(name, argv=[sys.executable, "-c", worker, name], call_id=name)
+                marker = root.directory / name
+                self.wait_for(lambda: marker.is_file() and marker.read_text().isdigit())
+                child_pid = int(marker.read_text())
+                try:
+                    child = psutil.Process(child_pid)
+                except psutil.NoSuchProcess:
+                    child = None
+                try:
+                    if name == "forced":
+                        tools.process(name, action="kill", call_id="stop")
+                    self.wait_for(lambda: any(r.get("process_exit_name") == name for r in root.rows))
+                    result = next(r for r in root.rows if r.get("process_exit_name") == name)
+                    self.assertIn(f"exited with code {code}", result["content"])
+                    self.assertFalse(child and child.is_running(), "the exit result must follow descendant cleanup")
+                finally:
+                    if child and child.is_running():
+                        try:
+                            child.kill()
+                        except psutil.NoSuchProcess:
+                            pass
+
     @unittest.skipIf(os.name == "nt", "POSIX process groups")
     def test_interrupted_process_keeps_the_worker_exit_code(self):
         engine = self.harness(hold=True)

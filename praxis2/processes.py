@@ -238,7 +238,10 @@ class Processes:
             except OSError:
                 self.running.pop(process.pid, None)
                 try:
-                    process.kill()
+                    if record.get("reaps_descendants"):
+                        process.send_signal(process_exit.STOP_TREE)
+                    else:
+                        process.kill()
                 except OSError:
                     pass
                 raise
@@ -413,6 +416,14 @@ class Processes:
             process = process_identity(pid, record["created"])
             if not process:
                 raise ToolError(f"Process {pid} has already exited.")
+            if record.get("reaps_descendants"):
+                try:
+                    process.send_signal(process_exit.STOP_TREE)
+                except psutil.NoSuchProcess:
+                    return f"Process {pid} has exited."
+                except psutil.Error as exc:
+                    raise ToolError(f"Cannot stop process {pid}: {exc}") from exc
+                return f"Stop requested for process {pid}. Its exit will be reported separately."
             try:
                 descendants = process.children(recursive=True)
             except psutil.NoSuchProcess:
