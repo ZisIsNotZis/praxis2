@@ -19,8 +19,9 @@ def milliseconds(value):
 class RequestStats:
     """Lifetime diagnostics for one Agent, accumulated as requests are committed."""
 
-    FIELDS = ("prompt_tokens", "completion_tokens", "cache_hit_tokens", "cache_miss_tokens", "reasoning_tokens",
-              "duration_ms", "returned_reasoning_chars", "replayed_reasoning_chars")
+    TOKEN_FIELDS = ("prompt_tokens", "completion_tokens", "cache_hit_tokens", "cache_miss_tokens", "reasoning_tokens")
+    FAILED_FIELDS = (*TOKEN_FIELDS, "duration_ms")
+    FIELDS = (*FAILED_FIELDS, "returned_reasoning_chars", "replayed_reasoning_chars")
     LEGACY_AMOUNTS = ("cost_usd", "cache_savings_usd")
     BANDS = ("off_peak", "peak")
 
@@ -28,13 +29,18 @@ class RequestStats:
         self.latest = None
         self.counts = Counter()
         self.sums = Counter()
+        self.failed_model_usage = Counter()
         self.failed_routes = {}
         self.route_failure_reasons = {}
         self.route_failure_duration_ms = {}
 
-    def record(self, usage):
+    def record(self, usage, *, failed=False):
         self.latest = usage
         self.counts["requests"] += 1
+        if failed:
+            for key in self.FAILED_FIELDS:
+                if isinstance(usage.get(key), int):
+                    self.failed_model_usage[key] += usage[key]
         for attempt in usage.get("route_attempts") or ():
             route = attempt.get("route")
             if not route:
@@ -92,7 +98,8 @@ class RequestStats:
     def view(self):
         result = {key: self.sums.get(key) for key in self.FIELDS}
         result.update(self.counts)
-        result.update(requests=self.counts["requests"], latest=self.latest)
+        result.update(requests=self.counts["requests"], latest=self.latest,
+                      failed_model_usage=dict(self.failed_model_usage))
         if self.failed_routes:
             failed_routes = {route: dict(totals) for route, totals in self.failed_routes.items()}
             for route, reasons in self.route_failure_reasons.items():
@@ -153,7 +160,7 @@ class Activity:
         if entry["role"] == "compact":
             self.compact_ms = milliseconds(entry["time"])
         if usage:
-            self.requests.record(usage)
+            self.requests.record(usage, failed=kind == "error")
             end = milliseconds(entry["time"])
             work = usage.get("work_ms", usage.get("duration_ms"))
             start = usage.get("started_at_ms")
@@ -201,23 +208,24 @@ class Activity:
     @staticmethod
     def workspace_view(activities, *, scope="workspace"):
         """Summarize committed activity without reopening any trajectories."""
-        counts, sums = Counter(), Counter()
+        counts, sums, failed_model_usage = Counter(), Counter(), Counter()
         totals, directories = EMPTY_TOTALS, 0
         for activity in activities:
             counts.update(activity.requests.counts)
             sums.update(activity.requests.sums)
+            failed_model_usage.update(activity.requests.failed_model_usage)
             totals = add_totals(totals, activity.totals)
             directories += 1
         count_fields = (
             "requests", "completed_model_turns", "failed_model_turns_with_usage", "route_wait_receipts",
             "turns_with_compaction_data", "compacted_turns",
         )
-        token_fields = ("prompt_tokens", "completion_tokens", "cache_hit_tokens", "cache_miss_tokens")
         return {
             "scope": scope,
             "directories": directories,
             **{key: counts[key] for key in count_fields},
-            **{key: sums.get(key) for key in token_fields},
+            **{key: sums.get(key) for key in RequestStats.TOKEN_FIELDS},
+            "failed_model_usage": dict(failed_model_usage),
             "cache_hit_rate": round(sums["measured_hit"] / sums["measured_prompt"], 4)
             if sums["measured_prompt"] else None,
             "billing": UsageIndex.view(totals),

@@ -7011,7 +7011,13 @@ sys.exit(7)
                                                        "billing_nano": {"input_hit": 500}}))
             child.activity.record(child.path, row("_meta", "", kind="usage",
                                                   usage={"prompt_tokens": 900, "cache_hit_tokens": 0,
+                                                         "completion_tokens": 20, "reasoning_tokens": 5,
                                                          "compacted": True}))
+            root.activity.record(root.path, row("_meta", "", kind="error", usage={
+                "completion_tokens": 60, "reasoning_tokens": 50, "duration_ms": 1_000}))
+            child.activity.record(child.path, row("_meta", "", kind="error", usage={
+                "completion_tokens": 100, "reasoning_tokens": 0, "cache_miss_tokens": 200,
+                "route_attempts": [{"route": "fallback", "usage": {"completion_tokens": 3}}]}))
             child.activity.record(child.path, row("tool", "Found a result", billing_nano={"search": 700}))
             child.activity.record(child.path, row("_meta", "", kind="error", route_wait=True))
         with Server(("127.0.0.1", 0), engine) as server:
@@ -7020,7 +7026,10 @@ sys.exit(7)
             try:
                 base = f"http://127.0.0.1:{server.server_port}/api/stats"
                 with urlopen(base, timeout=5) as response:
-                    self.assertEqual(json.load(response)["completed_model_turns"], 1)
+                    directory = json.load(response)
+                self.assertEqual(directory["completed_model_turns"], 1)
+                self.assertEqual(directory["failed_model_usage"],
+                                 {"completion_tokens": 60, "reasoning_tokens": 50, "duration_ms": 1_000})
                 with urlopen(base + "?scope=workspace", timeout=5) as response:
                     workspace = json.load(response)
                 self.assertEqual(workspace["scope"], "workspace")
@@ -7028,7 +7037,12 @@ sys.exit(7)
                 self.assertEqual(workspace["completed_model_turns"], 2)
                 self.assertEqual(workspace["route_wait_receipts"], 1)
                 self.assertEqual(workspace["cache_hit_rate"], 0.1)
-                self.assertEqual(workspace["billing"]["requests"], 3)
+                self.assertEqual(workspace["failed_model_turns_with_usage"], 2)
+                self.assertEqual(workspace["reasoning_tokens"], 55)
+                self.assertEqual(workspace["failed_model_usage"],
+                                 {"completion_tokens": 160, "reasoning_tokens": 50,
+                                  "cache_miss_tokens": 200, "duration_ms": 1_000})
+                self.assertEqual(workspace["billing"]["requests"], 5)
                 self.assertEqual(workspace["billing"]["priced"], 2)
                 self.assertEqual(workspace["billing"]["cost_nano"], 1200)
                 with urlopen(base + "?scope=scheduled", timeout=5) as response:
@@ -7042,7 +7056,10 @@ sys.exit(7)
                 self.assertEqual(workspace["turns_with_compaction_data"], 1)
                 self.assertEqual(scheduled["prompt_tokens"], 900)
                 self.assertEqual(scheduled["cache_hit_rate"], 0)
-                self.assertEqual(scheduled["billing"]["requests"], 2)
+                self.assertEqual(scheduled["failed_model_turns_with_usage"], 1)
+                self.assertEqual(scheduled["failed_model_usage"],
+                                 {"completion_tokens": 100, "reasoning_tokens": 0, "cache_miss_tokens": 200})
+                self.assertEqual(scheduled["billing"]["requests"], 3)
                 self.assertEqual(scheduled["billing"]["priced"], 1)
                 self.assertEqual(scheduled["billing"]["billing_nano"]["search"], 700)
                 self.assertEqual(scheduled["billing"]["cost_nano"], 700)
