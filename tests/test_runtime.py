@@ -984,6 +984,15 @@ class RuntimeTest(unittest.TestCase):
             self.assertEqual(loaded.hot, trajectory.hot)
             self.assertEqual(loaded[:], rows)
 
+    def test_cold_range_cannot_skip_indexed_history_if_file_is_truncated(self):
+        path = Path(self.folder.name) / "truncated.jsonl"
+        with patch.object(Trajectory, "HOT_ROWS", 1):
+            trajectory = Trajectory(path)
+            trajectory.append([row("user", "Original task"), row("assistant", "Hot reply")])
+            path.write_bytes(b"")
+            with self.assertRaisesRegex(ValueError, "before indexed row 0"):
+                list(trajectory.range(0, len(trajectory)))
+
     def test_startup_reports_interior_corruption_in_a_child_trajectory(self):
         original = self.harness(hold=True)
         root = original.agents["/"]

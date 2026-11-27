@@ -1950,10 +1950,11 @@ class Harness:
             initial_through = agent.binding_index
         prior_reads = {}
         process_calls = {}
-        end = len(records)
-        while index < end:
-            entry = records[index]
-            index += 1
+        remaining = enumerate(records.range(index, len(records)), start=index + 1)
+        upcoming = next(remaining, None)
+        while upcoming is not None:
+            index, entry = upcoming
+            upcoming = next(remaining, None)
             kind = entry.get("kind")
             if (index - 1 in skipped_updates or entry.get("covered_by_compact") or entry["role"] in {"_meta", "tool"}
                     or kind in {"initial_context", "context_binding", "agent_status", "process_status",
@@ -1994,10 +1995,10 @@ class Harness:
                 projected_user_rows.append(index)
             if entry["role"] == "assistant" and entry.get("tool_calls"):
                 tools = {}
-                while index < end and records[index]["role"] == "tool":
-                    record = records[index]
+                while upcoming is not None and upcoming[1]["role"] == "tool":
+                    _, record = upcoming
                     tools[record["tool_call_id"]] = {key: value for key, value in record.items() if key in MODEL_FIELDS}
-                    index += 1
+                    upcoming = next(remaining, None)
                 for call in entry["tool_calls"]:
                     receipt = tools.get(call["id"], {"role": "tool", "tool_call_id": call["id"],
                                                    "content": "Interrupted. Actual effects unknown; inspect state before retrying."})

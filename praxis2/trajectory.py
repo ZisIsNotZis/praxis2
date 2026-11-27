@@ -5,7 +5,6 @@ from bisect import bisect_left
 from collections import deque
 from datetime import datetime, timezone
 import errno
-from itertools import islice
 import json
 from os import SEEK_END
 
@@ -68,7 +67,9 @@ class Trajectory:
             try:
                 with self.path.open("rb") as stream:
                     stream.seek(self.offsets[start])
-                    for line in islice(stream, min(end, hot_start) - start):
+                    for index in range(start, min(end, hot_start)):
+                        if not (line := stream.readline()):
+                            raise ValueError(f"Trajectory ended before indexed row {index}.")
                         yield json.loads(line)
             except OSError as error:
                 if error.errno != errno.ENOMEM:
