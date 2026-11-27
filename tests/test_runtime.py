@@ -880,6 +880,20 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(replayed["last_assistant"], preview["last_assistant"])
         self.assertEqual(replayed["summary_time"], preview["summary_time"])
 
+    def test_uncompacted_trajectory_bounds_decoded_cache_and_retains_all_rows(self):
+        path = Path(self.folder.name) / "bounded.jsonl"
+        rows = [row("assistant", "a" * length) for length in (16, 32, 16, 1024, 8) * 4]
+        with patch.object(Trajectory, "HOT_ROWS", 4), patch.object(Trajectory, "HOT_BYTES", 512):
+            trajectory = Trajectory(path)
+            trajectory.append(rows)
+            self.assertLessEqual(trajectory.hot_bytes, 512)
+            self.assertLessEqual(len(trajectory.hot[1]), 4)
+            self.assertEqual(trajectory[:], rows)
+            loaded = Trajectory(path)
+            self.assertEqual(list(loaded.replay()), rows)
+            self.assertEqual(loaded.hot, trajectory.hot)
+            self.assertEqual(loaded[:], rows)
+
     def test_compacted_history_pages_from_disk_with_original_reasoning(self):
         engine = self.harness()
         agent = engine.agents["/"]

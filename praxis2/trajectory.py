@@ -2,6 +2,7 @@
 
 from array import array
 from bisect import bisect_left
+from collections import deque
 from datetime import datetime, timezone
 from itertools import islice
 import json
@@ -12,12 +13,16 @@ TURN_BOUNDARIES = frozenset({"usage", "error", "tools_started"})
 
 class Trajectory:
     PAGE_SIZE = 400
+    HOT_ROWS = 4_000
+    HOT_BYTES = 16 * 1024 * 1024
 
     def __init__(self, path):
         self.path = path
         self.offsets = array("Q")
         self.latest_through_page = array("d")
         self.hot = (0, [])
+        self.hot_sizes = deque()
+        self.hot_bytes = 0
         self.compact_index = 0
 
     def __len__(self):
@@ -60,7 +65,7 @@ class Trajectory:
                     yield json.loads(line)
         yield from hot[max(0, start - hot_start):max(0, end - hot_start)]
 
-    def remember(self, offset, entry):
+    def remember(self, offset, entry, size):
         # Event times can arrive out of order. A running maximum lets history skip only impossible pages.
         when = datetime.fromisoformat(entry["time"]).timestamp()
         latest = max(self.latest_through_page[-1], when) if self.latest_through_page else when
@@ -72,10 +77,19 @@ class Trajectory:
             self.compact_index = len(self)
         start, hot = self.hot
         hot.append(entry)
+        self.hot_sizes.append(size)
+        self.hot_bytes += size
         self.offsets.append(offset)
         keep_from = min(self.compact_index, len(self) - self.PAGE_SIZE)
-        if keep_from - start >= self.PAGE_SIZE:
-            self.hot = (keep_from, hot[keep_from - start:])
+        trim = keep_from - start if keep_from - start >= self.PAGE_SIZE else 0
+        trim = max(trim, len(hot) - self.HOT_ROWS, 0)
+        for _ in range(trim):
+            self.hot_bytes -= self.hot_sizes.popleft()
+        while self.hot_bytes > self.HOT_BYTES:
+            self.hot_bytes -= self.hot_sizes.popleft()
+            trim += 1
+        if trim:
+            self.hot = (start + trim, hot[trim:])
 
     def replay(self):
         if not self.path.exists():
@@ -96,7 +110,7 @@ class Trajectory:
                     self.path.with_name(f"interrupted-tail-{stamp}.txt").write_bytes(chunk)
                     stream.truncate(start)
                     return
-                self.remember(start, entry)
+                self.remember(start, entry, len(chunk))
                 yield entry
                 if not chunk.endswith(b"\n"):
                     stream.write(b"\n")
@@ -109,5 +123,5 @@ class Trajectory:
             offset = stream.tell()
             stream.write(b"".join(lines))
         for line, entry in zip(lines, entries):
-            self.remember(offset, entry)
+            self.remember(offset, entry, len(line))
             offset += len(line)
