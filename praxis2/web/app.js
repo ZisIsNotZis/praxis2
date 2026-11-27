@@ -242,8 +242,8 @@ function renderCards() {
       }
     }
     status.title = statusDetails.join(" · ");
-    const windowTokens = overview.context_window;
     const usage = agent.usage;
+    const windowTokens = usage?.context_window ?? overview.context_window;
     const percent = windowTokens && usage?.prompt_tokens != null ? usage.prompt_tokens / windowTokens * 100 : null;
     const context = metric("context", percent == null ? "—" : percent.toFixed(1) + "%", contextTip(usage || {}, windowTokens));
     const epoch = agent.since_compact;
