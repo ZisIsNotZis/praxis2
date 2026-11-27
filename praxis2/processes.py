@@ -17,6 +17,7 @@ import time
 
 import psutil
 
+from . import process_exit
 from .model import setting
 from .tools import ToolError, process_text, write_atomic
 
@@ -134,8 +135,10 @@ class Processes:
                 owners.add(record.get("journal", owner.path))
                 self.monitor(record, None)
             else:
-                self.queue_exit(owner, record, "disappeared while Praxis2 was offline. Exit status unknown",
-                                self.read_pending_output(record))
+                code = process_exit.read_code(record)
+                status = (f"exited with code {code}" if code is not None else
+                          "disappeared while Praxis2 was offline. Exit status unknown")
+                self.queue_exit(owner, record, status, self.read_pending_output(record))
                 self.engine.process_update(record, "exited")
         # Older records move down the tree. Save their destinations before the source.
         for path in sorted(journals | owners, key=lambda name: (-len(PurePosixPath(name).parts), name)):
@@ -197,10 +200,16 @@ class Processes:
                 input_stream.seek(0)
             try:
                 environment = child_environment()
-                process = subprocess.Popen(launch_argv, cwd=workdir, stdin=input_stream, stdout=stream, stderr=subprocess.STDOUT,
-                                           env=environment, shell=False, start_new_session=not windows,
-                                           creationflags=(subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW)
-                                           if windows else 0)
+                receipt = {}
+                if windows:
+                    process = subprocess.Popen(
+                        launch_argv, cwd=workdir, stdin=input_stream, stdout=stream,
+                        stderr=subprocess.STDOUT, env=environment, shell=False,
+                        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW,
+                    )
+                else:
+                    process, receipt = process_exit.launch(launch_argv, cwd=workdir, stdin=input_stream,
+                                                           output=output, stream=stream, env=environment)
             except (OSError, ValueError) as exc:
                 with suppress(OSError):
                     stream.close()
@@ -217,7 +226,7 @@ class Processes:
         record = {"agent": agent.path, "pid": process.pid, "created": created, "started_at": date.isoformat(),
                   "argv": argv, "cwd": str(workdir), "output": str(output), "call_id": call_id,
                   "interval": interval, "deadline": deadline, "cursor": 0, "warned": False, "reason": reason}
-        record.update(spawn_path=cwd, stdin=stdin)
+        record.update(receipt, spawn_path=cwd, stdin=stdin)
         if name is not None:
             record.update(name=name, spawn_name=name)
         if output_chars is not None:
@@ -526,6 +535,8 @@ class Processes:
         now = time.time()
         if not ended and self.notice_due(record, now, last) is None:
             return last
+        if ended and "exit_receipt" in record:
+            code = process_exit.read_code(record)
         with self.engine.changed:
             if self.engine.stop_event.is_set() or self.running.get(pid) is not record:
                 return None

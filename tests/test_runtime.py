@@ -3063,7 +3063,7 @@ class RuntimeTest(unittest.TestCase):
             with self.assertRaisesRegex(ToolError, "Use 'python3'"):
                 tools.process("verify", argv=["python", "-V"], call_id="missing-python")
         self.assertEqual(launch.call_count, 1)
-        self.assertEqual(launch.call_args.args[0], ["python", "-V"])
+        self.assertEqual(launch.call_args.args[0][-2:], ["python", "-V"])
         self.assertFalse(engine.processes.running)
 
     def test_process_exit_starts_a_follow_up_turn_and_log_is_readable(self):
@@ -4052,6 +4052,9 @@ class RuntimeTest(unittest.TestCase):
         self.wait_for(lambda: any(r.get("call_id") == "original" and "RECOVERED" in r["content"] for r in root.rows),
                       timeout=12)
         self.assertNotIn(pid, recovered.processes.running)
+        if os.name != "nt":
+            reply = next(r for r in root.rows if r.get("call_id") == "original" and "RECOVERED" in r["content"])
+            self.assertIn("exited with code 0", reply["content"])
 
     def test_process_follows_project_from_standalone_to_managed(self):
         root_path = Path(self.folder.name).resolve()
@@ -4143,24 +4146,40 @@ class RuntimeTest(unittest.TestCase):
             self.addCleanup(lambda: process.kill() if process.poll() is None else None)
             return process
 
-        script = "import time; from pathlib import Path\nwhile not Path('finish').exists(): time.sleep(.02)\n"
+        script = "import sys, time; from pathlib import Path\nwhile not Path('finish').exists(): time.sleep(.02)\nsys.exit(7)"
         with patch("praxis2.processes.subprocess.Popen", side_effect=run):
             first.processes.start(root, "offline", WorkspaceTools(first, root), [sys.executable, "-c", script])
         pid = handles[0].pid
         self.assertTrue(any(r.get("pid") == pid and r["kind"] == "process_started" for r in root.rows))
         first.close()
         (root.directory / "finish").touch()
-        self.assertEqual(handles[0].wait(timeout=10), 0)
+        self.assertEqual(handles[0].wait(timeout=10), 7)
 
         recovered = self.harness({"role": "assistant", "content": "observed"})
         self.assertNotIn(pid, recovered.processes.running)
         owner_reports = [r for r in recovered.agents["/"].rows if r.get("pid") == pid and r["kind"] == "process"]
         self.assertEqual(len(owner_reports), 1)
         self.assertEqual(owner_reports[0]["call_id"], "offline")
-        self.assertIn("Exit status unknown", owner_reports[0]["content"])
+        expected = "Exit status unknown" if os.name == "nt" else "exited with code 7"
+        self.assertIn(expected, owner_reports[0]["content"])
         child = recovered.agents["/child"]
         self.assertFalse(any(r.get("pid") == pid for r in child.rows))
         self.assertIsNone(child.due)
+
+    @unittest.skipIf(os.name == "nt", "POSIX process groups")
+    def test_interrupted_process_keeps_the_worker_exit_code(self):
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        tools = WorkspaceTools(engine, root)
+        script = ("import signal, sys; from pathlib import Path\n"
+                  "signal.signal(signal.SIGINT, lambda *_: sys.exit(23))\n"
+                  "Path('worker-ready').touch()\n"
+                  "signal.pause()")
+        tools.process("interruptible", argv=[sys.executable, "-c", script], call_id="run")
+        self.wait_for(lambda: (root.directory / "worker-ready").exists())
+        tools.process("interruptible", action="interrupt", call_id="interrupt")
+        self.wait_for(lambda: any(r.get("kind") == "process" and "exited with code 23" in r["content"]
+                                  for r in root.rows))
 
     @unittest.skipUnless(os.name == "nt", "Windows process handles")
     def test_process_reattached_before_exit_keeps_its_real_exit_code(self):
@@ -6053,7 +6072,7 @@ class RuntimeTest(unittest.TestCase):
         with patch("praxis2.processes.subprocess.Popen", side_effect=OSError("test capture")) as launch:
             with self.assertRaisesRegex(ToolError, "test capture"):
                 engine.processes.start(root, "p", tools, ["venv/python.exe", "-V"], cwd="child")
-        self.assertEqual(Path(launch.call_args.args[0][0]), executable)
+        self.assertEqual(launch.call_args.args[0][-2:], [str(executable), "-V"])
 
     def test_git_status_excludes_delegated_path(self):
         import shutil
