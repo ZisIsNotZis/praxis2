@@ -43,6 +43,7 @@ BALANCE_RETRY_S = 60
 CREDENTIALS_RECHECK_S = 3
 CONCURRENCY_RECOVERY_S = 120
 REFERENCE_MIN_CHARS = 256
+PRIVATE_NOTE_INLINE_CHARS = 32_000
 REPLY_RETRY_EVENTS = frozenset({"empty_reply", "output_limit"})
 RECOVERY_VALUE = Repr()
 RECOVERY_VALUE.maxstring = 160
@@ -1018,6 +1019,15 @@ class Harness:
             assignments[1:-1] = [{"id": task["id"]} for task in assignments[1:-1]]
             child["tasks"] = assignments
         work = deepcopy(work)
+        remaining_note_chars = PRIVATE_NOTE_INLINE_CHARS
+        for note in sorted(work["memories"], key=lambda note: note.get("updated_at") or 0, reverse=True):
+            if note["period"]:
+                continue
+            size = len(note["content"])
+            if size > remaining_note_chars:
+                note["indexed"] = True
+            else:
+                remaining_note_chars -= size
         queued = {entry["task_id"] for entry in agent.pending if "task_id" in entry}
         work["tasks"] = [task for task in work["tasks"] if task["id"] not in queued]
         for task in work["tasks"]:
@@ -1169,7 +1179,11 @@ class Harness:
                 f"{process.get('name') or process['pid']} · cwd {process['cwd']} · {command}{reason}")
         for memory in work["memories"]:
             timer = f" (every {memory['period']}s; {memory['remaining'] or 'unlimited'} left)" if memory["period"] else ""
-            add(memory.get("updated_at"), ".", "private note", f"{memory['name']}{timer}: {memory['content']}")
+            content = memory["content"]
+            if memory.get("indexed"):
+                name = json.dumps(memory["name"], ensure_ascii=False)
+                content = f"Read the active note with history(note_name={name})."
+            add(memory.get("updated_at"), ".", "private note", f"{memory['name']}{timer}: {content}")
         return "\n".join(["Working context, oldest first. Saved memories are judgments. "
                           "Check consequential claims against the goal and evidence.",
                           *(text for _, text in sorted(items))])
@@ -2394,11 +2408,11 @@ class Harness:
                 if inspect:
                     next_step = "Finish your read-only answer from the evidence you have."
                 elif ratio >= self.economic and (state := self.work.states.get(agent.path)):
-                    note_chars = sum(len(note["content"]) for note in state.memories.values())
-                    if note_chars >= 32_000:
-                        next_step += (f" Your private notes hold {note_chars:,} characters and carry forward."
-                                      " Keep the active reminders and decisions you still need."
-                                      " Move longer evidence you may revisit to a file and remove stale notes.")
+                    note_chars = sum(len(note["content"]) for note in state.memories.values() if not note["period"])
+                    if note_chars >= PRIVATE_NOTE_INLINE_CHARS:
+                        next_step += (f" Your private notes hold {note_chars:,} characters."
+                                      " Large collections are indexed in the next checkpoint."
+                                      " Review which notes still matter and keep active reminders.")
                 warning = f"[{band.upper()}] Last input was {current_tokens:,} tokens ({ratio:.0%} of the window). {next_step}"
                 kind = f"context_{band}"
                 if kind not in agent.context_bands:

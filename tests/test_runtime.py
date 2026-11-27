@@ -115,6 +115,38 @@ class RuntimeTest(unittest.TestCase):
         self.assertIn("Your private notes hold 40,000 characters", warnings[0])
         self.assertNotIn("x" * 100, warnings[0])
 
+    def test_compact_indexes_old_private_notes_and_keeps_active_reminders_after_restart(self):
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        tools = WorkspaceTools(engine, root)
+        notes = [f"evidence from draft {index}:".ljust(8_000, str(index)) for index in range(5)]
+        for index, text in enumerate(notes):
+            tools.memory(f"draft-{index}", text)
+        tools.memory("reminder", "Check the active result.", timer_period_s=3600)
+        tools.compact("Check the last result first.")
+        projection = engine.messages(root)[1]["content"]
+        self.assertIn('history(note_name="draft-0")', projection)
+        self.assertNotIn(notes[0], projection)
+        for text in notes[1:]:
+            self.assertIn(text, projection)
+        self.assertIn("Check the active result.", projection)
+        self.assertEqual(tools.history(note_name="draft-0"), notes[0])
+        with self.assertRaisesRegex(ToolError, "without other filters"):
+            tools.history(note_name="draft-0", agent_path=".")
+
+        engine.close()
+        resumed = self.harness(hold=True)
+        root = resumed.agents["/"]
+        tools = WorkspaceTools(resumed, root)
+        self.assertEqual(resumed.messages(root)[1]["content"], projection)
+        self.assertEqual(tools.history(note_name="draft-0"), notes[0])
+        with resumed.changed:
+            (root.directory / "child").mkdir()
+            resumed.attach_subtrees([root.directory / "child"], root)
+        child = resumed.agents["/child"]
+        with self.assertRaisesRegex(ToolError, "No active private note"):
+            WorkspaceTools(resumed, child).history(note_name="draft-0")
+
     def test_transport_errors_recover_without_operator_or_reexecuting_tools(self):
         requests = [
             {"role": "assistant", "content": "", "tool_calls": [call("tree", "tree")]},

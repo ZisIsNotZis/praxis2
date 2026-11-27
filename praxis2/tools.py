@@ -747,7 +747,8 @@ class WorkspaceTools:
     def history(self, since: str | None = None, until: str | None = None, pattern: str = "",
                 context_before: Size | None = None, context_after: Size | None = None,
                 limit: Size | None = None, max_columns: Size = 1000, *, task_id: Size | None = None,
-                agent_path: str | None = None, checkpoint_version: Size | None = None):
+                agent_path: str | None = None, checkpoint_version: Size | None = None,
+                note_name: str | None = None):
         """Search your own trajectory. Use full ISO dates for since and until, e.g. 2026-11-20T09:12:00+08:00.
         Context follows text across messages. The preview keeps the newest match within its character budget.
         Limit bounds output lines. Set limit=0 to use the character budget alone.
@@ -755,8 +756,24 @@ class WorkspaceTools:
         or a delivery receipt in your trajectory. For those lookups limit optionally bounds the result lines.
         Use agent_path and checkpoint_version together to read one saved checkpoint from a visible Agent.
         This includes only the published checkpoint text. Use limit to bound output lines.
+        Use note_name to read one of your active private notes. Use limit to bound output lines.
         """
         from datetime import datetime
+
+        if note_name is not None:
+            if not isinstance(note_name, str) or not note_name or len(note_name) > NOTE_NAME_LIMIT:
+                raise ToolError("Provide the exact name of an active private note.")
+            if pattern or any(option is not None for option in (task_id, agent_path, checkpoint_version,
+                                                                 since, until, context_before, context_after)) or max_columns != 1000:
+                raise ToolError("Use a private note lookup with an optional limit and without other filters.")
+            if limit is not None and (type(limit) is not int or limit < 0):
+                raise ToolError("Use a nonnegative history limit.")
+            with self.engine.changed:
+                state = self.engine.work.states.get(self.agent.path)
+                note = state.memories.get(note_name) if state else None
+                if note is None:
+                    raise ToolError("No active private note with that name.")
+                return limit_text(note["content"], limit, chars=0, hint="Omit limit to read the full note.")
 
         if agent_path is not None or checkpoint_version is not None:
             if agent_path is None or type(checkpoint_version) is not int or checkpoint_version < 1:
@@ -1366,6 +1383,7 @@ class WorkspaceTools:
         Use a short stable identifier and a few plain sentences. Other Agents only see your checkpoints.
         Put information they need or you consult often in compact. Use files for long or frequently changing material.
         Notes stay available during work and wait, then expire on delivery. Carry what still matters into your final checkpoint.
+        Large collections carry references for older notes. Read them with history(note_name=...).
         Remove a note or reminder with content="". A positive timer_period_s schedules one reminder.
         Set forever=true to repeat until cancelled.
         """
