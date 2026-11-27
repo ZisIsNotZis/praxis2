@@ -1282,7 +1282,8 @@ class WorkspaceTools:
         At spawn, choose a short name or use the process ID returned in the receipt.
         Give that name or ID for report, interrupt, kill or handoff.
         Spawn takes argv without a shell and path as cwd (default .).
-        Start previews in the foreground. On Linux, the supervisor can reap children after the command exits.
+        Start previews in the foreground. On Linux, the supervisor reaps adopted children during the run
+        and cleans up remaining descendants on exit.
         Status updates default to 300s. The 3600s soft timeout sends one reminder and leaves the process running.
         At spawn, use report_interval_s=0 for previews whose logs only show routine access, and soft_timeout_s=0
         if a reminder would be unnecessary. Use action="report" with report_interval_s to change periodic updates
@@ -1294,7 +1295,9 @@ class WorkspaceTools:
         Successful exits default to a short log excerpt. Set output_chars on spawn for a specific excerpt size.
         Use output_chars=0 if you only need the exit code and log path.
         Each Agent can have one running process per name.
-        Use the exit receipt for verification. Read the log when you need an actionable detail it did not include.
+        For verification, run the check directly when possible and use output_chars to trim the preview.
+        If a shell wrapper runs several required checks, return a failing exit status when any check fails.
+        Read the log when the exit receipt omits a detail you need.
         A first log read returns its current contents, even if empty. Two consecutive turns that only read
         the same unchanged live log yield until an event. Use wait_for_event to wait explicitly.
         Interrupt requests graceful cancellation. Kill forces it. Handoff takes a direct parent (default)
