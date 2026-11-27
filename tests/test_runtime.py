@@ -1970,6 +1970,7 @@ class RuntimeTest(unittest.TestCase):
 
     def test_retired_agent_is_visible_without_consuming_depth(self):
         engine = self.harness()
+        engine.index_idle_memory = True
         engine.up_depth = engine.down_depth = 1
         root = engine.agents["/"]
         (root.directory / "branch" / "leaf").mkdir(parents=True)
@@ -5815,6 +5816,7 @@ sys.exit(7)
         standalone.compact(work, "Retained nested result.", standalone.snapshot(work))
         standalone.close()
         controller = self.harness({"role": "assistant", "content": "project resumed"})
+        controller.index_idle_memory = True
         supervisor = controller.agents["/"]
         controller.compact(supervisor, "Continue the existing project.", controller.snapshot(supervisor))
         controller.ring(supervisor, "/project")

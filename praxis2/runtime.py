@@ -1007,7 +1007,7 @@ class Harness:
             preview += "\n… " + body[-tail:].lstrip()
         return {"id": task["id"], "time": task.get("time"), "preview": preview}
 
-    def snapshot(self, agent):
+    def snapshot(self, agent, *, preserve_peer_summaries=False):
         visible = self.visible_agents(agent)
         work = self.work.view(agent)
         for child in work["subagents"]:
@@ -1038,11 +1038,14 @@ class Harness:
                 supervisor = source == "supervisor" or (source is None and task["id"] in agent.supervisor_task_ids)
                 task["issuer_label"] = "automated supervisor" if supervisor else "user"
         indexed = set()
-        if self.index_idle_memory:
-            _, busy = self.live_state(time.time_ns() // 1_000_000)
+        if self.index_idle_memory and not preserve_peer_summaries:
             pending_sources = {entry.get("source") for entry in agent.pending}
-            indexed = {member.path for member in self.visible_descendants(agent, self.down_depth)
-                       if member.path not in busy and member.path not in pending_sources}
+            candidates = {member.path for member in self.visible_descendants(agent, self.down_depth)
+                          if member.summary_version and member.summary and member.path not in pending_sources
+                          and not self.work.retired(member.path)}
+            if candidates:
+                _, busy = self.live_state(time.time_ns() // 1_000_000)
+                indexed = candidates.difference(busy)
         members = []
         for member in [agent, *(member for member in visible if member is not agent)]:
             memory = {"path": member.path, "parent": member.parent,
@@ -1050,7 +1053,7 @@ class Harness:
                       "summary_version": member.summary_version, "summary_time": member.summary_time}
             if self.work.retired(member.path):
                 memory["status"] = "decommissioned"
-            if member.path in indexed and memory["summary_version"] and memory["summary"]:
+            if member.path in indexed:
                 memory["summary"] = None
                 memory["summary_indexed"] = True
             members.append(memory)
@@ -1193,7 +1196,9 @@ class Harness:
         visible = {member.path for member in self.visible_agents(agent)}
         if previous is not None and previous["path"] == agent.path and visible == agent.known_visible:
             return
-        snapshot = self.snapshot(agent)
+        # A newly visible or reattached peer's checkpoint is part of that handoff.
+        # Later checkpoints can index it after the agent has had a chance to use it.
+        snapshot = self.snapshot(agent, preserve_peer_summaries=True)
         if previous is not None and previous["path"] == agent.path:
             added = visible - agent.known_visible
             gone = agent.known_visible - visible
