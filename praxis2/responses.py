@@ -274,7 +274,8 @@ class ResponsesModel:
         except (ValueError, TypeError, KeyError) as exc:
             raise ModelError("Invalid Responses event.", retryable=True, protocol_error=True, **telemetry) from exc
         if event["type"] == "error":
-            raise self.provider_error(None, {"error": event}, request_id, key, replayed=bool(replayed),
+            payload = event if "error" in event else {"error": event}
+            raise self.provider_error(None, payload, request_id, key, replayed=bool(replayed),
                                       telemetry=telemetry)
         try:
             response = event["response"]

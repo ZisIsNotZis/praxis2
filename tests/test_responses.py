@@ -111,6 +111,16 @@ class ResponsesTests(unittest.TestCase):
                 self.model.complete([], [])
         self.assertEqual(failure.exception.usage["prompt_tokens"], 12)
 
+    def test_nested_stream_error_preserves_subscription_limit(self):
+        event = {"type": "error", "sequence_number": 1, "error": {
+            "type": "usage_limit_error", "code": "subscription_sharing_usage_limit_exceeded",
+            "param": None, "message": "Limit hit",
+        }}
+        with patch("praxis2.responses.urlopen", return_value=stream(event)):
+            with self.assertRaises(InsufficientBalance) as failure:
+                self.model.complete([], [])
+        self.assertEqual(failure.exception.code, "subscription_sharing_usage_limit_exceeded")
+
     def test_unexplained_terminal_failure_is_transient(self):
         cases = [{"type": "error"}, {"type": "response.failed", "response": {"status": "failed"}}]
         for event in cases:
