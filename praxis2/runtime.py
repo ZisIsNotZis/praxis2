@@ -139,6 +139,7 @@ class Agent:
     last_turn_row: int | None = None
     capacity_wait: tuple[int, float | None] | None = None
     capacity_resumed: int | None = None
+    last_model_route: str | None = None
     last_delivery_row: int | None = None
     faults: int = 0
     transport_faults: int = 0
@@ -212,6 +213,8 @@ class Agent:
         elif kind == "usage" and self.capacity_wait is not None:
             self.capacity_wait = None
             self.capacity_resumed = index
+        if kind == "usage" and (route := (entry.get("usage") or {}).get("route")):
+            self.last_model_route = route
         if kind in TURN_BOUNDARIES:
             self.last_turn_row = index
             if kind != "tools_started":
@@ -2820,6 +2823,7 @@ class Harness:
                         "available_at": agent.capacity_wait[1] if agent.capacity_wait is not None else None,
                         "resumed_at_row": agent.capacity_resumed,
                         "delivery_row": agent.last_delivery_row,
+                        "route": agent.last_model_route,
                     }
                 current = sha256(json.dumps(projects, sort_keys=True).encode()).hexdigest()
                 return current, projects

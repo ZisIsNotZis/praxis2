@@ -6555,6 +6555,16 @@ class RuntimeTest(unittest.TestCase):
             engine.append(root, [row("user", "Delivered", kind="task_delivery")])
         delivered = engine.wait_for_changes(resumed["cursor"], 0)
         self.assertIsNotNone(delivered["projects"]["."]["delivery_row"])
+        with engine.changed:
+            engine.append(root, [row("_meta", "", kind="usage", usage={"route": "DeepSeek"})])
+        fallback = engine.wait_for_changes(delivered["cursor"], 0)
+        self.assertEqual(fallback["projects"]["."]["route"], "DeepSeek")
+        with engine.changed:
+            engine.append(root, [row("_meta", "", kind="usage", usage={"route": "DeepSeek"})])
+        self.assertFalse(engine.wait_for_changes(fallback["cursor"], 0)["changed"])
+        with engine.changed:
+            engine.append(root, [row("_meta", "", kind="usage", usage={"route": "ChatGPT"})])
+        self.assertEqual(engine.wait_for_changes(fallback["cursor"], 0)["projects"]["."]["route"], "ChatGPT")
 
     def test_workspace_stats_weight_cache_by_tokens_without_changing_default_scope(self):
         engine = self.harness(hold=True)
