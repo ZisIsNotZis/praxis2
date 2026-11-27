@@ -6930,9 +6930,24 @@ sys.exit(7)
         index = result["projects"]["project"]["delivery_row"]
         self.assertIsNotNone(index)
         self.assertEqual(project.rows[index]["content"], "Verified the release.")
+        self.assertEqual(result["projects"]["project"]["own_delivery_row"], index)
+        with engine.changed:
+            (project.directory / "reviewer").mkdir()
+            engine.dispatch_tasks(project, [{"path": "reviewer", "task": "Check the next artifact."}],
+                                  reuse_memory=True, structured=True)
+            reviewer = engine.agents["/project/reviewer"]
+            engine.work.finish(reviewer, "delivered", engine.work.sequence,
+                               "Checked the next artifact.", engine.snapshot(reviewer))
+        reviewed = engine.wait_for_changes(result["cursor"], 0, path="project")
+        self.assertTrue(reviewed["changed"])
+        child_index = reviewed["projects"]["project"]["delivery_row"]
+        self.assertGreater(child_index, index)
+        self.assertEqual(project.rows[child_index]["kind"], "task_delivery")
+        self.assertEqual(reviewed["projects"]["project"]["own_delivery_row"], index)
         engine.close()
         reopened = self.harness(hold=True).wait_for_changes(None, 0, path="project")
-        self.assertEqual(reopened["projects"]["project"]["delivery_row"], index)
+        self.assertEqual(reopened["projects"]["project"], reviewed["projects"]["project"])
+        self.assertEqual(reopened["cursor"], reviewed["cursor"])
 
     def test_workspace_stats_weight_cache_by_tokens_without_changing_default_scope(self):
         engine = self.harness(hold=True)

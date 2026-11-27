@@ -164,6 +164,7 @@ class Agent:
     capacity_resumed: int | None = None
     last_model_route: str | None = None
     last_delivery_row: int | None = None
+    own_delivery_row: int | None = None
     faults: int = 0
     transport_faults: int = 0
     transport_retry_at: float = 0.0
@@ -236,6 +237,7 @@ class Agent:
                 self.task_rows[task_id] = index
         if entry.get("delivery") and entry["role"] == "compact":
             self.last_delivery_row = index
+            self.own_delivery_row = index
         if entry.get("model_capacity_wait") or entry.get("route_wait"):
             deadline = entry.get("capacity_available_at")
             if self.capacity_wait is None or self.capacity_wait[1] != deadline:
@@ -2887,6 +2889,7 @@ class Harness:
                         "available_at": agent.capacity_wait[1] if agent.capacity_wait is not None else None,
                         "resumed_at_row": agent.capacity_resumed,
                         "delivery_row": agent.last_delivery_row,
+                        "own_delivery_row": agent.own_delivery_row,
                         "route": agent.last_model_route,
                     }
                 current = sha256(json.dumps(projects, sort_keys=True).encode()).hexdigest()
