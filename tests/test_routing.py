@@ -74,6 +74,19 @@ class RoutingTest(TestCase):
         self.assertFalse(route["reserve_held"])
         self.assertTrue(route["eligible"])
 
+    def test_status_previews_next_route_without_changing_sticky_selection(self):
+        self.assertEqual(self.router.select("a").route.label, "preferred")
+        self.router.cooldown("preferred", 110)
+        status = self.router.status("a")
+        self.assertEqual(status["active"], "preferred")
+        self.assertEqual(status["next_route"], self.router.select("a", preview=True).route.label)
+        self.assertEqual(status["next_route"], "first-backup")
+        self.assertEqual(self.router.status("a")["active"], "preferred")
+        self.router.set_manual("a", "preferred")
+        self.assertIsNone(self.router.status("a")["next_route"])
+        self.now = 110
+        self.assertEqual(self.router.status("a")["next_route"], "preferred")
+
     def test_delayed_reading_updates_only_its_older_window(self):
         self.router.observe("preferred", [QuotaWindow(80, 180, name="weekly"),
                                            QuotaWindow(70, 190, name="monthly")])

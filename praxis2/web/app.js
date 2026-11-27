@@ -581,15 +581,15 @@ async function refreshBalance() {
       select.setAttribute("aria-label", "Project model route");
       const automatic = document.createElement("option");
       automatic.value = "";
-      const automaticRoutes = data.routes.filter(route => route.automatic);
-      const eligibleRoutes = automaticRoutes.filter(route => route.eligible);
-      const next = eligibleRoutes.sort((a, b) =>
-        (a.tier ?? 0) - (b.tier ?? 0) || Number(b.active) - Number(a.active) || a.priority - b.priority)[0];
-      const current = next?.active ? next : null;
+      // Static files can update while an older server is still draining.
+      const next = "next_route" in data ? data.next_route : data.routes
+        .filter(route => route.automatic && route.eligible)
+        .sort((a, b) => (a.tier ?? 0) - (b.tier ?? 0)
+          || Number(b.active) - Number(a.active) || a.priority - b.priority)[0]?.label;
       automatic.textContent = data.manual ? "Auto"
-        : current ? "Auto · " + current.label
-        : next ? "Auto · Next: " + next.label
-        : "Auto · Waiting for capacity";
+        : next === data.active && next ? "Auto · " + next
+        : next ? "Auto · Next: " + next
+        : "Auto · Waiting";
       select.append(automatic);
       const windowLabels = new Map([["5-hour", "5 hours"], ["weekly", "Week"], ["monthly", "Month"]]);
       const percent = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });

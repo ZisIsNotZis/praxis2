@@ -156,6 +156,13 @@ class Router:
                 deadline = max(deadline, now + self._quota_recheck)
         return deadline
 
+    def _candidates(self, active, manual):
+        if manual is not None:
+            return [self.routes[manual]]
+        if active in self.routes and self.routes[active].automatic:
+            return sorted(self._ordered, key=lambda route: (route.tier, route.label != active))
+        return self._ordered
+
     def select(self, project, *, manual=None, exclude=(), probe_seconds=None, preview=False):
         """Return the sticky eligible route, or the earliest probe deadline.
 
@@ -170,15 +177,8 @@ class Router:
                 pinned = state["manual"].get(project)
                 if pinned in self.routes:
                     manual = pinned
-            if manual is None:
-                sticky = state["projects"].get(project)
-                candidates = self._ordered
-                if sticky in self.routes and self.routes[sticky].automatic:
-                    candidates = sorted(candidates, key=lambda route: (route.tier, route.label != sticky))
-            else:
-                candidates = [self.routes[manual]]
             wait = None
-            for route in candidates:
+            for route in self._candidates(state["projects"].get(project), manual):
                 account = state["accounts"].get(route.account_key, {})
                 deadline = self._ready_at(route, account, now, manual is not None)
                 if route.label in excluded and deadline <= now:
@@ -274,7 +274,11 @@ class Router:
                     "cooldown_until": cooldown if cooldown > now else None,
                     "retry_at": deadline if deadline > now else None,
                 })
-            return {"manual": manual, "active": active if active in self.routes else None, "routes": routes}
+            eligible = {route["label"] for route in routes if route["eligible"]}
+            next_route = next((route.label for route in self._candidates(active, manual)
+                               if route.label in eligible), None)
+            return {"manual": manual, "active": active if active in self.routes else None,
+                    "next_route": next_route, "routes": routes}
 
     def observe(self, label, windows, *, partial=False):
         """Record an account snapshot or update the named windows in a partial response."""
