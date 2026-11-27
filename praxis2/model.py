@@ -330,13 +330,13 @@ class Model:
             self.url + "/chat/completions", data=json.dumps(body, ensure_ascii=False).encode(),
             headers={"Content-Type": "application/json"},
         )
+        if key := self.key():
+            request.add_unredirected_header("Authorization", f"Bearer {key}")
         if self.off_peak_only:
             now = time.time()
             available_at = next_off_peak(now)
             if available_at > now:
                 raise RoutesWaiting(available_at, available_at=available_at)
-        if key := self.key():
-            request.add_unredirected_header("Authorization", f"Bearer {key}")
         started = time.monotonic()
         wall_started = time.time_ns() // 1_000_000
         telemetry = {}

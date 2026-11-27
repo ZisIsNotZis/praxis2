@@ -68,7 +68,7 @@ PRAXIS2_MODEL_BASE_URL=https://example.net/v1 PRAXIS2_MODEL_ID=MODEL \
 
 DeepSeek 余额读取优先使用显式 API Key 或显式凭证文件。两者都未设置时依次查旧的本地凭证文件和 Pi 的 `deepseek` 条目。自动模式仅在订阅和可选本地线路均不可用时使用官方 DeepSeek 推理。
 
-官方 DeepSeek 推理按北京时间在请求发出前检查谷价时段。周一至周五的 09:00–12:00 和 14:00–18:00 是高峰，周末与中国全国法定节日全天放行。内置日历覆盖 2026 至 2027 年，仅将明文规定的全国法定节日视作工作日高峰的例外。额外调休假日按普通时段保守处理，未录入的年份也沿用普通时段。自动、项目固定线路和直接指定官方端点均遵守此限制。所有线路均不可用时，项目进入 `Waiting` 并在订阅恢复或谷价开放时自动继续。 [DeepSeek 定价](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) · [全国年节及纪念日放假办法](https://xzfg.moj.gov.cn/front/law/detail?LawID=1737) · [2026 年通知](https://www.beijing.gov.cn/cs/gncs/zcwj/202603/t20260327_4568275.html) · [2027 年通知](https://www.dxh.gov.cn/ZWGK/zc_zwgk/ZFWJ/TZGG/202611/t20261106_2875104.shtml)
+官方 DeepSeek 推理按北京时间选路，并在载荷和凭据准备完毕后、发出请求前再次核对谷价时段。周一至周五从 09:00 和 14:00 起进入高峰，从 12:00 和 18:00 起恢复谷价。周末与中国全国法定节日全天放行。内置日历覆盖 2026 至 2027 年，仅将明文规定的全国法定节日视作工作日高峰的例外。额外调休假日按普通时段保守处理，未录入的年份也沿用普通时段。自动、项目固定线路和直接指定官方端点均遵守此限制。所有线路均不可用时，项目进入 `Waiting` 并在订阅恢复或谷价开放时自动继续。 [DeepSeek 定价](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) · [全国年节及纪念日放假办法](https://xzfg.moj.gov.cn/front/law/detail?LawID=1737) · [2026 年通知](https://www.beijing.gov.cn/cs/gncs/zcwj/202603/t20260327_4568275.html) · [2027 年通知](https://www.dxh.gov.cn/ZWGK/zc_zwgk/ZFWJ/TZGG/202611/t20261106_2875104.shtml)
 
 2026-11-25 20:10:33 至 20:30（UTC+8），Vibe 根目录与一级项目轨迹的抽样中，224 条等待回执的最长间隔约 30 秒。等待回执可以只反映本地重新选路，实际线路请求单看该回执的尝试列表。同期 343 条 ChatGPT 成功用量回执中，336 条请求使用了至少一项历史原生重放，其余 7 条没有可计入的历史重放项。样本未记录重放降级。成功请求的输入中位数为 68,410 token，输入总计 22,653,334 token，其中 7,315,584 token 命中缓存（约 32.3%）。请求耗时中位数约 14.6 秒。此处的 token 统计用于比较上下文成本，订阅余量以额度窗口读数为准。
 
