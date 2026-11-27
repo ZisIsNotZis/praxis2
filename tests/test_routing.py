@@ -218,6 +218,23 @@ class RoutingTest(TestCase):
                                 QuotaWindow(70, 180, name="monthly")], partial=True)
         self.assertEqual(router.select("project").route, plan)
 
+    def test_unknown_quota_recheck_and_known_fallback_retry_are_separate(self):
+        strict = Route("subscription", object(), require_quota=True)
+        backup = Route("backup", object(), tier=1)
+        router = self.open((strict, backup))
+        router.cooldown("backup", 180)
+
+        selection = router.select("project")
+        self.assertIsNone(selection.route)
+        self.assertEqual(selection.retry_at, 130)
+        self.assertEqual(selection.available_at, 180)
+        self.now = 110
+        status = {route["label"]: route for route in router.status("project")["routes"]}
+        self.assertEqual(status["subscription"]["retry_at"], 140)
+        self.assertIsNone(status["subscription"]["available_at"])
+        self.assertEqual(status["backup"]["available_at"], 180)
+        self.assertEqual(router.select("project").available_at, 180)
+
     def test_recovery_probe_is_shared_and_can_recover_after_owner_disappears(self):
         routes = self.routes[:2]
         router = self.open(routes)

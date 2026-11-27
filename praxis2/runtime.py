@@ -2722,7 +2722,8 @@ class Harness:
                 fresh_assignment = agent.assignment_index >= input_through
                 transport = isinstance(exc, ModelTransportError)
                 route_wait = isinstance(exc, RoutesWaiting) and not exc.usage
-                previous = agent.rows[-1] if route_wait and len(agent.rows) else {}
+                previous = (agent.rows[agent.last_turn_row]
+                            if route_wait and agent.last_turn_row is not None else {})
                 repeated_wait = (previous.get("route_wait") and previous.get("content") == str(exc)
                                  and previous.get("retry_checkpoint") == forced
                                  and previous.get("capacity_available_at") == exc.available_at)

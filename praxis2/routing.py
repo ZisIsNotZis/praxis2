@@ -45,6 +45,7 @@ class Selection:
     route: Route | None
     retry_at: float | None = None
     probe: str | None = None
+    available_at: float | None = None
 
 
 class Router:
@@ -133,31 +134,36 @@ class Router:
         reset = window["reset_at"]
         return reset if reset is not None else window["observed_at"] + self._quota_max_age
 
-    def _ready_at(self, route, account, now, manual):
-        deadline = max(now, account.get("retry_at", now))
+    def _readiness(self, route, account, now, manual):
+        blocked_until = max(now, account.get("retry_at", now))
+        recheck_at = now
         if account.get("probe_until", 0) > now:
-            deadline = max(deadline, min(account["probe_until"], now + 30))
+            recheck_at = min(account["probe_until"], now + 30)
         strict = not manual and route.account_key in self._strict_accounts
         reserve = 0 if manual else self._reserves.get(route.account_key, 0)
         windows = account.get("windows", [])
         known_names = {window.get("name") for window in windows}
         if strict and (not windows or self._quota_window_names[route.account_key] - known_names):
-            deadline = max(deadline, now + self._quota_recheck)
+            recheck_at = max(recheck_at, now + self._quota_recheck)
         for window in windows:
             reset_at = window["reset_at"]
             if reset_at is not None and reset_at <= now:
                 if strict:
-                    deadline = max(deadline, now + self._quota_recheck)
+                    recheck_at = max(recheck_at, now + self._quota_recheck)
                 continue
             remaining = window["remaining_percent"]
             until = self._quota_hold_until(window, reserve)
             if until is not None:
-                deadline = max(deadline, until)
+                blocked_until = max(blocked_until, until)
                 if strict and until <= now:
-                    deadline = max(deadline, now + self._quota_recheck)
+                    recheck_at = max(recheck_at, now + self._quota_recheck)
             elif strict and (remaining is None or now - window["observed_at"] >= self._quota_max_age):
-                deadline = max(deadline, now + self._quota_recheck)
-        return next_off_peak(deadline) if route.off_peak_only else deadline
+                recheck_at = max(recheck_at, now + self._quota_recheck)
+        deadline = max(blocked_until, recheck_at)
+        if route.off_peak_only:
+            blocked_until = next_off_peak(blocked_until)
+            deadline = next_off_peak(deadline)
+        return deadline, blocked_until if blocked_until > now else None
 
     def _candidates(self, active, manual):
         if manual is not None:
@@ -180,10 +186,10 @@ class Router:
                 pinned = state["manual"].get(project)
                 if pinned in self.routes:
                     manual = pinned
-            wait = None
+            wait = available_at = None
             for route in self._candidates(state["projects"].get(project), manual):
                 account = state["accounts"].get(route.account_key, {})
-                deadline = self._ready_at(route, account, now, manual is not None)
+                deadline, known = self._readiness(route, account, now, manual is not None)
                 if route.label in excluded and deadline <= now:
                     continue
                 if deadline <= now:
@@ -202,7 +208,9 @@ class Router:
                         self._write(state)
                     return Selection(route, probe=probe)
                 wait = deadline if wait is None else min(wait, deadline)
-            return Selection(None, wait)
+                if known is not None:
+                    available_at = known if available_at is None else min(available_at, known)
+            return Selection(None, wait, available_at=available_at)
 
     def release_probe(self, label, probe):
         if probe is None:
@@ -249,7 +257,7 @@ class Router:
                 ]
                 current = [window["remaining_percent"] for window in windows
                            if window["exhausted"] or (window["fresh"] and window["remaining_percent"] is not None)]
-                deadline = self._ready_at(route, account, now, manual == route.label)
+                deadline, available_at = self._readiness(route, account, now, manual == route.label)
                 off_peak_at = next_off_peak(now) if route.off_peak_only else now
                 cooldown = account.get("retry_at", now)
                 expected = self._quota_window_names.get(route.account_key, ())
@@ -278,6 +286,7 @@ class Router:
                     "cooldown_until": cooldown if cooldown > now else None,
                     "off_peak_at": off_peak_at if off_peak_at > now else None,
                     "retry_at": deadline if deadline > now else None,
+                    "available_at": available_at,
                 })
             eligible = {route["label"] for route in routes if route["eligible"]}
             next_route = next((route.label for route in self._candidates(active, manual)

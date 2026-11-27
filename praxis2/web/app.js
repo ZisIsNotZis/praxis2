@@ -238,7 +238,7 @@ function renderCards() {
       status.textContent = "Waiting";
       statusDetails.push("Next check: " + new Date(agent.model_retry_at * 1000).toLocaleString());
       if (agent.capacity_available_at != null && agent.capacity_available_at > agent.model_retry_at) {
-        statusDetails.push("Earliest retry: " + new Date(agent.capacity_available_at * 1000).toLocaleString());
+        statusDetails.push("Known retry: " + new Date(agent.capacity_available_at * 1000).toLocaleString());
       }
     }
     status.title = statusDetails.join(" · ");
@@ -644,7 +644,8 @@ async function refreshBalance() {
           if (route.label === "ChatGPT") remaining += " · Verified weekly reading unavailable";
           if (route.label.startsWith("Volcengine (")) remaining += " · Account quota reading unavailable";
         }
-        const retryAt = route.retry_at || route.cooldown_until;
+        const knownRetry = route.available_at ?? route.cooldown_until;
+        const retryAt = knownRetry ?? route.retry_at;
         const missingRequiredReading = route.remaining_percent == null || expected.some(name => {
           const window = windows.get(name);
           return !window?.fresh || window.remaining_percent == null;
@@ -663,8 +664,7 @@ async function refreshBalance() {
           : route.cooldown_until || exhausted.length ? "Waiting for capacity"
           : heldForReserve ? "Reserve reached"
           : waitingForReading ? "Waiting for quota reading" : "Waiting for capacity";
-        const retryLabel = route.off_peak_at || route.cooldown_until || exhausted.length || heldForReserve
-          ? "Earliest retry: " : "Next check: ";
+        const retryLabel = knownRetry != null ? "Known retry: " : "Next check: ";
         item.textContent = route.label + " · " + remaining
           + (retryAt ? " · " + waitLabel + " · " + retryLabel + new Date(retryAt * 1000).toLocaleString() : "");
         select.append(item);

@@ -140,7 +140,7 @@ class RoutedModel:
     def waiting(selection, attempts):
         recheck_at = time.time() + 60
         return RoutesWaiting(min(selection.retry_at or recheck_at, recheck_at), attempts,
-                             available_at=selection.retry_at)
+                             available_at=selection.available_at)
 
     def recheck_wait(self, project):
         """Refresh a pending route wait without preparing input or claiming a probe."""

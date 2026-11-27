@@ -183,6 +183,7 @@ class RuntimeTest(unittest.TestCase):
                 engine.run_turn(root)
                 self.assertEqual(projection.call_count, 1)
                 self.assertEqual(provider.messages, [])
+                self.assertEqual(sum(bool(row.get("route_wait")) for row in root.rows), 1)
                 now += 30
                 root.transport_retry_at = 0
                 engine.changed.notify_all()
@@ -190,6 +191,44 @@ class RuntimeTest(unittest.TestCase):
                 self.assertEqual(projection.call_count, 2)
                 self.assertEqual(sum("Continue the pending work." in (m.get("content") or "")
                                      for m in provider.messages[0]), 1)
+
+    def test_watch_ignores_quota_polls_until_provider_availability_changes(self):
+        from praxis2.routed_model import RoutedModel
+        from praxis2.routing import QuotaWindow, Route, Router
+
+        provider = ScriptedModel([{"role": "assistant", "content": "Continued."}])
+        clock_offset = 0
+        router = Router(Path(self.folder.name) / "routes.json",
+                        [Route("plan", provider, require_quota=True, quota_window_names=("weekly",))],
+                        quota_recheck=.12, clock=lambda: time.time() + clock_offset)
+        model = RoutedModel(router)
+        with closing(Harness(self.folder.name, model)) as engine:
+            root = engine.agents["/"]
+            with patch.object(model, "recheck_wait", wraps=model.recheck_wait) as recheck:
+                engine.user_input("/", "Continue the pending work.")
+                self.wait_for(lambda: root.capacity_wait is not None)
+                waiting = engine.wait_for_changes(None, 0)
+                self.assertFalse(engine.wait_for_changes(waiting["cursor"], .5)["changed"])
+                self.assertGreater(recheck.call_count, 0)
+                self.assertIsNone(waiting["projects"]["."]["available_at"])
+                self.assertEqual(sum(bool(entry.get("route_wait")) for entry in root.rows), 1)
+                self.assertEqual(provider.messages, [])
+
+            available = time.time() + 5
+            router.cooldown("plan", available)
+            updated = engine.wait_for_changes(waiting["cursor"], 3)
+            self.assertEqual(updated["projects"]["."]["available_at"], available)
+            clock_offset = 6
+            router.success("plan")
+            router.observe("plan", [QuotaWindow(80, time.time() + 60, name="weekly")])
+            with engine.changed:
+                root.transport_retry_at = 0
+                engine.schedule(root, 0)
+            self.assertTrue(engine.wait_for_idle(5)["idle"])
+            self.assertEqual(len(provider.messages), 1)
+            resumed = engine.wait_for_changes(updated["cursor"], 0)["projects"]["."]
+            self.assertIsNotNone(resumed["resumed_at_row"])
+            self.assertIsNone(resumed["waiting_since_row"])
 
     def test_hold_keeps_an_assignment_waiting_until_normal_restart(self):
         held_model = ScriptedModel([])
