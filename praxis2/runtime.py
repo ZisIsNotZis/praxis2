@@ -108,6 +108,29 @@ def unique_tool_fields(pairs):
     return fields
 
 
+def recover_process_options(args, directory):
+    """Recover a displaced spawn suffix without changing the command or directory."""
+    name = args.get("name")
+    if not isinstance(name, str) or default_process_action(args.get("action"), args.get("argv")) != "spawn":
+        return args
+    # A provider can quote the name and its JSON fields as a single string,
+    # sometimes duplicating the delimiter before the first key.
+    match = re.match(r'^([\w.-]+)"\s*,\s*(?:"\s*,\s*"\s*,\s*)?(?=")', name)
+    if match is None:
+        return args
+    try:
+        options = json.loads("{" + name[match.end():], object_pairs_hook=unique_tool_fields)
+    except (json.JSONDecodeError, ToolError):
+        return args
+    if options.keys() - {"path", "reason", "wait_for_event", "output_chars"} or options.keys() & args.keys():
+        return args
+    if options.get("path", args.get("path")) not in (None, ".", str(directory)):
+        return args
+    if "path" in options:
+        options["path"] = "."
+    return {**args, "name": match[1], **options}
+
+
 @dataclass
 class Agent:
     path: str
@@ -2037,7 +2060,7 @@ class Harness:
         prior_reads[key] = receipt
         return receipt
 
-    def parse_calls(self, assistant):
+    def parse_calls(self, assistant, directory):
         parsed = []
         seen = set()
         for call in assistant.get("tool_calls", []):
@@ -2062,6 +2085,11 @@ class Harness:
                         call = {**call, "function": {**function, "arguments": json.dumps(args, ensure_ascii=False)}}
                     if not isinstance(args, dict):
                         raise ValueError("arguments must be an object")
+                    if name == "process":
+                        recovered = recover_process_options(args, directory)
+                        if recovered is not args:
+                            args = recovered
+                            call = {**call, "function": {**function, "arguments": json.dumps(args, ensure_ascii=False)}}
                 except json.JSONDecodeError as exc:
                     args = f"Invalid JSON in {name} arguments at line {exc.lineno}, column {exc.colno}: {exc.msg}."
                     if "escape" in exc.msg.lower():
@@ -2200,7 +2228,7 @@ class Harness:
             if self.discard_superseded_turn(agent, assistant, usage, started):
                 return False
         try:
-            calls = self.parse_calls(assistant)
+            calls = self.parse_calls(assistant, agent.directory)
             if inspect and any(name not in INSPECTION_METHODS for _, _, name, _ in calls):
                 raise ModelError("The model requested a tool outside this read-only inspection.")
         except ModelError as exc:

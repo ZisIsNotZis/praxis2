@@ -3456,6 +3456,64 @@ class RuntimeTest(unittest.TestCase):
         self.assertTrue(any("Process verification exited with code 0" in str(m["content"])
                             for m in engine.model.messages[1]))
 
+    def test_spawn_recovers_displaced_options_and_waits_for_the_original_command(self):
+        def response():
+            options = {"output_chars": 0, "path": str(root.directory), "reason": "Verify the fixture.",
+                       "wait_for_event": True}
+            name = 'verification",", ", ' + json.dumps(options)[1:]
+            script = ("from pathlib import Path\nimport time\n"
+                      "stop = time.monotonic() + 20\n"
+                      "while not Path('release').exists() and time.monotonic() < stop: time.sleep(.05)\n"
+                      "assert Path('release').exists()\n"
+                      "with Path('started').open('a') as receipt: receipt.write('once\\n')")
+            return {"role": "assistant", "content": "", "tool_calls": [
+                call("start", "process", name=name, argv=[sys.executable, "-c", script]),
+            ]}
+
+        engine = self.harness(response, {"role": "assistant", "content": "The check exited successfully."})
+        root = engine.agents["/"]
+        gate = root.directory / "release"
+        self.addCleanup(gate.touch)
+        engine.user_input(root.path, "Run the bounded check.")
+        self.wait_for(lambda: bool(engine.processes.running) or len(engine.model.messages) > 1)
+        self.assertTrue(engine.processes.running, "The original launch should not require a correction turn.")
+        self.wait_for(lambda: not root.active)
+        self.assertEqual(len(engine.model.messages), 1)
+        self.assertEqual(engine.status(root), "wait")
+        gate.touch()
+        self.assertTrue(engine.wait_for_idle(10)["idle"])
+        self.assertEqual((root.directory / "started").read_text(), "once\n")
+        self.assertEqual(len(engine.model.messages), 2)
+        receipts = [entry for entry in root.rows if entry.get("process_exit_name") == "verification"]
+        self.assertEqual(len(receipts), 1)
+        self.assertIn("exited with code 0", receipts[0]["content"])
+        self.assertIn('"output_chars": 0', receipts[0]["content"])
+        [launch] = [tool for entry in root.rows if entry["role"] == "assistant"
+                    for tool in entry.get("tool_calls", [])]
+        canonical = json.loads(launch["function"]["arguments"])
+        self.assertEqual(canonical["name"], "verification")
+        self.assertIs(canonical["wait_for_event"], True)
+        self.assertEqual(canonical["reason"], "Verify the fixture.")
+
+    def test_displaced_process_options_keep_ambiguous_spawns_rejected(self):
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        tools = WorkspaceTools(engine, root)
+        argv = [sys.executable, "-c", "print('verify')"]
+        cases = (
+            ('"path": "another-directory", "wait_for_event": true}', {}),
+            ('"output_chars": 0}', {"output_chars": 80}),
+            ('"output_chars": 0, "output_chars": 80}', {}),
+            ('"stdin": "other data"}', {}),
+        )
+        for suffix, explicit in cases:
+            with self.subTest(suffix=suffix, explicit=explicit):
+                spawn = call("start", "process", argv=argv, name='verify",", ", ' + suffix, **explicit)
+                [(_, call_id, name, args)] = engine.parse_calls({"tool_calls": [spawn]}, root.directory)
+                with self.assertRaisesRegex(ToolError, "provide spawn options as separate fields"):
+                    engine.invoke(root, tools, call_id, name, args)
+        self.assertFalse(engine.processes.running)
+
     def test_failed_spawn_with_wait_requests_a_followup_to_correct_it(self):
         spawn = call("start", "process", name="verification", argv=[], wait_for_event=True)
         engine = self.harness({"role": "assistant", "content": "", "tool_calls": [spawn]},
@@ -3983,10 +4041,10 @@ class RuntimeTest(unittest.TestCase):
         root = engine.agents["/"]
         parse_calls = engine.parse_calls
 
-        def during_parse(reply):
+        def during_parse(reply, directory):
             if reply["content"] == "Stale checkpoint.":
                 engine.user_input("/", "There is another requirement.", track_task=True)
-            return parse_calls(reply)
+            return parse_calls(reply, directory)
 
         with patch.object(engine, "parse_calls", side_effect=during_parse):
             engine.user_input("/", "Check the original input.", track_task=True)
