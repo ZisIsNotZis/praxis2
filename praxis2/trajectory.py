@@ -6,6 +6,7 @@ from collections import deque
 from datetime import datetime, timezone
 from itertools import islice
 import json
+from os import SEEK_END
 
 
 TURN_BOUNDARIES = frozenset({"usage", "error", "tools_started"})
@@ -65,22 +66,27 @@ class Trajectory:
                     yield json.loads(line)
         yield from hot[max(0, start - hot_start):max(0, end - hot_start)]
 
-    def remember(self, offset, entry, size):
+    def remember(self, offset, entry, size, *, cache=True):
         # Event times can arrive out of order. A running maximum lets history skip only impossible pages.
+        index = len(self.offsets)
         when = datetime.fromisoformat(entry["time"]).timestamp()
         latest = max(self.latest_through_page[-1], when) if self.latest_through_page else when
-        if len(self) % self.PAGE_SIZE:
+        if index % self.PAGE_SIZE:
             self.latest_through_page[-1] = latest
         else:
             self.latest_through_page.append(latest)
         if entry["role"] == "compact":
-            self.compact_index = len(self)
+            self.compact_index = index
         start, hot = self.hot
+        if not cache:
+            self.hot = (index + 1, hot)
+            self.offsets.append(offset)
+            return
         hot.append(entry)
         self.hot_sizes.append(size)
         self.hot_bytes += size
         self.offsets.append(offset)
-        keep_from = min(self.compact_index, len(self) - self.PAGE_SIZE)
+        keep_from = min(self.compact_index, index + 1 - self.PAGE_SIZE)
         trim = keep_from - start if keep_from - start >= self.PAGE_SIZE else 0
         trim = max(trim, len(hot) - self.HOT_ROWS, 0)
         for _ in range(trim):
@@ -95,6 +101,10 @@ class Trajectory:
         if not self.path.exists():
             return
         with self.path.open("r+b", buffering=1024 * 1024) as stream:
+            # An earlier row cannot fit in the final byte-bounded suffix. Replay it
+            # into the recovery and history indexes without growing a temporary cache.
+            cache_from = stream.seek(0, SEEK_END) - self.HOT_BYTES
+            stream.seek(0)
             offset = 0
             while chunk := stream.readline():
                 start = offset
@@ -110,7 +120,7 @@ class Trajectory:
                     self.path.with_name(f"interrupted-tail-{stamp}.txt").write_bytes(chunk)
                     stream.truncate(start)
                     return
-                self.remember(start, entry, len(chunk))
+                self.remember(start, entry, len(chunk), cache=start >= cache_from)
                 yield entry
                 if not chunk.endswith(b"\n"):
                     stream.write(b"\n")
