@@ -291,8 +291,22 @@ class Processes:
                 raise ToolError("Process resources accepts only reason.")
             memory = psutil.virtual_memory()
             cpu = psutil.cpu_percent(interval=.1)
+            temporary = None
+            with suppress(OSError):
+                temporary = Path(tempfile.gettempdir())
+            volumes = [("workspace", agent.directory), ("temp directory", temporary)]
+            default_temp = Path("/tmp")
+            if os.name != "nt" and default_temp != temporary and default_temp.is_dir():
+                volumes.append(("/tmp", default_temp))
+            space = []
+            for label, directory in volumes:
+                available = "unavailable"
+                if directory is not None:
+                    with suppress(OSError):
+                        available = f"{shutil.disk_usage(directory).free / 2**30:.2f} GiB"
+                space.append(f"{label} {available}")
             return (f"Host resources: {memory.available / 2**30:.1f} / {memory.total / 2**30:.1f} GiB RAM available. "
-                    f"CPU {cpu:.0f}% over 100 ms.")
+                    f"CPU {cpu:.0f}% over 100 ms. Disk free: {', '.join(space)}.")
         if name is not None or action not in {"status", "spawn"}:
             if not isinstance(name, str) or not name.strip() or len(name) > 160 or "\n" in name or "\r" in name:
                 raise ToolError("Provide a short process name.")

@@ -3658,14 +3658,21 @@ class RuntimeTest(unittest.TestCase):
         ]}, {"role": "assistant", "content": "Capacity checked."})
         root = engine.agents["/"]
         ram = MagicMock(available=7 * 2**30, total=32 * 2**30)
+        temporary = root.directory / "separate-temp"
+        free = {root.directory: 2**30, temporary: 3 * 2**30, Path("/tmp"): 0}
         with patch("praxis2.processes.psutil.virtual_memory", return_value=ram), \
-                patch("praxis2.processes.psutil.cpu_percent", return_value=37) as cpu:
+                patch("praxis2.processes.psutil.cpu_percent", return_value=37) as cpu, \
+                patch("praxis2.processes.tempfile.gettempdir", return_value=str(temporary)), \
+                patch("praxis2.processes.shutil.disk_usage", side_effect=lambda p: MagicMock(free=free[p])):
             engine.user_input(root.path, "Check capacity and current work.")
             self.assertTrue(engine.wait_for_idle(5)["idle"])
         cpu.assert_called_once_with(interval=.1)
         results = {r["tool_call_id"]: r["content"] for r in root.rows if r["role"] == "tool"}
         self.assertIn("7.0 / 32.0 GiB RAM available", results["host"])
         self.assertIn("CPU 37% over 100 ms", results["host"])
+        self.assertIn("Disk free: workspace 1.00 GiB, temp directory 3.00 GiB", results["host"])
+        if os.name != "nt" and Path("/tmp").is_dir():
+            self.assertIn("/tmp 0.00 GiB", results["host"])
         self.assertEqual(results["processes"], "No managed processes.")
         self.assertEqual(results["children"], "No direct child Agents.")
         self.assertFalse(any(r.get("kind") == "tools_started" for r in root.rows))
