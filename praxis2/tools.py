@@ -1472,7 +1472,8 @@ def declare_function(function):
              "parameters": schema("object", properties=props, required=required, additionalProperties=False)}}
 
 
-def check_tool_arguments(name, args, properties, handler):
+def check_tool_arguments(name, args, parameters, handler):
+    properties = parameters["properties"]
     for key, value in args.items():
         if properties.get(key, {}).get("type") == "boolean" and type(value) is not bool:
             raise ToolError(f'{name} field "{key}" must be boolean (true or false).')
@@ -1495,6 +1496,10 @@ def check_tool_arguments(name, args, properties, handler):
             detail = f' {option["description"]}' if "description" in option else ""
             raise ToolError(f'Unknown {name} field "{field}". Use "{match[0]}"{shape}.{detail}')
         raise ToolError(f'Unknown {name} field "{field}". Choose from: {", ".join(properties)}.')
+    missing = [f'"{field}"' for field in parameters["required"] if field not in args]
+    if missing:
+        fields = "field" if len(missing) == 1 else "fields"
+        raise ToolError(f'Missing required {name} {fields} {", ".join(missing)}.')
 
 
 TOOL_FUNCTIONS = (

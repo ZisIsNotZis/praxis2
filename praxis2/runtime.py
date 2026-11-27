@@ -34,7 +34,7 @@ from .work import COMMANDS, DIRECTORY_CHECK_S, RELEASE, Work, display_time, task
 LOG = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parent.parent
 MODEL_FIELDS = {"role", "content", "tool_calls", "tool_call_id", "reasoning_content"}
-METHODS = {spec["function"]["name"]: spec["function"]["parameters"]["properties"] for spec in SPECS}
+METHODS = {spec["function"]["name"]: spec["function"]["parameters"] for spec in SPECS}
 INSPECTION_METHODS = {"tree", "read", "grep", "history", "skill", "git"}
 INSPECTION_SPECS = [tool for tool in SPECS if tool["function"]["name"] in INSPECTION_METHODS]
 READ_ONLY_METHODS = INSPECTION_METHODS | {"git_status", "git_diff", "git_show", "git_blame"}
@@ -2139,6 +2139,12 @@ class Harness:
             args["text"] = args.pop("content")
         if name == "message" and set(args) != {"content"}:
             raise ToolError("Provide nonempty message content of at most 8,000 characters.")
+        if name == "tasks" and "tasks" not in args:
+            raise ToolError("Supply tasks as a list, empty for direct child status. "
+                            "To save memory alone, use compact.")
+        if name == "feedback":
+            args.setdefault("name", None)
+            args.setdefault("content", None)
         handler = getattr(workspace, name)
         check_tool_arguments(name, args, METHODS[name], handler)
         if name == "skill":
@@ -2151,13 +2157,6 @@ class Harness:
             return ToolResult(response, loaded_skill=args["name"])
         if name == "process":
             args["call_id"] = call_id
-        elif name == "tasks":
-            if "tasks" not in args:
-                raise ToolError("Supply tasks as a list, empty for direct child status. "
-                                "To save memory alone, use compact.")
-        elif name == "feedback":
-            args.setdefault("name", None)
-            args.setdefault("content", None)
         if name in REASONED_TOOLS:
             args["reason"] = reason
         return handler(**args)

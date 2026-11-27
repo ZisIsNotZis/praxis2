@@ -2805,6 +2805,29 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual((root.directory / "nested" / "file.txt").read_bytes(), b"source")
         self.assertEqual(repeat.read_bytes(), b"repeat\nrepeat\ndone\n")
 
+    def test_missing_tool_fields_name_the_fields_before_a_corrected_retry(self):
+        replacements = [{"pattern": "before", "replacement": "after", "literal": True}]
+        engine = self.harness(
+            {"role": "assistant", "content": "", "tool_calls": [
+                call("missing-file", "edit", replacements=replacements),
+                call("missing-both", "edit"),
+            ]},
+            {"role": "assistant", "content": "", "tool_calls": [
+                call("retry", "edit", file="example.txt", replacements=replacements),
+            ]},
+            {"role": "assistant", "content": "Edited."},
+        )
+        root = engine.agents["/"]
+        path = root.directory / "example.txt"
+        path.write_text("before\n", encoding="utf-8")
+        engine.user_input(root.path, "Change before to after.")
+        self.assertTrue(engine.wait_for_idle(5)["idle"])
+        receipts = {r["tool_call_id"]: r["content"] for r in root.rows if r["role"] == "tool"}
+        self.assertEqual(receipts["missing-file"], 'error: Missing required edit field "file".')
+        self.assertEqual(receipts["missing-both"], 'error: Missing required edit fields "file", "replacements".')
+        self.assertEqual(path.read_text(encoding="utf-8"), "after\n")
+        self.assertFalse(root.paused)
+
     def test_write_content_alias_uses_normal_overwrite_checks(self):
         engine = self.harness({"role": "assistant", "content": "", "tool_calls": [
             call("create", "write", file="example.txt", content="original\n"),
