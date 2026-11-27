@@ -3731,6 +3731,12 @@ class RuntimeTest(unittest.TestCase):
             with self.assertRaisesRegex(ToolError, 'Unknown process field "chars"'):
                 engine.invoke(root, tools, "status-limit", "process",
                               {"action": "status", "output_chars": 60, "chars": 0})
+            with self.assertRaisesRegex(ToolError, "provide spawn options as separate fields"):
+                engine.invoke(root, tools, "misplaced-options", "process", {
+                    "argv": argv,
+                    "name": 'unit"," , "output_chars": 2000, "path": "child", "wait_for_event": true}',
+                })
+            self.assertFalse(engine.processes.running)
             engine.invoke(root, tools, "quiet", "process",
                           {"name": "quiet", "argv": argv, "output_chars": 0, "chars": "unused"})
             engine.invoke(root, tools, "excerpt", "process",

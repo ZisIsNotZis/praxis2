@@ -297,6 +297,8 @@ class Processes:
             if not isinstance(name, str) or not name.strip() or len(name) > 160 or "\n" in name or "\r" in name:
                 raise ToolError("Provide a short process name.")
             name = name.strip()
+        if action == "spawn" and name and re.search(r'"\s*,\s*"[a-z_][a-z_0-9]*"\s*:', name):
+            raise ToolError("Use a short process name and provide spawn options as separate fields.")
         with self.engine.changed:
             record = self.named(agent, name) if name is not None else None
             if action == "status":
