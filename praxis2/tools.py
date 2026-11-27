@@ -608,7 +608,7 @@ class WorkspaceTools:
         Relative globs start in your directory, or in path when it names another workspace directory.
         For one named file, set path to the file. This also works for a readable process log.
         Optional globs filter only its basename. Use read for process logs with mixed encodings.
-        For a directory, provide globs.
+        A directory path searches visible files recursively. Add globs to narrow it.
         Result paths stay relative to your directory.
         Escape a dot to match it literally. Use (?s) to let dot match newlines. Limit bounds output lines.
         By default return matching lines only. Request context_before or context_after if useful.
@@ -633,7 +633,9 @@ class WorkspaceTools:
         elif not stat.S_ISDIR(mode):
             raise ToolError(f"Grep requires a regular file or directory: {path or '.'}")
         elif not globs:
-            raise ToolError('Use globs to select files in a directory, or set path to a single file.')
+            if not path:
+                raise ToolError("Set path to a directory or file, or supply file globs.")
+            globs = ["**/*"]
         scopes = {}
         missing = []
         for glob in globs:
@@ -718,7 +720,7 @@ class WorkspaceTools:
             if limit and line_count > limit:
                 break
         text = "".join(output).strip() or "(no matches)"
-        hint = "Narrow globs or read the indicated matching file."
+        hint = "Narrow the directory or globs, or read the indicated matching file."
         if limit:
             lines = text.splitlines(keepends=True)
             if len(lines) > limit:
@@ -726,7 +728,7 @@ class WorkspaceTools:
         if "[... omitted end of long line]" in text and max_columns < 2000:
             text += "\n[For longer lines, narrow globs and set max_columns up to 2000.]"
         if len(paths) > max_files:
-            text += f"\n[searched at most {max_files} files; more files matched the globs. Narrow globs.]"
+            text += f"\n[searched at most {max_files} files. Narrow the directory or globs.]"
         notice = f"[Skipped missing paths: {', '.join(missing)}]\n" if missing else ""
         return notice + limit_text(text, 0, hint=hint)
 

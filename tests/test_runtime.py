@@ -5864,8 +5864,17 @@ sys.exit(7)
             engine.invoke(root, tools, "typo-only", "grep", {**file_search, "globos": ["api.py"]})
         with self.assertRaisesRegex(ToolError, 'Unknown grep field "glob_reason"'):
             engine.invoke(root, tools, "different-field", "grep", {**search, "glob_reason": None})
-        with self.assertRaisesRegex(ToolError, "Use globs to select files in a directory"):
-            engine.invoke(root, tools, "no-selection", "grep", {"path": "src", "pattern": "needle"})
+        nested = source / "detail" / "extra.py"
+        nested.parent.mkdir()
+        nested.write_text("needle nested\n", encoding="utf-8")
+        unrestricted = {"path": "src", "pattern": "needle"}
+        directory_matches = engine.invoke(root, tools, "directory-search", "grep", unrestricted)
+        self.assertEqual(directory_matches, "src/api.py:1:needle here\nsrc/detail/extra.py:1:needle nested")
+        self.assertEqual(engine.invoke(root, tools, "directory-search-with-empty-globs", "grep",
+                                       {**unrestricted, "globs": []}), directory_matches)
+        self.assertEqual(tools.grep("needle", ["**/*"], path="src"), directory_matches)
+        with self.assertRaisesRegex(ToolError, "path|globs"):
+            engine.invoke(root, tools, "no-selection", "grep", {"pattern": "needle"})
         with self.assertRaisesRegex(ToolError, r"Grep path does not exist: src/missing\.py\. Use tree"):
             engine.invoke(root, tools, "missing-file", "grep", {**file_search, "path": "src/missing.py"})
         self.assertEqual(tools.grep("needle", ["*.rs"], path="src/api.py"), "(no matching files)")
@@ -5905,6 +5914,9 @@ sys.exit(7)
         self.assertNotIn("include_hidden=true", filtered)
         unfiltered = tools.grep("question", globs, include_ignored=True, include_hidden=True)
         self.assertEqual(unfiltered, "sessions/earlier/asked.md:1:The actual question.")
+        directory_search = {"path": "sessions", "include_hidden": True}
+        self.assertEqual(tools.grep("question", **directory_search), filtered)
+        self.assertEqual(tools.grep("question", include_ignored=True, **directory_search), unfiltered)
         self.assertIn("The actual question.", tools.read(path.relative_to(root.directory).as_posix()))
 
     def test_grep_sees_delegated_files_but_mutation_globs_still_prune_them(self):
