@@ -1263,9 +1263,10 @@ class WorkspaceTools:
     def process(self, name: str | None = None, argv: list[str] | None = None, path: str | None = None,
                 action: ProcessAction | None = None,
                 *, call_id, reason: BriefReason = "",
-                wait_for_event: Annotated[bool, {"description": "If your next step needs the result, set this on the "
-                                                  "initial spawn. It yields after the successful batch. On status, use "
-                                                  "it to wait on an existing process. Leave false for independent work."}] = False,
+                wait_for_event: Annotated[bool, {"description": "Yield after this batch when you need a finite "
+                                                  "command's exit result. For a server or preview, leave false and "
+                                                  "run a separate bounded readiness check. On status, wait for an "
+                                                  "existing command's exit."}] = False,
                 **options: Unpack[ProcessOptions]):
         """Run or manage a named process. Use file and Git tools for those operations.
         Respect ownership for writes made by the program. If a path belongs to another Agent,
@@ -1282,10 +1283,9 @@ class WorkspaceTools:
         At spawn, use report_interval_s=0 for previews whose logs only show routine access, and soft_timeout_s=0
         if a reminder would be unnecessary. Use action="report" with report_interval_s to change periodic updates
         on a running process. Its logs and exit notification are still available.
-        Periodic output uses the normal wake delay even with wait_for_event. For urgent readiness,
-        use a short managed check that exits when ready and wait for its exit receipt.
-        For finite checks that depend on browsers or other external processes, have the program enforce
-        a deadline, report its last completed step on failure, and clean up its own children.
+        Periodic output uses the normal wake delay even with wait_for_event. A readiness check should
+        exit when the service responds or its deadline expires. For checks that start browsers or other
+        external processes, report the last completed step on failure and clean up the children.
         For programs that produce a report or verbose diagnostics, print the decisive result and its path.
         Successful exits default to a short log excerpt. Set output_chars on spawn for a specific excerpt size.
         Use output_chars=0 if you only need the exit code and log path.
