@@ -3726,8 +3726,15 @@ class RuntimeTest(unittest.TestCase):
             engine.draining = True
             with self.assertRaisesRegex(ToolError, "output_chars"):
                 tools.process("invalid", argv=argv, call_id="bad", output_chars=-1)
-            tools.process("quiet", argv=argv, call_id="quiet", output_chars=0)
-            tools.process("excerpt", argv=argv, call_id="excerpt", output_chars=60)
+            with self.assertRaisesRegex(ToolError, 'Unknown process field "chars"'):
+                engine.invoke(root, tools, "unknown-limit", "process", {"argv": argv, "chars": 60})
+            with self.assertRaisesRegex(ToolError, 'Unknown process field "chars"'):
+                engine.invoke(root, tools, "status-limit", "process",
+                              {"action": "status", "output_chars": 60, "chars": 0})
+            engine.invoke(root, tools, "quiet", "process",
+                          {"name": "quiet", "argv": argv, "output_chars": 0, "chars": "unused"})
+            engine.invoke(root, tools, "excerpt", "process",
+                          {"name": "excerpt", "argv": argv, "output_chars": 60, "chars": 0})
             records = {record["name"]: record for record in engine.processes.running.values()}
             journal = json.loads((root.log_file.parent / "processes.json").read_text(encoding="utf-8"))
             self.assertEqual({record["name"]: record["output_chars"] for record in journal},

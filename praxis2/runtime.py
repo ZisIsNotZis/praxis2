@@ -2092,6 +2092,11 @@ class Harness:
                     raise ToolError("Supply the search paths once, using globs.")
                 glob = args.pop("glob")
                 args["globs"] = [glob] if isinstance(glob, str) else glob
+        if (name == "process" and "chars" in args and type(args.get("output_chars")) is int
+                and default_process_action(args.get("action"), args.get("argv")) == "spawn"):
+            # Some provider transcripts send an extra chars field alongside the documented
+            # output limit. It does not select the command or change the stored log.
+            args.pop("chars")
         if name == "write" and "content" in args:
             if "text" in args:
                 raise ToolError("Supply whole-file text once, using text.")
