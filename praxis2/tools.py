@@ -1319,7 +1319,9 @@ class WorkspaceTools:
         Read the log when the exit receipt omits a detail you need.
         A first log read returns its current contents, even if empty. Two consecutive turns that only read
         the same unchanged live log yield until an event. Use wait_for_event to wait explicitly.
-        Interrupt requests graceful cancellation. Kill forces it. Handoff takes a direct parent (default)
+        Interrupt requests graceful cancellation. Kill forces it. After a signal exit, the Linux
+        supervisor's exit receipt confirms descendant cleanup when available.
+        Handoff takes a direct parent (default)
         or engaged child path. The name gets the source path as seen by the recipient and a suffix on collision.
         Use the name returned by handoff.
         """

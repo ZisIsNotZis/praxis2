@@ -39,18 +39,19 @@ def launch(argv, *, cwd, stdin, output, stream, env):
                      "reaps_descendants": startup["reaps_descendants"]}
 
 
-def read_code(record):
+def read_result(record):
     if "exit_receipt" not in record:
-        return None
+        return None, None
     try:
         data = json.loads(Path(record["exit_receipt"]).read_bytes())
     except (OSError, ValueError):
-        return None
+        return None, None
     token = record.get("exit_token")
     if (isinstance(token, str) and isinstance(data, dict) and data.get("token") == token
             and data.get("pid") == record["pid"] and type(data.get("code")) is int):
-        return data["code"]
-    return None
+        reaped = data.get("descendants_reaped")
+        return data["code"], reaped if type(reaped) is bool else None
+    return None, None
 
 
 def adopt_descendants():
@@ -75,7 +76,7 @@ def reap_descendants(children):
             while os.waitpid(-1, os.WNOHANG)[0]:
                 pass
         except ChildProcessError:
-            return
+            return True
         now = monotonic()
         # Only signal our own children. Until we reap them their PIDs cannot be reused.
         remaining = {int(pid) for pid in children.read_text().split()}
@@ -88,7 +89,7 @@ def reap_descendants(children):
         terminated = remaining
         if now >= kill_until:
             print("Praxis2 could not reap all command descendants before the exit deadline.", file=sys.stderr)
-            return
+            return False
         sleep(.02)
 
 
@@ -128,16 +129,22 @@ def supervise(startup_fd, receipt, token, argv):
             signal.signal(STOP_TREE, stop_worker)
         json.dump({"reaps_descendants": children is not None}, startup)
     code = wait_for_worker(worker) if children is not None else worker.wait()
+    result = {"token": token, "pid": os.getpid(), "code": code}
     if children is not None:
         try:
-            reap_descendants(children)
+            reaped = reap_descendants(children)
         except OSError as error:
             print(f"Praxis2 could not finish cleaning up command descendants: {error}", file=sys.stderr)
+            reaped = False
+        # A signal exit is where the caller needs confirmation before attempting cleanup.
+        # Retain failures even on ordinary exits, including when the log preview is empty.
+        if code < 0 or not reaped:
+            result["descendants_reaped"] = reaped
     target = NamedTemporaryFile(mode="w", encoding="utf-8", dir=Path(receipt).parent,
                                 prefix=".process-exit-", delete=False)
     try:
         with target:
-            json.dump({"token": token, "pid": os.getpid(), "code": code}, target)
+            json.dump(result, target)
             target.flush()
             os.fsync(target.fileno())
         os.replace(target.name, receipt)

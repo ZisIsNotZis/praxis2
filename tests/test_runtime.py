@@ -4454,6 +4454,11 @@ sys.exit(7)
                     result = next(r for r in root.rows if r.get("process_exit_name") == name)
                     self.assertIn(f"exited with code {code}", result["content"])
                     self.assertFalse(child and child.is_running(), "the exit result must follow descendant cleanup")
+                    cleanup = "The supervisor confirmed the command's descendants exited."
+                    if name == "forced":
+                        self.assertIn(cleanup, result["content"])
+                    else:
+                        self.assertNotIn(cleanup, result["content"])
                 finally:
                     if child and child.is_running():
                         try:
