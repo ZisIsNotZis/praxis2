@@ -402,6 +402,11 @@ class Harness:
                                "Adopt the current memory offline before opening this directory.")
         internal.mkdir(parents=True, exist_ok=True)
         try:
+            with (internal / ".gitignore").open("x", encoding="utf-8") as ignore:
+                ignore.write("# Local Praxis2 state\n*\n")
+        except FileExistsError:
+            pass
+        try:
             self.locks[directory] = acquire_lock(internal / "harness.lock")
         except RuntimeError:
             raise RuntimeError(f"Praxis2 already has this directory open: {directory}") from None

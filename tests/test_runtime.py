@@ -6530,6 +6530,13 @@ class RuntimeTest(unittest.TestCase):
         engine.close()
         self.assertEqual(self.harness(hold=True).agents["/"].activity.diagnostics(), summary)
 
+    def test_harness_state_is_ignored_by_git_without_project_configuration(self):
+        root = Path(self.folder.name)
+        subprocess.run(["git", "init", "-q", str(root)], check=True)
+        self.harness(hold=True)
+        subprocess.run(["git", "check-ignore", "-q", ".praxis2/harness.lock"], cwd=root, check=True)
+        subprocess.run(["git", "check-ignore", "-q", ".praxis2/.gitignore"], cwd=root, check=True)
+
     def test_watch_returns_capacity_and_delivery_changes_but_ignores_normal_turns(self):
         engine = self.harness(hold=True)
         root = engine.agents["/"]
