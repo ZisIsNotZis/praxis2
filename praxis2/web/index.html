@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -18,35 +18,35 @@
     <aside aria-label="Agent">
       <div id="cards" class="cards"></div>
     </aside>
-    <div id="sidebar-divider" role="separator" aria-label="调整侧栏宽度"
+    <div id="sidebar-divider" role="separator" aria-label="Resize sidebar"
          aria-orientation="vertical" tabindex="0"></div>
-    <section class="conversation" aria-label="轨迹与输入">
+    <section class="conversation" aria-label="Conversation and input">
       <header class="conversation-bar">
         <span id="conversation-name"></span>
-        <span id="scheduling-hold" hidden>生成暂缓</span>
+        <span id="scheduling-hold" hidden>Scheduling held</span>
         <div class="instruction">
           <button type="button" aria-controls="system-prompt">Sys</button>
           <pre id="system-prompt" class="instruction-preview" tabindex="0" aria-label="System prompt"></pre>
         </div>
         <div class="instruction">
           <button type="button" aria-controls="tool-list">Tools</button>
-          <pre id="tool-list" class="instruction-preview" tabindex="0" aria-label="工具列表"></pre>
+          <pre id="tool-list" class="instruction-preview" tabindex="0" aria-label="Tools"></pre>
         </div>
         <details id="feedback-panel" class="feedback-panel">
-          <summary>反馈</summary>
+          <summary>Feedback</summary>
           <div id="feedback-list"></div>
         </details>
         <details id="review-panel" class="feedback-panel" hidden>
-          <summary>待你体验</summary>
+          <summary>Ready for review</summary>
           <div id="review-request"></div>
         </details>
         <time id="conversation-clock"></time>
         <span id="account-balance" hidden></span>
       </header>
-      <div id="logs" class="logs" tabindex="0" aria-label="轨迹"></div>
-      <button id="latest" class="latest" type="button" hidden>↓ 最新</button>
+      <div id="logs" class="logs" tabindex="0" aria-label="Trajectory"></div>
+      <button id="latest" class="latest" type="button" hidden>↓ Latest</button>
       <form id="composer">
-        <textarea id="input" rows="1" aria-label="消息" placeholder="Enter 发送 · Ctrl + Enter 换行" required></textarea>
+        <textarea id="input" rows="1" aria-label="Message" placeholder="Enter to send · Ctrl+Enter for newline" required></textarea>
         <div id="send-status" class="send-status" role="status" hidden></div>
       </form>
     </section>

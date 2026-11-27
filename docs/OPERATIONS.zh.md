@@ -54,7 +54,7 @@ PRAXIS2_MODEL_BASE_URL=https://example.net/v1 PRAXIS2_MODEL_ID=MODEL \
 
 后台直连 ChatGPT 不可达时，可用 `PRAXIS2_CHATGPT_HTTPS_PROXY` 指定现有且已获授权的回环 HTTP(S) 代理。它用于 ChatGPT 的令牌交换和 Responses 请求，其他供应商仍沿用自己的网络配置。Vibe 曾在直连遇到网络不可达，用该选项从同一宿主通过了最小订阅请求。
 
-订阅余量缺测时标为未知。单独运行 `serve --provider chatgpt` 时，工作台也从同一额度来源读取 ChatGPT 周窗口。此模式的额度显示不会改变手动选用 ChatGPT 的调度行为。有授权的采集器可原子更新 `PRAXIS2_QUOTA_FILE` 指向的 JSON，默认与路由状态同目录的 `quota.json`。键为 `routes` 返回的线路标签，值为该账号本次观测的所有窗口。每个窗口给出 `scope: "subscription"`、`used_percent`、Unix 秒 `observed_at` 和可选的 Unix 秒 `reset_at`。用 `name` 标记 `5-hour`、`weekly` 或 `monthly`，工作台会分窗口显示。同一账号的具名快照中，窗口名必须受支持且唯一，每条订阅读数都要有名称。采集读数与推理回执按窗口合并：某个窗口已有更新的读数时保留它，同时接收同一份采集快照里的其他窗口。读数写入路由状态，重启后按原观察时间和重置时间判断是否仍可用。API 请求速率计数另记在用量回执。设 `PRAXIS2_AUTO_REQUIRE_QUOTA=1` 时，自动模式只有拿到有效订阅数据才使用相应云线路。只要求 ChatGPT 严格预留时，用 `PRAXIS2_CHATGPT_REQUIRE_QUOTA=1`。ChatGPT 额度缺测或过期时，自动模式可继续使用合格的火山线路。ChatGPT 默认要求有效的周读数来执行 15% 预留。只有明确接受缺测时自动消耗 ChatGPT 额度，才设 `PRAXIS2_CHATGPT_REQUIRE_QUOTA=0`，且保持全局严格开关关闭。
+订阅余量缺测时标为未知。单独运行 `serve --provider chatgpt` 时，工作台也从同一额度来源读取 ChatGPT 周窗口。此模式的额度显示不会改变手动选用 ChatGPT 的调度行为。有授权的采集器可原子更新 `PRAXIS2_QUOTA_FILE` 指向的 JSON，默认与路由状态同目录的 `quota.json`。键为 `routes` 返回的线路标签，值为该账号本次观测的所有窗口。每个窗口给出 `scope: "subscription"`、`used_percent`、Unix 秒 `observed_at` 和可选的 Unix 秒 `reset_at`。用 `name` 标记 `5-hour`、`weekly` 或 `monthly`，工作台会分窗口显示。同一账号的具名快照中，窗口名必须受支持且唯一，每条订阅读数都要有名称。采集读数与推理回执按窗口合并：某个窗口已有更新的读数时保留它，同时接收同一份采集快照里的其他窗口。读数写入路由状态，重启后按原观察时间和重置时间判断是否仍可用。API 请求速率计数另记在用量回执。设 `PRAXIS2_AUTO_REQUIRE_QUOTA=1` 时，自动模式只有拿到有效订阅数据才使用相应云线路。只要求 ChatGPT 严格预留时，用 `PRAXIS2_CHATGPT_REQUIRE_QUOTA=1`。默认可在 ChatGPT 周读数未知时发出请求，依赖 OpenAI 的应用上限。共享池的 15% 预留只在已知周余量时执行，应用上限约束单个应用的用量。
 
 所有候选线路都在等待时，项目至多等一分钟就重新检查共享路由状态和已配置的本地额度文件。其他项目报告的线路恢复或新额度可以提前解除等待，服务端冷却仍按原定时间执行。连续的同一无请求等待只保留首条恢复记录，后续检查时间走内存调度。重查先读共享线路状态和额度文件，线路仍冷却时跳过模型输入构建，线路可用后再从最新轨迹重建。真实请求的失败尝试及收到的新输入仍写入轨迹。 隔离实例实测等待计时跨过一次检查而轨迹仍只有一条等待记录。正常停止并重启后加入回环线路，原输入在唯一一次 HTTP 推理请求中出现一次，成功回复和用量各自入轨迹。
 
@@ -66,7 +66,7 @@ PRAXIS2_MODEL_BASE_URL=https://example.net/v1 PRAXIS2_MODEL_ID=MODEL \
 
 本机的三个火山账号通过 `scripts/arkcli-account.sh PI_ENTRY auth login` 各自完成登录。该入口用 `bwrap` 把独立状态目录挂到 Ark CLI 的配置路径，保留默认登录。本机的 `praxis2-ark-quota.timer` 每 90 秒调用 `python -m praxis2.ark_quota_refresh`，按私有绑定核对快照账号 ID 后更新 `quota.json`。运行中的 Praxis2 在下一次读取时接收新快照，无需重启。绑定与登录状态保存在本机私有目录。若某账号需要重新授权，只重登对应入口。
 
-DeepSeek 余额读取优先使用显式 API Key 或显式凭证文件。两者都未设置时依次查旧的本地凭证文件和 Pi 的 `deepseek` 条目。自动模式只查询余额，官方 DeepSeek 推理仍需手动选择。
+DeepSeek 余额读取优先使用显式 API Key 或显式凭证文件。两者都未设置时依次查旧的本地凭证文件和 Pi 的 `deepseek` 条目。自动模式仅在订阅和可选本地线路均不可用时使用官方 DeepSeek 推理，可手动固定其他线路。
 
 2026-11-25 20:10:33 至 20:30（UTC+8），Vibe 根目录与一级项目轨迹的抽样中，224 条等待回执的最长间隔约 30 秒。等待回执可以只反映本地重新选路，实际线路请求单看该回执的尝试列表。同期 343 条 ChatGPT 成功用量回执中，336 条请求使用了至少一项历史原生重放，其余 7 条没有可计入的历史重放项。样本未记录重放降级。成功请求的输入中位数为 68,410 token，输入总计 22,653,334 token，其中 7,315,584 token 命中缓存（约 32.3%）。请求耗时中位数约 14.6 秒。此处的 token 统计用于比较上下文成本，订阅余量以额度窗口读数为准。
 
@@ -94,7 +94,7 @@ python -m praxis2 --port 8787 stop --root /path/to/workspace --drain-seconds 60
 
 编辑运行指令后，用 `python -m praxis2 --port 8787 reload-instructions --root /path/to/workspace --drain-seconds 30` 在轮次边界重读。它只更新已登记的指令来源，包括新建或移除的 `.agents/AGENTS.md`，保留进程、任务和轨迹。读取失败时保留上一份完整快照。Python 代码和启动配置仍通过正常排空重启加载。
 
-只推进本批项目时，启动时重复传入 `--project PROJECT`。这些目录及其下级可获得模型轮次，父目录及其他目录的现有任务继续保留。省略该参数运行整个工作区。状态接口的 `scheduling_projects` 列出限制的目录。不指定路径时，`wait` 的空闲判断以该范围为准。只等一个项目交付时，用 `wait --path PROJECT --seconds 45` 等该目录及下级；命令返回空闲状态和数量，不含其他项目的轨迹。 用 `stats --scheduled` 查看该范围内各目录的累计用量，包含这些目录之前的轮次。比较批次起止消耗时，只在两次回执的 `paths` 一致时取差值。换组后即使项目数一样，也应重新取基线。 换入下一项目时，用 `set-projects --root ROOT --project FIRST --project SECOND --drain-seconds 30` 传入新范围的所有项目。只等待即将移出范围的在途轮次。保留范围内的项目继续运行，移出的任务保留，无需重启。默认下次启动时以当时传入的 `--project` 为准。长期运行的实例可在启动时添加 `--resume-project-scope`，此后 `set-projects` 成功时会将范围原子写入工作区的 `.praxis2/project-scope.json`。同样带此开关重启时，先恢复保存的范围，没有记录时才用启动参数。保存失败时保留当前范围，记录无法读取或目录缺失时停止启动，便于核对后重新指定范围。
+只推进本批项目时，启动时重复传入 `--project PROJECT`。这些目录及其下级可获得模型轮次，父目录及其他目录的现有任务继续保留。省略该参数运行整个工作区。状态接口的 `scheduling_projects` 列出限制的目录。不指定路径时，`wait` 的空闲判断以该范围为准。只等一个项目交付时，用 `wait --path PROJECT --seconds 45` 等该目录及下级；命令返回空闲状态和数量，不含其他项目的轨迹。若要等待下一次有意义的状态变化，使用 `watch`，默认观察当前调度范围的顶层项目和根目录；可用 `--path PROJECT` 指定一个目录。命令等待额度等待、恢复、交付或任务状态变化，HTTP 超时会沿用游标继续等待。返回的游标可用 `watch --cursor CURSOR` 继续读取，`GET /api/watch` 提供同一语义。 用 `stats --scheduled` 查看该范围内各目录的累计用量，包含这些目录之前的轮次。比较批次起止消耗时，只在两次回执的 `paths` 一致时取差值。换组后即使项目数一样，也应重新取基线。 换入下一项目时，用 `set-projects --root ROOT --project FIRST --project SECOND --drain-seconds 30` 传入新范围的所有项目。只等待即将移出范围的在途轮次。保留范围内的项目继续运行，移出的任务保留，无需重启。默认下次启动时以当时传入的 `--project` 为准。长期运行的实例可在启动时添加 `--resume-project-scope`，此后 `set-projects` 成功时会将范围原子写入工作区的 `.praxis2/project-scope.json`。同样带此开关重启时，先恢复保存的范围，没有记录时才用启动参数。保存失败时保留当前范围，记录无法读取或目录缺失时停止启动，便于核对后重新指定范围。
 
 用后台服务启动时，在该服务的进程环境里检查项目需要的解释器。交互终端的版本管理器可能只替该终端设置 PATH。复用现有工具链时，把解析后的稳定安装目录放进该服务自己的 PATH，再从受管进程验证版本。Vibe 实跑中，后台服务沿用默认 PATH 时，多项目重复遇到搜索工具缺少 ripgrep 的错误，项目进程也找不到 Node。服务改为显式 PATH 后，使用稳定的 Node 安装目录和用户目录里的 ripgrep、uv；检查服务自身的环境和工具回执，避免把交互终端的结果当成部署证据。
 

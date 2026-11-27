@@ -22,6 +22,7 @@ class Route:
     automatic: bool = True
     require_quota: bool = False
     quota_window_names: tuple[str, ...] = ()
+    tier: int = 0
 
     @property
     def account_key(self):
@@ -70,7 +71,7 @@ class Router:
                 if route.require_quota:
                     self._strict_accounts.add(account)
         self._ordered = sorted((route for route in self.routes.values() if route.automatic),
-                               key=lambda route: route.priority)
+                               key=lambda route: (route.tier, route.priority))
         if not all(isfinite(value) and value > 0 for value in
                    (quota_max_age, quota_recheck, backoff_start, backoff_cap)) or backoff_cap < backoff_start:
             raise ValueError("Routing timing values must be positive and the backoff cap must cover its start.")
@@ -173,7 +174,7 @@ class Router:
                 sticky = state["projects"].get(project)
                 candidates = self._ordered
                 if sticky in self.routes and self.routes[sticky].automatic:
-                    candidates = [self.routes[sticky], *(route for route in candidates if route.label != sticky)]
+                    candidates = sorted(candidates, key=lambda route: (route.tier, route.label != sticky))
             else:
                 candidates = [self.routes[manual]]
             wait = None
@@ -259,6 +260,7 @@ class Router:
                     "model": getattr(route.model, "model", None),
                     "reasoning_effort": getattr(route.model, "effort", None),
                     "priority": route.priority,
+                    "tier": route.tier,
                     "automatic": route.automatic,
                     "reserve": reserve,
                     "reserve_held": reserve_held,
@@ -311,7 +313,7 @@ class Router:
                 account["observed_at"] = observed_at
                 self._write(state)
 
-    def cooldown(self, label, retry_at=None):
+    def cooldown(self, label, retry_at=None, *, quota=False):
         """Hold the shared account, extending fallback delays between failures."""
         if retry_at is not None and not isfinite(retry_at):
             raise ValueError("Retry deadline must be finite.")
@@ -319,11 +321,15 @@ class Router:
         with self._locked_state() as state:
             account = state["accounts"].setdefault(account_key, {})
             now = self._clock()
-            previous_delay = account.get("backoff_delay", 0)
-            delay = min(self._backoff_cap, max(self._backoff_start, 2 * previous_delay))
-            next_retry = retry_at if retry_at is not None and retry_at > now else now + self._jitter(delay / 2, delay)
+            delay_key = "quota_backoff_delay" if quota else "backoff_delay"
+            start, cap = (3600, 14400) if quota else (self._backoff_start, self._backoff_cap)
+            previous_delay = account.get(delay_key, 0)
+            delay = min(cap, max(start, 2 * previous_delay))
+            fallback = delay if quota else self._jitter(delay / 2, delay)
+            next_retry = retry_at if retry_at is not None and retry_at > now else now + fallback
             account["retry_at"] = max(account.get("retry_at", now), next_retry)
-            account["backoff_delay"] = delay
+            if not quota or retry_at is None or retry_at <= now:
+                account[delay_key] = delay
             self._write(state)
             return account["retry_at"]
 
@@ -336,4 +342,5 @@ class Router:
             if account and 0 < account.get("retry_at", 0) <= now:
                 account.pop("retry_at", None)
                 account.pop("backoff_delay", None)
+                account.pop("quota_backoff_delay", None)
                 self._write(state)

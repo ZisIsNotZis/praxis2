@@ -6530,6 +6530,32 @@ class RuntimeTest(unittest.TestCase):
         engine.close()
         self.assertEqual(self.harness(hold=True).agents["/"].activity.diagnostics(), summary)
 
+    def test_watch_returns_capacity_and_delivery_changes_but_ignores_normal_turns(self):
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        cursor = engine.wait_for_changes(None, 0)["cursor"]
+        with engine.changed:
+            engine.append(root, [row("_meta", "", kind="usage", usage={"prompt_tokens": 5})])
+        self.assertFalse(engine.wait_for_changes(cursor, 0)["changed"])
+        with engine.changed:
+            engine.append(root, [row("_meta", "", kind="error", model_capacity_wait=True,
+                                     capacity_available_at=200)])
+        waiting = engine.wait_for_changes(cursor, 0)
+        self.assertEqual(waiting["projects"]["."]["available_at"], 200)
+        with engine.changed:
+            engine.append(root, [row("_meta", "", kind="error", model_capacity_wait=True,
+                                     capacity_available_at=200)])
+        self.assertFalse(engine.wait_for_changes(waiting["cursor"], 0)["changed"])
+        with engine.changed:
+            engine.append(root, [row("_meta", "", kind="usage", usage={"prompt_tokens": 5})])
+        resumed = engine.wait_for_changes(waiting["cursor"], 0)
+        self.assertIsNotNone(resumed["projects"]["."]["resumed_at_row"])
+        self.assertIsNone(resumed["projects"]["."]["waiting_since_row"])
+        with engine.changed:
+            engine.append(root, [row("user", "Delivered", kind="task_delivery")])
+        delivered = engine.wait_for_changes(resumed["cursor"], 0)
+        self.assertIsNotNone(delivered["projects"]["."]["delivery_row"])
+
     def test_workspace_stats_weight_cache_by_tokens_without_changing_default_scope(self):
         engine = self.harness(hold=True)
         child = Agent("/child", Path(self.folder.name) / "child", "/")

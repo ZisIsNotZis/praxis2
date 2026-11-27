@@ -74,7 +74,7 @@ def chatgpt_route(effort, *, automatic):
         raise ValueError("PRAXIS2_CHATGPT_RESERVE_PERCENT must be between 0 and 100.")
     return Route("ChatGPT", model, reserve=reserve, automatic=automatic,
                  quota_window_names=("weekly",),
-                 require_quota=automatic and (enabled("AUTO_REQUIRE_QUOTA") or enabled("CHATGPT_REQUIRE_QUOTA", "1")))
+                 require_quota=automatic and (enabled("AUTO_REQUIRE_QUOTA") or enabled("CHATGPT_REQUIRE_QUOTA")))
 
 
 def coding_plan_route(path, entry, number, effort, *, automatic):
@@ -90,7 +90,7 @@ def coding_plan_route(path, entry, number, effort, *, automatic):
         timeout=timeout,
     )
     model.provider = "volcengine"
-    return Route(f"Volcengine ({entry})", model, priority=number, account=entry, automatic=automatic,
+    return Route(f"Volcengine ({entry})", model, priority=number, account=entry, automatic=automatic, tier=1,
                  quota_window_names=("5-hour", "weekly", "monthly"),
                  require_quota=automatic and enabled("AUTO_REQUIRE_QUOTA"))
 
@@ -116,7 +116,7 @@ def local_route(effort, priority):
         raise ValueError("PRAXIS2_AUTO_LOCAL requires a loopback PRAXIS2_LOCAL_BASE_URL and PRAXIS2_LOCAL_MODEL_ID.")
     model = compatible_model(url, model_id, effort, allow_unauthenticated=True,
                              credential_supplier=lambda: setting("LOCAL_API_KEY", ""))
-    return Route("Local", model, priority=priority)
+    return Route("Local", model, priority=priority, tier=2)
 
 
 def provider_routes(provider="auto", *, pi_auth_entries=(), effort=None):
@@ -150,5 +150,5 @@ def provider_routes(provider="auto", *, pi_auth_entries=(), effort=None):
     if enabled("AUTO_LOCAL"):
         routes.append(local_route(effort, len(routes)))
     routes.append(Route("DeepSeek", Model(base_url="https://api.deepseek.com", effort=effort),
-                        priority=len(routes), automatic=False))
+                        priority=len(routes), tier=3))
     return tuple(routes)

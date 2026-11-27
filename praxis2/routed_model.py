@@ -15,11 +15,13 @@ LOG = logging.getLogger(__name__)
 
 
 class RoutesWaiting(ModelTransportError):
-    def __init__(self, retry_at, attempts, *, draining=False):
+    def __init__(self, retry_at, attempts, *, draining=False, available_at=None):
         message = ("The service is draining. This turn will resume when scheduling returns." if draining else
                    "All eligible model routes are waiting. Work will resume automatically.")
         super().__init__(message)
         self.retry_at = retry_at
+        self.available_at = available_at
+        self.draining = draining
         self.usage = {"route_attempts": attempts} if attempts else None
 
 
@@ -137,7 +139,8 @@ class RoutedModel:
     @staticmethod
     def waiting(selection, attempts):
         recheck_at = time.time() + 60
-        return RoutesWaiting(min(selection.retry_at or recheck_at, recheck_at), attempts)
+        return RoutesWaiting(min(selection.retry_at or recheck_at, recheck_at), attempts,
+                             available_at=selection.retry_at)
 
     def recheck_wait(self, project):
         """Refresh a pending route wait without preparing input or claiming a probe."""
@@ -180,7 +183,10 @@ class RoutedModel:
                             or (exc.retryable and (exc.status in {408, 429, 500, 502, 503, 504}
                                                    or exc.code in {"server_error", "subscription_sharing_usage_unavailable",
                                                                    "subscription_sharing_user_unavailable"})))):
-                        self.router.cooldown(route.label, time.time() + retry_after if retry_after is not None else None)
+                        self.router.cooldown(
+                            route.label, time.time() + retry_after if retry_after is not None else None,
+                            quota=isinstance(exc, InsufficientBalance),
+                        )
                         continue
                     exc.usage = {**(exc.usage or {}), "route": route.label, "route_attempts": attempts}
                     raise

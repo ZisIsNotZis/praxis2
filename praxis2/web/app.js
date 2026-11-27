@@ -31,7 +31,7 @@ async function api(path, data) {
     body: JSON.stringify(data),
   });
   const result = await response.json();
-  if (!response.ok) throw new Error(result.error || "请求失败");
+  if (!response.ok) throw new Error(result.error || "Request failed");
   return result;
 }
 
@@ -54,27 +54,27 @@ function cacheRate(usage) {
 
 function costTip(usage) {
   if (!usage) return "—";
-  const parts = { input_hit: "输入命中", input_miss: "输入未命中", output: "输出",
+  const parts = { input_hit: "Cached input", input_miss: "Uncached input", output: "Output",
     search: "Search", fetch: "Fetch" };
   const lines = Object.entries(parts).map(([part, label]) => {
     const share = usage.cost_nano
       ? ((usage.billing_nano[part] || 0) / usage.cost_nano * 100).toFixed(1) + "%" : "—";
     return label + " " + share;
   });
-  if (usage.priced !== usage.requests) lines.push("已计价 " + usage.priced + "/" + usage.requests + " 次");
+  if (usage.priced !== usage.requests) lines.push("Priced " + usage.priced + "/" + usage.requests + " requests");
   return lines.join("\n");
 }
 
 function contextTip(usage, windowTokens) {
   const parts = Object.entries(usage.context_parts || {});
   const sum = parts.reduce((total, [, count]) => total + count, 0);
-  const labels = { system: "系统", tool_specs: "工具列表", user: "用户", compact: "工作记忆",
-    event: "事件", assistant: "助理输出", tool_call: "工具调用", tool: "工具结果" };
+  const labels = { system: "System", tool_specs: "Tools", user: "User", compact: "Working memory",
+    event: "Event", assistant: "Assistant output", tool_call: "Tool call", tool: "Tool result" };
   const lines = [windowTokens && usage.prompt_tokens != null
-    ? "上下文 " + usage.prompt_tokens.toLocaleString() + " / " + windowTokens.toLocaleString() + " tokens"
-    : "尚无已测上下文"];
+    ? "Context " + usage.prompt_tokens.toLocaleString() + " / " + windowTokens.toLocaleString() + " tokens"
+    : "No context measurement yet"];
   if (sum) {
-    lines.push("输入组成 · 按文本长度");
+    lines.push("Input breakdown by text length");
     for (const [key, count] of parts) {
       if (count) lines.push((labels[key] || key) + " " + (count / sum * 100).toFixed(1) + "%");
     }
@@ -89,7 +89,7 @@ function metric(kind, text, title) {
 }
 
 function agentTime(kind, duration, afterCompact, ticking) {
-  const node = metric(kind, elapsed(duration), "上次 Compact 后 " + elapsed(afterCompact));
+  const node = metric(kind, elapsed(duration), "Since last compaction: " + elapsed(afterCompact));
   if (ticking) {
     agentClocks.push({node, base: afterCompact ?? duration, afterCompact: afterCompact != null});
   }
@@ -101,7 +101,7 @@ function updateAgentClocks() {
   for (const {node, base, afterCompact} of agentClocks) {
     const display = elapsed(base + delta);
     if (afterCompact) {
-      const title = "上次 Compact 后 " + display;
+      const title = "Since last compaction: " + display;
       if (title !== node.title) node.title = title;
     } else if (display !== node.textContent) {
       node.textContent = display;
@@ -142,7 +142,7 @@ function processRow(process, depth) {
   const command = element("span", "process-command", process.name ? process.name + " · " + full : full);
   command.title = process.reason ? full + "\n---\n" + process.reason : full;
   const icon = element("span", "triangle-spacer", "⚙︎");
-  icon.title = "进程";
+  icon.title = "Process";
   name.append(icon, command);
   const started = Date.parse(process.started_at);
   const status = element("span", "status " + process.status, process.status);
@@ -159,14 +159,14 @@ function memoryRow(memory, depth) {
   name.style.setProperty("--depth", Math.min(depth, 16));
   const timed = memory.due != null;
   const label = element("span", "process-command", memory.name);
-  label.title = [memory.name + " · " + [...memory.content].length + " 字", memory.content, memory.reason].filter(Boolean).join("\n---\n");
+  label.title = [memory.name + " · " + [...memory.content].length + " characters", memory.content, memory.reason].filter(Boolean).join("\n---\n");
   name.append(element("span", "triangle-spacer", timed ? "◷" : "◇"), label);
   row.append(name);
   if (timed) {
     const due = memory.due * 1000;
-    const clock = metric("process-time", elapsed(Math.max(0, due - Date.now())), "距离下次提醒");
+    const clock = metric("process-time", elapsed(Math.max(0, due - Date.now())), "Time until next reminder");
     clock.dataset.due = due;
-    row.append(clock, metric("non-idle-time", (memory.forever ?? (memory.remaining == null)) ? "循环" : "一次", "提醒方式"));
+    row.append(clock, metric("non-idle-time", (memory.forever ?? (memory.remaining == null)) ? "Recurring" : "Once", "Reminder type"));
   }
   return row;
 }
@@ -203,7 +203,7 @@ function renderCards() {
       triangle.type = "button";
       triangle.dataset.path = agent.path;
       triangle.setAttribute("aria-expanded", String(open));
-      triangle.setAttribute("aria-label", (open ? "折叠 " : "展开 ") + agent.directory);
+      triangle.setAttribute("aria-label", (open ? "Collapse " : "Expand ") + agent.directory);
       triangle.addEventListener("click", () => {
         branchOpen.set(agent.path, !open);
         renderCards();
@@ -231,12 +231,15 @@ function renderCards() {
     path.addEventListener("click", () => choose(agent.path));
     name.append(path);
     const status = element("span", "status " + agent.status, agent.paused ? "paused" :
-      agent.status === "decommissioned" ? "解任" : agent.status);
+      agent.status === "decommissioned" ? "Retired" : agent.status);
     const statusDetails = [];
-    if (agent.pending) statusDetails.push(agent.pending + " 条待写入");
+    if (agent.pending) statusDetails.push(agent.pending + " pending writes");
     if (agent.status === "wait" && agent.model_retry_at != null) {
-      status.textContent = "待线路";
-      statusDetails.push("下次检查 " + new Date(agent.model_retry_at * 1000).toLocaleString());
+      status.textContent = "Waiting";
+      statusDetails.push("Next check: " + new Date(agent.model_retry_at * 1000).toLocaleString());
+      if (agent.capacity_available_at != null && agent.capacity_available_at > agent.model_retry_at) {
+        statusDetails.push("Earliest retry: " + new Date(agent.capacity_available_at * 1000).toLocaleString());
+      }
     }
     status.title = statusDetails.join(" · ");
     const windowTokens = overview.context_window;
@@ -244,7 +247,7 @@ function renderCards() {
     const percent = windowTokens && usage?.prompt_tokens != null ? usage.prompt_tokens / windowTokens * 100 : null;
     const context = metric("context", percent == null ? "—" : percent.toFixed(1) + "%", contextTip(usage || {}, windowTokens));
     const epoch = agent.since_compact;
-    const cache = metric("cache", cacheRate(agent.before_compact), "上次 Compact 后 " + cacheRate(epoch));
+    const cache = metric("cache", cacheRate(agent.before_compact), "Since last compaction: " + cacheRate(epoch));
     const charges = epoch || agent.before_compact;
     const completePrice = charges && charges.priced === charges.requests;
     const costValue = Number.isFinite(charges?.cost_nano) && (charges.priced || completePrice)
@@ -276,7 +279,7 @@ function renderConversationName() {
   const directory = currentAgent()?.directory || "";
   byId("conversation-name").textContent = directory;
   byId("conversation-name").title = directory;
-  input.setAttribute("aria-label", directory ? "消息 · " + directory : "消息");
+  input.setAttribute("aria-label", directory ? "Message · " + directory : "Message");
 }
 
 function atBottom() {
@@ -422,7 +425,7 @@ function setSidebarWidth(width) {
   const limit = Math.min(innerWidth * .72, innerWidth - 240);
   const pixels = Math.round(Math.max(246, Math.min(width, limit)));
   frame.style.setProperty("--sidebar-width", pixels + "px");
-  divider.setAttribute("aria-valuetext", pixels + " 像素");
+  divider.setAttribute("aria-valuetext", pixels + " pixels");
 }
 
 let drag;
@@ -455,7 +458,7 @@ async function refresh() {
     const response = await fetch("/api/status?view=sidebar", { cache: "no-store",
       headers: statusTag ? { "If-None-Match": statusTag } : {} });
     if (response.status !== 304) {
-      if (!response.ok) throw new Error("状态读取失败");
+      if (!response.ok) throw new Error("Status request failed");
       const next = await response.json();
       const tag = response.headers.get("ETag");
       const changed = !overview || overview.revision !== next.revision || statusTag !== tag;
@@ -471,18 +474,18 @@ async function refresh() {
       }
       const hold = byId("scheduling-hold");
       hold.hidden = !next.scheduling_held && !next.workspace_storage_unavailable;
-      hold.textContent = next.workspace_storage_unavailable ? "工作区暂时无法读取" : {
-        checking: "正在检查余额", balance_reserve: "余额已达预留额", balance_unavailable: "暂时无法确认余额",
-        credentials_unavailable: "等待模型凭据恢复", balance_insufficient: "模型余额不足，恢复后继续",
-        chatgpt_usage_limit: "ChatGPT 用量已达上限，恢复后继续"
-      }[next.scheduling_hold_reason] || "生成暂缓";
+      hold.textContent = next.workspace_storage_unavailable ? "Workspace temporarily unavailable" : {
+        checking: "Checking balance", balance_reserve: "Balance reserve reached", balance_unavailable: "Balance temporarily unknown",
+        credentials_unavailable: "Waiting for model credentials", balance_insufficient: "Waiting for model balance",
+        chatgpt_usage_limit: "Waiting for ChatGPT quota"
+      }[next.scheduling_hold_reason] || "Scheduling held";
       renderReview(next.review);
       renderConversationName();
     }
-    if (byId("send-status").textContent === "连接中断") status();
+    if (byId("send-status").textContent === "Disconnected") status();
     if (!overview?.workspace_storage_unavailable) await loadRows();
   } catch {
-    status("连接中断", true);
+    status("Disconnected", true);
   } finally {
     refreshing = false;
   }
@@ -517,7 +520,7 @@ composer.addEventListener("submit", async (event) => {
       resizeInput();
     }
     if (drafts.get(path) === text) drafts.delete(path);
-    if (result.status === "queued") status("已排队");
+    if (result.status === "queued") status("Queued");
     await refresh();
   } catch (error) {
     showError(error);
@@ -575,32 +578,32 @@ async function refreshBalance() {
     if (!data.supported) return;
     if (data.provider === "auto") {
       const select = document.createElement("select");
-      select.setAttribute("aria-label", "项目模型线路");
+      select.setAttribute("aria-label", "Project model route");
       const automatic = document.createElement("option");
       automatic.value = "";
       const automaticRoutes = data.routes.filter(route => route.automatic);
       const eligibleRoutes = automaticRoutes.filter(route => route.eligible);
-      const current = eligibleRoutes.find(route => route.active);
-      const next = eligibleRoutes.reduce((best, route) =>
-        best === null || route.priority < best.priority ? route : best, null);
-      automatic.textContent = data.manual ? "自动"
-        : current ? "自动 · " + current.label
-        : next ? "自动 · 下次使用 " + next.label
-        : "自动 · 等待线路恢复";
+      const next = eligibleRoutes.sort((a, b) =>
+        (a.tier ?? 0) - (b.tier ?? 0) || Number(b.active) - Number(a.active) || a.priority - b.priority)[0];
+      const current = next?.active ? next : null;
+      automatic.textContent = data.manual ? "Auto"
+        : current ? "Auto · " + current.label
+        : next ? "Auto · Next: " + next.label
+        : "Auto · Waiting for capacity";
       select.append(automatic);
-      const windowLabels = new Map([["5-hour", "5 小时"], ["weekly", "周"], ["monthly", "月"]]);
+      const windowLabels = new Map([["5-hour", "5 hours"], ["weekly", "Week"], ["monthly", "Month"]]);
       const percent = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
       for (const route of data.routes) {
         const item = document.createElement("option");
         item.value = route.label;
         let remaining = route.remaining_percent == null
-          ? (route.windows || []).some(window => !window.fresh) ? "额度读数已过期" : "尚无额度读数"
-          : "剩余 " + percent.format(route.remaining_percent) + "%";
+          ? (route.windows || []).some(window => !window.fresh) ? "Quota reading expired" : "Quota unknown"
+          : "Remaining " + percent.format(route.remaining_percent) + "%";
         const windows = new Map((route.windows || []).map(window => [window.name, window]));
         const expected = route.expected_windows || [];
         const names = [...windowLabels.keys()].filter(name => windows.has(name) || expected.includes(name));
-        const exhaustedText = window => "0%（已耗尽，"
-          + new Date(window.reset_at * 1000).toLocaleString() + " 重置）";
+        const exhaustedText = window => "0% (exhausted, resets "
+          + new Date(window.reset_at * 1000).toLocaleString() + ")";
         if (names.length) {
           remaining = names.map(name => {
             const window = windows.get(name);
@@ -608,13 +611,13 @@ async function refreshBalance() {
               return windowLabels.get(name) + " " + exhaustedText(window);
             }
             if (window?.fresh === false && window.reset_at != null && window.reset_at <= Date.now() / 1000) {
-              return windowLabels.get(name) + " 已到重置时间，待读数";
+              return windowLabels.get(name) + " reset time passed; awaiting reading";
             }
             const reading = windowLabels.get(name) + " " + (window?.fresh === false
-              ? "读数已过期" : window?.remaining_percent == null
-                ? "暂无读数" : percent.format(window.remaining_percent) + "%");
+              ? "Expired" : window?.remaining_percent == null
+                ? "Unknown" : percent.format(window.remaining_percent) + "%");
             return window?.fresh && window.reset_at != null
-              ? reading + "（" + new Date(window.reset_at * 1000).toLocaleString() + " 重置）"
+              ? reading + " (resets " + new Date(window.reset_at * 1000).toLocaleString() + ")"
               : reading;
           }).join(" / ");
         }
@@ -622,24 +625,24 @@ async function refreshBalance() {
         const unnamedExhaustion = exhausted.filter(window => !names.includes(window.name));
         if (unnamedExhaustion.length) {
           remaining += " · " + unnamedExhaustion.map(window =>
-            (windowLabels.get(window.name) || "未标明窗口") + " " + exhaustedText(window)
+            (windowLabels.get(window.name) || "Unnamed window") + " " + exhaustedText(window)
           ).join(" / ");
         }
         if (route.balance) {
           const amounts = (route.balance.balances || []).map(item => item.currency + " " + item.total_balance);
           const balanceErrors = {
-            credentials_unavailable: "余额待查：缺少 DeepSeek 官方凭据",
-            credentials_rejected: "余额待查：DeepSeek 拒绝查询授权",
-            query_failed: "余额查询失败"
+            credentials_unavailable: "DeepSeek credentials missing",
+            credentials_rejected: "DeepSeek rejected balance authorization",
+            query_failed: "Balance query failed"
           };
-          remaining = amounts.length ? "余额 " + amounts.join(" / ")
-            : balanceErrors[route.balance.error] || "暂无余额读数";
-          if (amounts.length && route.balance.stale) remaining += "（上次读数）";
-          if (amounts.length && route.balance.available === false) remaining += "（服务端标为不可用）";
+          remaining = amounts.length ? "Balance " + amounts.join(" / ")
+            : balanceErrors[route.balance.error] || "Balance unknown";
+          if (amounts.length && route.balance.stale) remaining += " (last reading)";
+          if (amounts.length && route.balance.available === false) remaining += " (provider reports unavailable)";
         }
         if (expected.some(name => !windows.get(name)?.fresh && !windows.get(name)?.exhausted)) {
-          if (route.label === "ChatGPT") remaining += " · 需同一订阅池的周额度来源";
-          if (route.label.startsWith("Volcengine (")) remaining += " · 需对应账号的套餐用量授权";
+          if (route.label === "ChatGPT") remaining += " · Verified weekly reading unavailable";
+          if (route.label.startsWith("Volcengine (")) remaining += " · Account quota reading unavailable";
         }
         const retryAt = route.retry_at || route.cooldown_until;
         const missingRequiredReading = route.remaining_percent == null || expected.some(name => {
@@ -649,18 +652,18 @@ async function refreshBalance() {
         const waitingForReading = !data.manual && route.automatic && route.require_quota
           && missingRequiredReading;
         if (route.automatic && route.reserve > 0) {
-          remaining += " · 自动预留 " + percent.format(route.reserve) + "%";
+          remaining += " · Reserve " + percent.format(route.reserve) + "%";
           if (missingRequiredReading) {
-            remaining += route.require_quota ? "（缺读数时停用）" : "（缺读数时无法保证）";
+            remaining += route.require_quota ? " (requires a fresh reading)" : " (unverified without a reading)";
           }
         }
         const heldForReserve = route.reserve_held ?? (!data.manual && route.automatic && route.reserve > 0
           && route.remaining_percent != null && route.remaining_percent <= route.reserve);
-        const waitLabel = route.cooldown_until || exhausted.length ? "等待线路恢复"
-          : heldForReserve ? "已达自动预留阈值"
-          : waitingForReading ? "等待额度读数" : "等待线路恢复";
+        const waitLabel = route.cooldown_until || exhausted.length ? "Waiting for capacity"
+          : heldForReserve ? "Reserve reached"
+          : waitingForReading ? "Waiting for quota reading" : "Waiting for capacity";
         const retryLabel = route.cooldown_until || exhausted.length || heldForReserve
-          ? "当前限制下最早重试 " : "下次检查 ";
+          ? "Earliest retry: " : "Next check: ";
         item.textContent = route.label + " · " + remaining
           + (retryAt ? " · " + waitLabel + " · " + retryLabel + new Date(retryAt * 1000).toLocaleString() : "");
         select.append(item);
@@ -677,31 +680,31 @@ async function refreshBalance() {
         }
       });
       node.replaceChildren(select);
-      if (data.usage_url) node.append(" ", usageLink(data.usage_url, "ChatGPT 用量"));
+      if (data.usage_url) node.append(" ", usageLink(data.usage_url, "ChatGPT usage"));
       if (data.routes.some(route => route.label.startsWith("Volcengine ("))) {
         node.append(" ", usageLink(
           "https://ark.volcengine.com/region:cn-beijing/openManagement?advancedActiveKey=subscribe",
-          "火山套餐用量"));
+          "Volcengine usage"));
       }
-      node.title = "查看配置的账号和额度，或固定当前项目的线路";
+      node.title = "View configured accounts and quotas or pin a model route";
       return;
     }
     if (data.provider === "chatgpt") {
       const remaining = data.remaining_percent;
       const percent = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
-      const label = data.usage_limited ? "ChatGPT 用量已达上限"
-        : remaining != null ? "ChatGPT 周额度剩余 " + percent.format(remaining) + "%"
-        : data.weekly && !data.weekly.fresh ? "ChatGPT 周额度读数已过期" : "ChatGPT 周额度暂无读数";
+      const label = data.usage_limited ? "ChatGPT usage limit reached"
+        : remaining != null ? "ChatGPT weekly remaining " + percent.format(remaining) + "%"
+        : data.weekly && !data.weekly.fresh ? "ChatGPT weekly reading expired" : "ChatGPT weekly quota unknown";
       node.replaceChildren(usageLink(data.usage_url, label));
-      node.title = "在 ChatGPT 设置中查看剩余用量";
+      node.title = "View remaining usage in ChatGPT settings";
       return;
     }
     const balances = data.balances || [];
     const amount = (item, key) => (item.currency === "CNY" ? "¥" : "$") + item[key];
-    node.textContent = balances.length ? "余额 " + balances.map(item => amount(item, "total_balance")).join(" · ") : "余额不可用";
-    node.title = [...balances.map(item => "赠金 " + amount(item, "granted_balance") + " · 充值 " +
+    node.textContent = balances.length ? "Balance " + balances.map(item => amount(item, "total_balance")).join(" · ") : "Balance unavailable";
+    node.title = [...balances.map(item => "Granted " + amount(item, "granted_balance") + " · Purchased " +
       amount(item, "topped_up_balance")), data.checked_at && displayTimestamp(new Date(data.checked_at * 1000)),
-      data.stale && "查询失败"].filter(Boolean).join("\n");
+      data.stale && "Query failed"].filter(Boolean).join("\n");
   } catch { /* The balance indicator is independent of the conversation. */ }
 }
 const feedbackPanel = byId("feedback-panel");
@@ -716,11 +719,11 @@ function renderReview(review) {
     content.replaceChildren();
     return;
   }
-  const link = element("a", "", "打开体验入口");
+  const link = element("a", "", "Open preview");
   link.href = review.url;
   link.target = "_blank";
   link.rel = "noopener noreferrer";
-  const dismiss = element("button", "", "关闭提醒");
+  const dismiss = element("button", "", "Dismiss");
   dismiss.type = "button";
   dismiss.addEventListener("click", async () => {
     dismiss.disabled = true;
@@ -742,7 +745,7 @@ feedbackPanel.addEventListener("toggle", async () => {
   try {
     const feedback = await api("feedback");
     list.replaceChildren(...feedback.map(item => {
-      const button = element("button", "", item.path + " · " + item.name + " · " + [...item.content].length + " 字");
+      const button = element("button", "", item.path + " · " + item.name + " · " + [...item.content].length + " characters");
       button.title = displayTimestamp(new Date(item.time)) + "\n" + item.content;
       button.type = "button";
       button.addEventListener("click", () => {
@@ -751,9 +754,9 @@ feedbackPanel.addEventListener("toggle", async () => {
       });
       return button;
     }));
-    if (!feedback.length) list.textContent = "暂无反馈";
+    if (!feedback.length) list.textContent = "No feedback yet";
   } catch {
-    list.textContent = "反馈读取失败";
+    list.textContent = "Could not load feedback";
   }
 });
 refreshBalance();

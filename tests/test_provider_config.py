@@ -102,11 +102,11 @@ class ProviderConfigTest(TestCase):
         self.assertEqual(routes[1].model.url, VOLCENGINE_CODING_URL)
         self.assertTrue(all(r.automatic for r in routes[:-1]))
         self.assertEqual(routes[-1].label, "DeepSeek")
-        self.assertFalse(routes[-1].automatic)
-        self.assertEqual([r.label for r in routes if r.require_quota], ["ChatGPT"])
+        self.assertTrue(routes[-1].automatic)
+        self.assertEqual([r.label for r in routes if r.require_quota], [])
 
     def test_chatgpt_strict_quota_allows_coding_plan_fallback(self):
-        with patch.dict("os.environ", self.env, clear=True):
+        with patch.dict("os.environ", {**self.env, "PRAXIS2_CHATGPT_REQUIRE_QUOTA": "1"}, clear=True):
             routes = provider_routes()
         self.assertEqual([r.label for r in routes if r.require_quota], ["ChatGPT"])
         router = Router(self.auth.with_name("routes.json"), routes, clock=lambda: 100)
@@ -116,6 +116,25 @@ class ProviderConfigTest(TestCase):
         self.assertEqual(router.select("/available").route.label, "ChatGPT")
         router.observe("ChatGPT", [QuotaWindow(15, 200, name="weekly")])
         self.assertEqual(router.select("/available").route.label, fallback)
+
+    def test_subscription_recovery_preempts_paid_fallback(self):
+        with patch.dict("os.environ", self.env, clear=True):
+            routes = provider_routes()
+        now = 100
+        router = Router(self.auth.with_name("routes.json"), routes, clock=lambda: now)
+        self.assertEqual(router.select("/project").route.label, "ChatGPT")
+        self.assertEqual(router.cooldown("ChatGPT", quota=True), now + 3600)
+        self.assertEqual(router.select("/project").route.label, "Volcengine (volcengine)")
+        for route in routes[1:-1]:
+            router.cooldown(route.label, now + 500)
+        self.assertEqual(router.select("/project").route.label, "DeepSeek")
+        router.cooldown("DeepSeek", quota=True)
+        self.assertIsNone(router.select("/project").route)
+        now += 500
+        self.assertEqual(router.select("/project").route.label, "Volcengine (volcengine)")
+        now += 3100
+        self.assertEqual(router.select("/project").route.label, "ChatGPT")
+        self.assertEqual(router.cooldown("ChatGPT", quota=True), now + 7200)
 
     def test_route_commands_send_project_in_the_query_or_body(self):
         cases = [

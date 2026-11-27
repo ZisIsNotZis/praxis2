@@ -85,7 +85,7 @@ function drawDiagram(code) {
       if (follow) toBottom();
     }
   }).catch(() => {
-    wrapper.title = "图表无法渲染，保留源代码";
+    wrapper.title = "Diagram could not render; source retained";
   });
 }
 
@@ -125,7 +125,7 @@ function appendContent(parent, value, format) {
       const image = element("img");
       image.loading = "lazy";
       image.src = part.image_url.url;
-      image.alt = "轨迹中的图像";
+      image.alt = "Image from the trajectory";
       parent.append(image);
     }
   }
@@ -188,17 +188,17 @@ function renderTool(call, result, opened) {
     if (language && name === "edit" && Array.isArray(args.replacements)) {
       args.replacements.forEach((edit) => appendContent(body, edit.replacement, language));
     }
-    body.append(element("div", "result-label", "结果"));
-    appendContent(body, resultContent ?? "尚无结果", failed ? "" : name === "fetch" ? "markdown" : language);
+    body.append(element("div", "result-label", "Result"));
+    appendContent(body, resultContent ?? "No result yet", failed ? "" : name === "fetch" ? "markdown" : language);
   }, opened);
   if (failed) group.querySelector("summary").classList.add("error");
   return group;
 }
 
 const eventLabels = {
-  input: "用户", memory: "工作记忆", ring: "唤醒", process: "进程输出", tool_image: "图像", agent_paused: "暂停提醒",
-  interrupted_tools: "工具复核", work_confirmation_invalid: "收尾确认取消",
-  task_assignment: "工单", task_delivery: "交付", agent_message: "消息", memory_timer: "提醒", work_control: "控制指令",
+  input: "User", memory: "Working memory", ring: "Wake", process: "Process output", tool_image: "Image", agent_paused: "Pause notice",
+  interrupted_tools: "Tool review", work_confirmation_invalid: "Completion confirmation canceled",
+  task_assignment: "Assignment", task_delivery: "Delivery", agent_message: "Message", memory_timer: "Reminder", work_control: "Control",
 };
 const hiddenKinds = new Set(["initial_context", "context_binding", "agent_status", "process_status"]);
 
@@ -212,18 +212,18 @@ function renderEntry(entry, index, toolRows, opened) {
   if (discarded || (entry.kind === "error" && entry.model_reply)) {
     let summary = entry.content;
     if (discarded) {
-      const reason = entry.content === "The confirmation reply was superseded by new input" ? "收尾期间收到新信息"
-        : entry.content === "Tool execution superseded by stop" ? "收到停止请求" : entry.content;
+      const reason = entry.content === "The confirmation reply was superseded by new input" ? "New input arrived during confirmation"
+        : entry.content === "Tool execution superseded by stop" ? "Stop requested" : entry.content;
       const {prompt_tokens: input, completion_tokens: output} = entry.usage || {};
       const counts = [input, output].every(Number.isInteger)
-        ? `输入 ${input.toLocaleString()} · 输出 ${output.toLocaleString()} tokens` : "";
+        ? `Input ${input.toLocaleString()} · Output ${output.toLocaleString()} tokens` : "";
       summary = [entry.time && displayTimestamp(new Date(entry.time)), reason, counts].filter(Boolean).join(" · ");
     }
-    return fold("rejected:" + index, discarded ? "已作废的回复" : "未完成的回复", summary, (body) => {
+    return fold("rejected:" + index, discarded ? "Discarded reply" : "Incomplete reply", summary, (body) => {
       const reply = entry.model_reply;
       if (reply.reasoning_content) body.append(pre(reply.reasoning_content));
       appendContent(body, reply.content, "markdown");
-      const result = discarded ? {content: "本次回复已作废，工具未执行。"} : null;
+      const result = discarded ? {content: "This reply was discarded before any tools ran."} : null;
       for (const call of reply.tool_calls || []) body.append(renderTool(call, result, opened));
     }, opened);
   }
@@ -231,9 +231,9 @@ function renderEntry(entry, index, toolRows, opened) {
   const item = element("article", "event");
   if (entry.role === "tool") item.dataset.toolResultId = entry.tool_call_id;
   const head = element("div", "event-head");
-  let name = eventLabels[entry.kind] || ({ assistant: "助理", compact: "压缩", tool: entry.name })[entry.role] ||
+  let name = eventLabels[entry.kind] || ({ assistant: "Assistant", compact: "Compaction", tool: entry.name })[entry.role] ||
     entry.source_relative || entry.role;
-  if (entry.kind === "input" && entry.source === "supervisor") name = "监督";
+  if (entry.kind === "input" && entry.source === "supervisor") name = "Supervisor";
   if (entry.source_relative && entry.role !== "compact" && entry.source_relative !== name) {
     name += " · " + entry.source_relative;
   }
@@ -246,7 +246,7 @@ function renderEntry(entry, index, toolRows, opened) {
   head.append(clock, element("strong", "role role-" + (entry.kind || entry.role), name));
   item.append(head);
   if (entry.reasoning_content) {
-    item.append(fold("think:" + index, "思考", "", (body) =>
+    item.append(fold("think:" + index, "Reasoning", "", (body) =>
       body.append(pre(entry.reasoning_content)), opened));
   }
   if (entry.role === "compact" || entry.kind === "memory") {

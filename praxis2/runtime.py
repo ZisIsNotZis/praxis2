@@ -137,6 +137,9 @@ class Agent:
     last_request: list | None = None
     input_through: int = 0
     last_turn_row: int | None = None
+    capacity_wait: tuple[int, float | None] | None = None
+    capacity_resumed: int | None = None
+    last_delivery_row: int | None = None
     faults: int = 0
     transport_faults: int = 0
     transport_retry_at: float = 0.0
@@ -197,8 +200,18 @@ class Agent:
             if kind == "input" and entry.get("source") == "supervisor":
                 self.supervisor_task_ids.add(task_id)
         elif kind == "task_delivery":
+            self.last_delivery_row = index
             for task_id in entry.get("task_ids", ()):
                 self.task_rows[task_id] = index
+        if entry.get("delivery") and kind == "compact":
+            self.last_delivery_row = index
+        if entry.get("model_capacity_wait") or entry.get("route_wait"):
+            deadline = entry.get("capacity_available_at")
+            if self.capacity_wait is None or self.capacity_wait[1] != deadline:
+                self.capacity_wait = (index, deadline)
+        elif kind == "usage" and self.capacity_wait is not None:
+            self.capacity_wait = None
+            self.capacity_resumed = index
         if kind in TURN_BOUNDARIES:
             self.last_turn_row = index
             if kind != "tools_started":
@@ -2670,7 +2683,8 @@ class Harness:
                 route_wait = isinstance(exc, RoutesWaiting) and not exc.usage
                 previous = agent.rows[-1] if route_wait and len(agent.rows) else {}
                 repeated_wait = (previous.get("route_wait") and previous.get("content") == str(exc)
-                                 and previous.get("retry_checkpoint") == forced)
+                                 and previous.get("retry_checkpoint") == forced
+                                 and previous.get("capacity_available_at") == exc.available_at)
                 transport_receipt = {}
                 if transport:
                     if not repeated_wait:
@@ -2745,6 +2759,8 @@ class Harness:
                     # The previous durable receipt can resume scheduling after a restart.
                     # The live timer carries the later check without another trajectory row.
                     return
+                if isinstance(exc, RoutesWaiting) and not exc.draining:
+                    transport_receipt.update(model_capacity_wait=True, capacity_available_at=exc.available_at)
                 if route_wait:
                     transport_receipt["route_wait"] = True
                 self.append(agent, [row("_meta", str(exc), kind="error", usage=exc.usage,
@@ -2781,6 +2797,37 @@ class Harness:
             agent.short_retry = False
             if follow:
                 agent.due = time.monotonic()
+
+    def wait_for_changes(self, cursor, timeout, *, path=None):
+        """Observe durable project milestones without waking on ordinary tool activity."""
+        with self.changed:
+            branch = self.workspace_agent(path).path if path is not None else None
+
+            def snapshot():
+                projects = {}
+                for name, agent in sorted(self.agents.items()):
+                    if branch is None:
+                        if name.count("/") != 1 or (name != "/" and not self.in_scheduling_scope(name)):
+                            continue
+                    elif name != branch:
+                        continue
+                    state = self.work.states.get(name)
+                    projects[name.lstrip("/") or "."] = {
+                        "tasks": [task["id"] for task in state.tasks] if state else [],
+                        "paused": agent.paused,
+                        "retired": self.work.retired(name),
+                        "waiting_since_row": agent.capacity_wait[0] if agent.capacity_wait is not None else None,
+                        "available_at": agent.capacity_wait[1] if agent.capacity_wait is not None else None,
+                        "resumed_at_row": agent.capacity_resumed,
+                        "delivery_row": agent.last_delivery_row,
+                    }
+                current = sha256(json.dumps(projects, sort_keys=True).encode()).hexdigest()
+                return current, projects
+
+            self.changed.wait_for(lambda: self.stop_event.is_set() or snapshot()[0] != cursor, timeout=timeout)
+            current, projects = snapshot()
+            return {"cursor": current, "changed": current != cursor, "stopping": self.stop_event.is_set(),
+                    "projects": projects if current != cursor else {}}
 
     def wait_for_idle(self, timeout, *, summary=False, path=None):
         with self.changed:
@@ -2854,6 +2901,7 @@ class Harness:
                                "wake_in_s": None if agent.wake_at is None else max(0, round(agent.wake_at - now)),
                                "model_retry_at": (wall / 1000 + agent.transport_retry_at - now
                                                   if agent.transport_retry_at > now else None),
+                               "capacity_available_at": agent.capacity_wait[1] if agent.capacity_wait else None,
                                "latest": agent.rows[-1]["time"] if agent.rows else None,
                                "usage": agent.usage, "rows": len(agent.rows)}
                 if previews:

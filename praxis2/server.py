@@ -158,6 +158,10 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     self.send_json(status, etag=tag)
                 return
+            if url.path == "/api/watch":
+                timeout = bounded_wait_seconds(float(params.get("seconds", 30)))
+                self.send_json(engine.wait_for_changes(params.get("cursor"), timeout, path=params.get("path")))
+                return
             if url.path == "/api/wait":
                 timeout = bounded_wait_seconds(float(params.get("seconds", 30)))
                 if params.get("view") == "summary" or "path" in params:

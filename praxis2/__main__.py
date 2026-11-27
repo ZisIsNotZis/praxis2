@@ -114,6 +114,9 @@ def main():
     projects.add_argument("--project", action="append", required=True, help="Repeat for every project in the new scope.")
     projects.add_argument("--drain-seconds", type=int, choices=range(301), metavar="0–300", default=0,
                           help="Wait this long for current turns before changing the scope.")
+    watch = sub.add_parser("watch", help="Wait for the next significant project change.")
+    watch.add_argument("--path", help="Observe one Agent directory instead of top-level projects.")
+    watch.add_argument("--cursor", help="Resume from a cursor returned by a prior watch.")
     wait = sub.add_parser("wait", help="Wait until all scheduled Agent work and managed processes are idle.")
     wait.add_argument("--seconds", type=float, metavar="SECONDS", default=30,
                       help=f"Return after at most {MAX_WAIT_SECONDS} seconds, even if work is still active.")
@@ -225,6 +228,18 @@ def main():
         if args.command == "set-projects":
             body["projects"] = args.project
         reply = client(args.port, args.command, body=body, timeout=args.drain_seconds + 10)
+    elif args.command == "watch":
+        params = {"seconds": MAX_WAIT_SECONDS}
+        if args.path is not None:
+            params["path"] = args.path
+        if args.cursor is None:
+            params["cursor"] = client(args.port, "watch", {**params, "seconds": 0})["cursor"]
+        else:
+            params["cursor"] = args.cursor
+        while True:
+            reply = client(args.port, "watch", params, timeout=MAX_WAIT_SECONDS + 5)
+            if reply["changed"] or reply["stopping"]:
+                break
     elif args.command == "wait":
         try:
             seconds = bounded_wait_seconds(args.seconds)
