@@ -103,6 +103,7 @@ class ProviderConfigTest(TestCase):
         self.assertTrue(all(r.automatic for r in routes[:-1]))
         self.assertEqual(routes[-1].label, "DeepSeek")
         self.assertTrue(routes[-1].automatic)
+        self.assertEqual([r.label for r in routes if r.off_peak_only], ["DeepSeek"])
         self.assertEqual([r.label for r in routes if r.require_quota], [])
 
     def test_chatgpt_strict_quota_allows_coding_plan_fallback(self):

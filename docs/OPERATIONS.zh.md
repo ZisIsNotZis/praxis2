@@ -40,7 +40,7 @@ python -m praxis2 send --file input.md --path .
 
 若 `tool` 占比高，抽查近期工具回执按工具名汇总的字符数，再决定从哪处缩减。2026-11-25 21:06（UTC+8），分别读取 AutoFE、Monoploy11、Agentic Animation、Dojo 根轨迹最后约 2 MB 中的完整回执，四个样本里最多的都是 `read`。单次最长约 13,077 至 17,052 字符。优先用 `grep` 找到证据后按行读取，已知上次证据内容且只需要判断字节是否改动时，用 `read(fingerprint=true)`。比较改动效果时同时看完成同一项检查用了几次请求和未命中缓存的输入总量。
 
-默认自动模式使用已登录的 ChatGPT，然后尝试 Pi 配置里的火山 Coding Plan 账号。可以重复使用 `--pi-auth-entry` 指定账号顺序。工作台从当前项目切换线路，CLI 用 `routes --path PROJECT --pin LABEL` 固定，使用 `--auto` 恢复自动。已有请求会完成后再采用选择。固定 DeepSeek 会使用按量付费的官方 API。
+默认自动模式使用已登录的 ChatGPT，然后尝试 Pi 配置里的火山 Coding Plan 账号。可以重复使用 `--pi-auth-entry` 指定账号顺序。工作台从当前项目切换线路，CLI 用 `routes --path PROJECT --pin LABEL` 固定，使用 `--auto` 恢复自动。已有请求会完成后再采用选择。固定 DeepSeek 会使用按量付费的官方 API，并遵守同一谷价限制。
 
 通用 Chat Completions 单线路用环境变量选择端点、模型与凭据。`--reasoning-effort` 指定档位，实际发送值可在轨迹用量回执查看。
 
@@ -66,7 +66,9 @@ PRAXIS2_MODEL_BASE_URL=https://example.net/v1 PRAXIS2_MODEL_ID=MODEL \
 
 本机的三个火山账号通过 `scripts/arkcli-account.sh PI_ENTRY auth login` 各自完成登录。该入口用 `bwrap` 把独立状态目录挂到 Ark CLI 的配置路径，保留默认登录。本机的 `praxis2-ark-quota.timer` 每 90 秒调用 `python -m praxis2.ark_quota_refresh`，按私有绑定核对快照账号 ID 后更新 `quota.json`。运行中的 Praxis2 在下一次读取时接收新快照，无需重启。绑定与登录状态保存在本机私有目录。若某账号需要重新授权，只重登对应入口。
 
-DeepSeek 余额读取优先使用显式 API Key 或显式凭证文件。两者都未设置时依次查旧的本地凭证文件和 Pi 的 `deepseek` 条目。自动模式仅在订阅和可选本地线路均不可用时使用官方 DeepSeek 推理，可手动固定其他线路。
+DeepSeek 余额读取优先使用显式 API Key 或显式凭证文件。两者都未设置时依次查旧的本地凭证文件和 Pi 的 `deepseek` 条目。自动模式仅在订阅和可选本地线路均不可用时使用官方 DeepSeek 推理。
+
+官方 DeepSeek 推理的自动兜底按北京时间在请求开始时判定，只在谷价时段使用。周一至周五的 09:00–12:00 和 14:00–18:00 是高峰，周末与中国全国法定节日全天放行。内置日历覆盖 2026 至 2027 年，仅将明文规定的全国法定节日视作工作日高峰的例外。额外调休假日按普通时段保守处理，未录入的年份也沿用普通时段。自动和项目固定线路都遵守此限制。所有线路均不可用时，项目进入 `Waiting` 并在订阅恢复或谷价开放时自动继续。 [DeepSeek 定价](https://api-docs.deepseek.com/zh-cn/quick_start/pricing/) · [全国年节及纪念日放假办法](https://xzfg.moj.gov.cn/front/law/detail?LawID=1737) · [2026 年通知](https://www.beijing.gov.cn/cs/gncs/zcwj/202603/t20260327_4568275.html) · [2027 年通知](https://www.dxh.gov.cn/ZWGK/zc_zwgk/ZFWJ/TZGG/202611/t20261106_2875104.shtml)
 
 2026-11-25 20:10:33 至 20:30（UTC+8），Vibe 根目录与一级项目轨迹的抽样中，224 条等待回执的最长间隔约 30 秒。等待回执可以只反映本地重新选路，实际线路请求单看该回执的尝试列表。同期 343 条 ChatGPT 成功用量回执中，336 条请求使用了至少一项历史原生重放，其余 7 条没有可计入的历史重放项。样本未记录重放降级。成功请求的输入中位数为 68,410 token，输入总计 22,653,334 token，其中 7,315,584 token 命中缓存（约 32.3%）。请求耗时中位数约 14.6 秒。此处的 token 统计用于比较上下文成本，订阅余量以额度窗口读数为准。
 

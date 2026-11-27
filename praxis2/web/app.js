@@ -659,10 +659,11 @@ async function refreshBalance() {
         }
         const heldForReserve = route.reserve_held ?? (!data.manual && route.automatic && route.reserve > 0
           && route.remaining_percent != null && route.remaining_percent <= route.reserve);
-        const waitLabel = route.cooldown_until || exhausted.length ? "Waiting for capacity"
+        const waitLabel = route.off_peak_at ? "Peak"
+          : route.cooldown_until || exhausted.length ? "Waiting for capacity"
           : heldForReserve ? "Reserve reached"
           : waitingForReading ? "Waiting for quota reading" : "Waiting for capacity";
-        const retryLabel = route.cooldown_until || exhausted.length || heldForReserve
+        const retryLabel = route.off_peak_at || route.cooldown_until || exhausted.length || heldForReserve
           ? "Earliest retry: " : "Next check: ";
         item.textContent = route.label + " · " + remaining
           + (retryAt ? " · " + waitLabel + " · " + retryLabel + new Date(retryAt * 1000).toLocaleString() : "");

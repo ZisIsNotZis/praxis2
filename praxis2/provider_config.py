@@ -150,5 +150,5 @@ def provider_routes(provider="auto", *, pi_auth_entries=(), effort=None):
     if enabled("AUTO_LOCAL"):
         routes.append(local_route(effort, len(routes)))
     routes.append(Route("DeepSeek", Model(base_url="https://api.deepseek.com", effort=effort),
-                        priority=len(routes), tier=3))
+                        priority=len(routes), tier=3, off_peak_only=True))
     return tuple(routes)

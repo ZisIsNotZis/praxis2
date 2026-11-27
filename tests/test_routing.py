@@ -1,9 +1,15 @@
 import json
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 
+from praxis2.deepseek_tariff import BEIJING, next_off_peak
 from praxis2.routing import QuotaWindow, Route, Router
+
+
+def beijing(value):
+    return datetime.fromisoformat(value).replace(tzinfo=BEIJING).timestamp()
 
 
 class RoutingTest(TestCase):
@@ -86,6 +92,50 @@ class RoutingTest(TestCase):
         self.assertIsNone(self.router.status("a")["next_route"])
         self.now = 110
         self.assertEqual(self.router.status("a")["next_route"], "preferred")
+
+    def test_deepseek_is_eligible_only_in_beijing_off_peak_windows(self):
+        for start, end in (
+            ("2026-11-27T08:59:59", "2026-11-27T08:59:59"),
+            ("2026-11-27T09:00:00", "2026-11-27T12:00:00"),
+            ("2026-11-27T12:00:00", "2026-11-27T12:00:00"),
+            ("2026-11-27T14:00:00", "2026-11-27T18:00:00"),
+            ("2026-11-27T18:00:00", "2026-11-27T18:00:00"),
+            ("2026-11-28T10:00:00", "2026-11-28T10:00:00"),
+            ("2026-10-01T10:00:00", "2026-10-01T10:00:00"),
+            ("2027-02-05T10:00:00", "2027-02-05T10:00:00"),
+            ("2027-02-09T10:00:00", "2027-02-09T12:00:00"),
+        ):
+            with self.subTest(start=start):
+                self.assertEqual(next_off_peak(beijing(start)), beijing(end))
+
+    def test_off_peak_fallback_combines_capacity_and_tariff_wait(self):
+        router = self.open((
+            Route("subscription", object(), tier=0),
+            Route("coding-plan", object(), tier=1),
+            Route("DeepSeek", object(), tier=3, off_peak_only=True),
+        ))
+        self.now = beijing("2026-11-27T10:00:00")
+        self.assertEqual(router.select("project").route.label, "subscription")
+        overnight = beijing("2026-11-28T00:00:00")
+        router.cooldown("subscription", overnight)
+        self.assertEqual(router.select("project").route.label, "coding-plan")
+        router.cooldown("coding-plan", overnight)
+        noon = beijing("2026-11-27T12:00:00")
+        selection = router.select("project")
+        self.assertIsNone(selection.route)
+        self.assertEqual(selection.retry_at, noon)
+        status = router.status("project")
+        self.assertIsNone(status["next_route"])
+        deepseek = status["routes"][-1]
+        self.assertEqual(deepseek["off_peak_at"], noon)
+        self.assertFalse(deepseek["eligible"])
+        self.now = noon
+        self.assertEqual(router.select("project").route.label, "DeepSeek")
+        router.set_manual("project", "DeepSeek")
+        router.cooldown("DeepSeek", beijing("2026-11-27T15:00:00"))
+        self.assertEqual(router.select("project").retry_at, beijing("2026-11-27T18:00:00"))
+        self.now = beijing("2026-11-27T14:00:00")
+        self.assertIsNone(router.select("project").route)
 
     def test_delayed_reading_updates_only_its_older_window(self):
         self.router.observe("preferred", [QuotaWindow(80, 180, name="weekly"),

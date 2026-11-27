@@ -1,10 +1,12 @@
 import json
+from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
+from praxis2.deepseek_tariff import BEIJING
 from praxis2.model import InsufficientBalance, ModelError, RESPONSES_REPLAY
 from praxis2.routed_model import REASONING_ROUTE, RoutedModel, RoutesWaiting
 from praxis2.routing import QuotaWindow, Route, Router
@@ -54,6 +56,26 @@ class RoutedModelTests(TestCase):
             RoutedModel(Router(self.state, routes)).complete([], [])
         self.assertAlmostEqual(error.exception.retry_at, before + 10, delta=1)
         self.assertEqual(Router(self.state, routes).select("/").retry_at, error.exception.retry_at)
+
+    def test_peak_wait_skips_deepseek_and_off_peak_uses_it(self):
+        peak = datetime(2026, 11, 27, 11, tzinfo=BEIJING).timestamp()
+        noon = datetime(2026, 11, 27, 12, tzinfo=BEIJING).timestamp()
+        subscription = model()
+        deepseek = model(({"role": "assistant", "content": "resumed"}, {}))
+        with patch("praxis2.routed_model.time.time", return_value=peak) as clock:
+            router = Router(self.state, [Route("subscription", subscription),
+                                          Route("DeepSeek", deepseek, tier=3, off_peak_only=True)],
+                            clock=clock)
+            router.cooldown("subscription", noon + 3600)
+            switcher = RoutedModel(router)
+            with self.assertRaises(RoutesWaiting) as waiting:
+                switcher.complete([], [])
+            self.assertEqual(waiting.exception.available_at, noon)
+            subscription.complete.assert_not_called()
+            deepseek.complete.assert_not_called()
+            clock.return_value = noon
+            self.assertEqual(switcher.complete([], [])[1]["route"], "DeepSeek")
+            deepseek.complete.assert_called_once()
 
     def test_wait_rechecks_shared_routing_without_probing_a_cooled_account(self):
         primary = model()

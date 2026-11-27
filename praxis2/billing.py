@@ -1,6 +1,8 @@
 """DeepSeek's published onshore RMB rates. Amounts are integer nano-yuan."""
 
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
+
+from .deepseek_tariff import next_off_peak
 
 
 FLASH = {"deepseek-flash", "deepseek-v4-flash", "deepseek-v4-flash-vision-exp"}
@@ -13,10 +15,8 @@ def tariff_band(ms):
     utc = datetime.fromtimestamp(ms / 1000, timezone.utc)
     if utc.year != 2026 or utc < datetime(2026, 8, 16, 16, tzinfo=timezone.utc):
         return None
-    day = (utc + timedelta(hours=8)).date()
-    # Remaining holidays after the August tariff change, in Beijing time.
-    holiday = (day.month == 9 and 25 <= day.day <= 27) or (day.month == 10 and day.day <= 7)
-    return "peak" if utc.weekday() < 5 and not holiday and (1 <= utc.hour < 4 or 6 <= utc.hour < 10) else "off_peak"
+    timestamp = ms / 1000
+    return "peak" if next_off_peak(timestamp) > timestamp else "off_peak"
 
 
 def token_cost(usage, start, end):

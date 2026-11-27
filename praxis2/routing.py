@@ -11,6 +11,8 @@ import tempfile
 import time
 from uuid import uuid4
 
+from .deepseek_tariff import next_off_peak
+
 
 @dataclass(frozen=True)
 class Route:
@@ -23,6 +25,7 @@ class Route:
     require_quota: bool = False
     quota_window_names: tuple[str, ...] = ()
     tier: int = 0
+    off_peak_only: bool = False
 
     @property
     def account_key(self):
@@ -154,7 +157,7 @@ class Router:
                     deadline = max(deadline, now + self._quota_recheck)
             elif strict and (remaining is None or now - window["observed_at"] >= self._quota_max_age):
                 deadline = max(deadline, now + self._quota_recheck)
-        return deadline
+        return next_off_peak(deadline) if route.off_peak_only else deadline
 
     def _candidates(self, active, manual):
         if manual is not None:
@@ -247,6 +250,7 @@ class Router:
                 current = [window["remaining_percent"] for window in windows
                            if window["exhausted"] or (window["fresh"] and window["remaining_percent"] is not None)]
                 deadline = self._ready_at(route, account, now, manual == route.label)
+                off_peak_at = next_off_peak(now) if route.off_peak_only else now
                 cooldown = account.get("retry_at", now)
                 expected = self._quota_window_names.get(route.account_key, ())
                 reserve = self._reserves.get(route.account_key, route.reserve)
@@ -272,6 +276,7 @@ class Router:
                     "expected_windows": sorted(expected),
                     "checked_at": account.get("observed_at"),
                     "cooldown_until": cooldown if cooldown > now else None,
+                    "off_peak_at": off_peak_at if off_peak_at > now else None,
                     "retry_at": deadline if deadline > now else None,
                 })
             eligible = {route["label"] for route in routes if route["eligible"]}
