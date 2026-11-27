@@ -92,14 +92,31 @@ def reap_descendants(children):
         sleep(.02)
 
 
+def wait_for_worker(worker):
+    while True:
+        # Leave the worker waitable until stop requests can no longer signal its PID.
+        pid = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOWAIT).si_pid
+        if pid == worker.pid:
+            signal.signal(STOP_TREE, signal.SIG_IGN)
+            return worker.wait()
+        os.waitpid(pid, 0)
+
+
 def supervise(startup_fd, receipt, token, argv):
     # The worker inherits the process group, but exec restores default handlers.
     # Keep this supervisor alive long enough to observe an interrupted worker.
-    def wait_for_worker(_signum, _frame):
+    def ignore_group_signal(_signum, _frame):
         pass
 
+    def stop_worker(_signum, _frame):
+        # Popen.kill() can poll and reap the worker, consuming the exit event we need.
+        try:
+            os.kill(worker.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
     for signum in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(signum, wait_for_worker)
+        signal.signal(signum, ignore_group_signal)
     with os.fdopen(int(startup_fd), "w", encoding="utf-8") as startup:
         try:
             children = adopt_descendants()
@@ -108,9 +125,9 @@ def supervise(startup_fd, receipt, token, argv):
             json.dump({"errno": getattr(error, "errno", None), "message": str(error)}, startup)
             return
         if children is not None:
-            signal.signal(STOP_TREE, lambda *_: worker.kill())
+            signal.signal(STOP_TREE, stop_worker)
         json.dump({"reaps_descendants": children is not None}, startup)
-    code = worker.wait()
+    code = wait_for_worker(worker) if children is not None else worker.wait()
     if children is not None:
         try:
             reap_descendants(children)

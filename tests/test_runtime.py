@@ -4411,6 +4411,47 @@ sys.exit(7)
                         except psutil.NoSuchProcess:
                             pass
 
+    @unittest.skipUnless(sys.platform.startswith("linux") and Path("/proc/thread-self/children").is_file(),
+                         "Linux process tree supervision")
+    def test_managed_worker_reaps_orphan_exits_during_the_run(self):
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        tools = WorkspaceTools(engine, root)
+        worker = """
+import os, sys, time
+from pathlib import Path
+
+reader, writer = os.pipe()
+parent = os.fork()
+if parent == 0:
+    os.close(reader)
+    orphan = os.fork()
+    if orphan:
+        os.write(writer, str(orphan).encode())
+    os._exit(0)
+os.close(writer)
+with os.fdopen(reader) as pipe:
+    orphan_pid = pipe.read()
+os.waitpid(parent, 0)
+Path('orphan').write_text(orphan_pid)
+while not Path('finish').exists():
+    time.sleep(.02)
+sys.exit(7)
+"""
+        tools.process("ongoing", argv=[sys.executable, "-c", worker], call_id="start")
+        marker = root.directory / "orphan"
+        finish = root.directory / "finish"
+        try:
+            self.wait_for(lambda: marker.is_file() and marker.read_text().isdigit())
+            orphan = Path("/proc") / marker.read_text()
+            self.wait_for(lambda: not orphan.exists())
+            self.assertFalse(any(r.get("process_exit_name") == "ongoing" for r in root.rows))
+        finally:
+            finish.touch()
+            self.wait_for(lambda: any(r.get("process_exit_name") == "ongoing" for r in root.rows))
+        receipt = next(r for r in root.rows if r.get("process_exit_name") == "ongoing")
+        self.assertIn("exited with code 7", receipt["content"])
+
     @unittest.skipIf(os.name == "nt", "POSIX process groups")
     def test_interrupted_process_keeps_the_worker_exit_code(self):
         engine = self.harness(hold=True)
