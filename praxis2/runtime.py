@@ -2912,7 +2912,13 @@ class Harness:
                         "own_delivery_row": agent.own_delivery_row,
                         "route": agent.last_model_route,
                     }
-                current = sha256(json.dumps(projects, sort_keys=True).encode()).hexdigest()
+                observed = projects
+                if branch is None:
+                    # The overview wakes for a project's own delivery. Its snapshot
+                    # still carries the latest delivery received from a child.
+                    observed = {name: {**project, "delivery_row": project["own_delivery_row"]}
+                                for name, project in projects.items()}
+                current = sha256(json.dumps(observed, sort_keys=True).encode()).hexdigest()
                 return current, projects
 
             self.changed.wait_for(lambda: self.stop_event.is_set() or snapshot()[0] != cursor, timeout=timeout)

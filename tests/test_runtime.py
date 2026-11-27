@@ -6952,7 +6952,7 @@ sys.exit(7)
         self.assertIsNotNone(resumed["projects"]["."]["resumed_at_row"])
         self.assertIsNone(resumed["projects"]["."]["waiting_since_row"])
         with engine.changed:
-            engine.append(root, [row("user", "Delivered", kind="task_delivery")])
+            engine.append(root, [row("compact", "Delivered", delivery=True)])
         delivered = engine.wait_for_changes(resumed["cursor"], 0)
         self.assertIsNotNone(delivered["projects"]["."]["delivery_row"])
         with engine.changed:
@@ -6986,6 +6986,7 @@ sys.exit(7)
         self.assertIsNotNone(index)
         self.assertEqual(project.rows[index]["content"], "Verified the release.")
         self.assertEqual(result["projects"]["project"]["own_delivery_row"], index)
+        overview = engine.wait_for_changes(None, 0)
         with engine.changed:
             (project.directory / "reviewer").mkdir()
             engine.dispatch_tasks(project, [{"path": "reviewer", "task": "Check the next artifact."}],
@@ -6999,6 +7000,10 @@ sys.exit(7)
         self.assertGreater(child_index, index)
         self.assertEqual(project.rows[child_index]["kind"], "task_delivery")
         self.assertEqual(reviewed["projects"]["project"]["own_delivery_row"], index)
+        self.assertFalse(engine.wait_for_changes(overview["cursor"], 0)["changed"])
+        current = engine.wait_for_changes(None, 0)["projects"]["project"]
+        self.assertEqual(current["delivery_row"], child_index)
+        self.assertEqual(current["own_delivery_row"], index)
         engine.close()
         reopened = self.harness(hold=True).wait_for_changes(None, 0, path="project")
         self.assertEqual(reopened["projects"]["project"], reviewed["projects"]["project"])
