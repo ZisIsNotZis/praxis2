@@ -204,7 +204,7 @@ class Agent:
             self.last_delivery_row = index
             for task_id in entry.get("task_ids", ()):
                 self.task_rows[task_id] = index
-        if entry.get("delivery") and kind == "compact":
+        if entry.get("delivery") and entry["role"] == "compact":
             self.last_delivery_row = index
         if entry.get("model_capacity_wait") or entry.get("route_wait"):
             deadline = entry.get("capacity_available_at")

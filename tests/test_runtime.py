@@ -6613,6 +6613,29 @@ class RuntimeTest(unittest.TestCase):
             engine.append(root, [row("_meta", "", kind="usage", usage={"route": "ChatGPT"})])
         self.assertEqual(engine.wait_for_changes(fallback["cursor"], 0)["projects"]["."]["route"], "ChatGPT")
 
+    def test_watch_reports_a_projects_own_delivery_and_restores_it(self):
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        (root.directory / "project").mkdir()
+        with engine.changed:
+            engine.dispatch_tasks(root, [{"path": "project", "task": "Review the release."}],
+                                  compact="Acceptance criteria.", structured=True)
+            project = engine.agents["/project"]
+            pending = engine.wait_for_changes(None, 0, path="project")
+            engine.compact(project, "Midpoint.", engine.snapshot(project))
+            self.assertFalse(engine.wait_for_changes(pending["cursor"], 0, path="project")["changed"])
+            engine.work.finish(project, "delivered", engine.work.sequence,
+                               "Verified the release.", engine.snapshot(project))
+        result = engine.wait_for_changes(pending["cursor"], 0, path="project")
+        self.assertTrue(result["changed"])
+        self.assertEqual(result["projects"]["project"]["tasks"], [])
+        index = result["projects"]["project"]["delivery_row"]
+        self.assertIsNotNone(index)
+        self.assertEqual(project.rows[index]["content"], "Verified the release.")
+        engine.close()
+        reopened = self.harness(hold=True).wait_for_changes(None, 0, path="project")
+        self.assertEqual(reopened["projects"]["project"]["delivery_row"], index)
+
     def test_workspace_stats_weight_cache_by_tokens_without_changing_default_scope(self):
         engine = self.harness(hold=True)
         child = Agent("/child", Path(self.folder.name) / "child", "/")
