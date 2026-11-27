@@ -9,7 +9,8 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from praxis2.__main__ import main
-from praxis2.model import CredentialsUnavailable
+from praxis2.deepseek_tariff import BEIJING
+from praxis2.model import CredentialsUnavailable, RoutesWaiting
 from praxis2.provider_config import VOLCENGINE_CODING_URL, provider_routes
 from praxis2.quota_import import coding_plan_snapshot, main as import_quota
 from praxis2.routed_model import RoutedModel
@@ -192,3 +193,24 @@ class ProviderConfigTest(TestCase):
             self.assertEqual(volcengine.model.key(), "fixture-two")
             self.assertEqual(chatgpt.model.effort, "medium")
             self.assertFalse(any(r.automatic for r in (deepseek, volcengine, chatgpt)))
+
+    def test_explicit_official_endpoint_waits_at_peak_without_a_request(self):
+        afternoon = datetime(2026, 11, 27, 14, tzinfo=BEIJING).timestamp()
+        evening = datetime(2026, 11, 27, 18, tzinfo=BEIJING).timestamp()
+        for provider in ("deepseek", "compatible"):
+            env = {**self.env, "PRAXIS2_MODEL_BASE_URL": "https://api.deepseek.com/v1/",
+                   "PRAXIS2_MODEL_ID": "deepseek-flash", "PRAXIS2_MODEL_API_KEY": "fixture"}
+            with self.subTest(provider=provider), patch.dict("os.environ", env, clear=True):
+                (route,) = provider_routes(provider)
+                with patch("praxis2.model.time.time", return_value=afternoon) as clock, \
+                        patch("praxis2.model.urlopen") as network:
+                    with self.assertRaises(RoutesWaiting) as blocked:
+                        route.model.complete([], [])
+                    self.assertEqual(blocked.exception.available_at, evening)
+                    self.assertEqual(blocked.exception.retry_at, evening)
+                    network.assert_not_called()
+                    clock.return_value = evening
+                    network.side_effect = RuntimeError("fixture transport reached")
+                    with self.assertRaisesRegex(RuntimeError, "fixture transport reached"):
+                        route.model.complete([], [])
+                    network.assert_called_once()

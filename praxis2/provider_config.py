@@ -129,12 +129,14 @@ def provider_routes(provider="auto", *, pi_auth_entries=(), effort=None):
     if provider == "chatgpt":
         return (chatgpt_route(effort, automatic=False),)
     if provider == "deepseek":
-        return (Route("DeepSeek", Model(effort=effort), automatic=False),)
+        model = Model(effort=effort, off_peak_only=True)
+        return (Route("DeepSeek", model, automatic=False, off_peak_only=model.off_peak_only),)
     if provider == "compatible":
         url, model_id = setting("MODEL_BASE_URL", ""), setting("MODEL_ID", "")
         if not url or not model_id:
             raise ValueError("Compatible mode requires PRAXIS2_MODEL_BASE_URL and PRAXIS2_MODEL_ID.")
-        return (Route("Compatible", compatible_model(url, model_id, effort), automatic=False),)
+        model = compatible_model(url, model_id, effort, off_peak_only=True)
+        return (Route("Compatible", model, automatic=False, off_peak_only=model.off_peak_only),)
 
     path = pi_auth_path()
     if provider == "volcengine":
@@ -149,6 +151,6 @@ def provider_routes(provider="auto", *, pi_auth_entries=(), effort=None):
                   for number, entry in enumerate(entries, start=1))
     if enabled("AUTO_LOCAL"):
         routes.append(local_route(effort, len(routes)))
-    routes.append(Route("DeepSeek", Model(base_url="https://api.deepseek.com", effort=effort),
-                        priority=len(routes), tier=3, off_peak_only=True))
+    model = Model(base_url="https://api.deepseek.com", effort=effort, off_peak_only=True)
+    routes.append(Route("DeepSeek", model, priority=len(routes), tier=3, off_peak_only=model.off_peak_only))
     return tuple(routes)

@@ -650,8 +650,6 @@ async function refreshBalance() {
           const window = windows.get(name);
           return !window?.fresh || window.remaining_percent == null;
         });
-        const waitingForReading = !data.manual && route.automatic && route.require_quota
-          && missingRequiredReading;
         if (route.automatic && route.reserve > 0) {
           remaining += " · Reserve " + percent.format(route.reserve) + "%";
           if (missingRequiredReading) {
@@ -661,9 +659,7 @@ async function refreshBalance() {
         const heldForReserve = route.reserve_held ?? (!data.manual && route.automatic && route.reserve > 0
           && route.remaining_percent != null && route.remaining_percent <= route.reserve);
         const waitLabel = route.off_peak_at ? "Peak"
-          : route.cooldown_until || exhausted.length ? "Waiting for capacity"
-          : heldForReserve ? "Reserve reached"
-          : waitingForReading ? "Waiting for quota reading" : "Waiting for capacity";
+          : heldForReserve && !route.cooldown_until && !exhausted.length ? "Reserved" : "Waiting";
         const retryLabel = knownRetry != null ? "Known retry: " : "Next check: ";
         item.textContent = route.label + " · " + remaining
           + (retryAt ? " · " + waitLabel + " · " + retryLabel + new Date(retryAt * 1000).toLocaleString() : "");

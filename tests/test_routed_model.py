@@ -6,9 +6,9 @@ import time
 from unittest import TestCase
 from unittest.mock import Mock, patch
 
-from praxis2.deepseek_tariff import BEIJING
-from praxis2.model import InsufficientBalance, ModelError, RESPONSES_REPLAY
-from praxis2.routed_model import REASONING_ROUTE, RoutedModel, RoutesWaiting
+from praxis2.deepseek_tariff import BEIJING, next_off_peak
+from praxis2.model import InsufficientBalance, Model, ModelError, RESPONSES_REPLAY, RoutesWaiting
+from praxis2.routed_model import REASONING_ROUTE, RoutedModel
 from praxis2.routing import QuotaWindow, Route, Router
 
 
@@ -94,6 +94,27 @@ class RoutedModelTests(TestCase):
         Router(self.state, routes).observe("fallback", [QuotaWindow(40, now + 3600, now + 1, "weekly")])
         self.assertEqual(switcher.complete([], [])[1]["route"], "fallback")
         primary.complete.assert_not_called()
+
+    def test_peak_boundary_during_request_preparation_is_not_an_account_failure(self):
+        peak = datetime(2026, 11, 27, 14, tzinfo=BEIJING).timestamp()
+        evening = datetime(2026, 11, 27, 18, tzinfo=BEIJING).timestamp()
+        route_clock = Mock(return_value=peak - 0.1)
+
+        def close_window(now):
+            route_clock.return_value = peak
+            return next_off_peak(now)
+
+        deepseek = Model(base_url="https://api.deepseek.com", off_peak_only=True)
+        router = Router(self.state, [Route("DeepSeek", deepseek, off_peak_only=True)], clock=route_clock)
+        with patch("praxis2.model.time.time", return_value=peak), \
+                patch("praxis2.model.next_off_peak", side_effect=close_window), \
+                patch("praxis2.model.urlopen") as network:
+            with self.assertRaises(RoutesWaiting) as waiting:
+                RoutedModel(router).complete([], [])
+            self.assertEqual(waiting.exception.available_at, evening)
+            self.assertIsNone(waiting.exception.usage)
+            self.assertIsNone(router.status("/")["routes"][0]["cooldown_until"])
+            network.assert_not_called()
 
     def test_invalid_requests_do_not_fall_through_or_go_to_paid_route(self):
         primary = model(ModelError("invalid", status=422))

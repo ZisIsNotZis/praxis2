@@ -7,22 +7,11 @@ import time
 from sys import float_info
 
 from .model import (RESPONSES_REPLAY, CredentialsUnavailable, InsufficientBalance,
-                    ModelError, ModelTransportError)
+                    ModelError, ModelTransportError, RoutesWaiting)
 from .routing import QuotaWindow
 
 REASONING_ROUTE = "_reasoning_route"
 LOG = logging.getLogger(__name__)
-
-
-class RoutesWaiting(ModelTransportError):
-    def __init__(self, retry_at, attempts, *, draining=False, available_at=None):
-        message = ("The service is draining. This turn will resume when scheduling returns." if draining else
-                   "All eligible model routes are waiting. Work will resume automatically.")
-        super().__init__(message)
-        self.retry_at = retry_at
-        self.available_at = available_at
-        self.draining = draining
-        self.usage = {"route_attempts": attempts} if attempts else None
 
 
 class RoutedModel:
@@ -169,6 +158,9 @@ class RoutedModel:
                 try:
                     reply, usage = route.model.complete(self.input_for(route, messages), tools,
                                                         short_retry=short_retry)
+                except RoutesWaiting:
+                    # The tariff window may have closed while preparing the request.
+                    continue
                 except ModelError as exc:
                     self.observe(route.label, getattr(exc, "quota_windows", None) or [])
                     failed = {"route": route.label, "duration_ms": round((time.monotonic() - begin) * 1000),

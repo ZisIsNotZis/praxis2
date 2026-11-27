@@ -14,6 +14,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from .billing import FLASH, token_cost
+from .deepseek_tariff import next_off_peak
 
 CONNECTION_ERRORS = (TimeoutError, ConnectionError, IncompleteRead, SSLError, URLError)
 RESPONSES_REPLAY = "_responses_replay"
@@ -61,6 +62,17 @@ class ModelTransportError(ModelError):
         super().__init__(message, retryable=True, **kwargs)
         cause = cause.reason if isinstance(cause, URLError) else cause
         self.transport_reason = transport_reason or (type(cause).__name__ if isinstance(cause, BaseException) else None)
+
+
+class RoutesWaiting(ModelTransportError):
+    def __init__(self, retry_at, attempts=(), *, draining=False, available_at=None):
+        message = ("The service is draining. This turn will resume when scheduling returns." if draining else
+                   "All eligible model routes are waiting. Work will resume automatically.")
+        super().__init__(message)
+        self.retry_at = retry_at
+        self.available_at = available_at
+        self.draining = draining
+        self.usage = {"route_attempts": attempts} if attempts else None
 
 
 class CredentialsUnavailable(ModelError):
@@ -213,12 +225,13 @@ def context_parts(messages, tools, categories=None):
 class Model:
     def __init__(self, *, base_url=None, model=None, effort=None, reasoning_replay=None,
                  credential_supplier=None, deepseek_compatible=None, allow_unauthenticated=False,
-                 timeout=None):
+                 timeout=None, off_peak_only=False):
         legacy_endpoint = base_url is None and model is None
         self.url = (base_url if base_url is not None
                     else setting("MODEL_BASE_URL", "https://api.deepseek.com")).rstrip("/")
         self.model = model if model is not None else setting("MODEL_ID", "deepseek-flash")
         self.official = self.url in {"https://api.deepseek.com", "https://api.deepseek.com/v1"}
+        self.off_peak_only = off_peak_only and self.official
         self._credential_supplier = credential_supplier
         self._allow_unauthenticated = allow_unauthenticated and not self.official
         self._rejected_credential = None
@@ -313,12 +326,16 @@ class Model:
             body["thinking"] = {"type": "enabled" if thinking else "disabled"}
         if self.effort and thinking:
             body["reasoning_effort"] = self.effort
-        key = self.key()
         request = Request(
             self.url + "/chat/completions", data=json.dumps(body, ensure_ascii=False).encode(),
             headers={"Content-Type": "application/json"},
         )
-        if key:
+        if self.off_peak_only:
+            now = time.time()
+            available_at = next_off_peak(now)
+            if available_at > now:
+                raise RoutesWaiting(available_at, available_at=available_at)
+        if key := self.key():
             request.add_unredirected_header("Authorization", f"Bearer {key}")
         started = time.monotonic()
         wall_started = time.time_ns() // 1_000_000
