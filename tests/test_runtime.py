@@ -2613,6 +2613,19 @@ class RuntimeTest(unittest.TestCase):
         self.assertNotIn("overwrite=true", retry)
         self.assertEqual(engine.model.short_retries, [False, True])
 
+    def test_reasoning_heavy_process_truncation_retries_without_file_advice(self):
+        error = ModelError("truncated", output_limited=True,
+                           usage={"completion_tokens": 8192, "reasoning_tokens": 7935},
+                           reply={"role": "assistant", "content": "", "tool_calls": [call("probe", "process")]})
+        engine = self.harness(error, {"role": "assistant", "content": "I took the next small step."})
+        engine.user_input("/", "Continue the project.")
+        self.assertTrue(engine.wait_for_idle(4)["idle"])
+        retry = next(msg["content"] for msg in engine.model.messages[1]
+                     if "No previous tools ran." in msg.get("content", ""))
+        self.assertIn("Reasoning used 7,935 of 8,192 output tokens.", retry)
+        self.assertNotIn("overwrite=true", retry)
+        self.assertEqual(engine.model.short_retries, [False, True])
+
     def test_truncated_dispatch_recovers_without_executing_the_partial_batch(self):
         attempted = call("cut", "tasks", tasks=[{"path": "worker", "task": "Investigate."}],
                          compact="Stable context")

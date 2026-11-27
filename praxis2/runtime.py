@@ -2767,24 +2767,31 @@ class Harness:
                                      if inspect else "Take one small next step.")
                     spent = exc.usage or {}
                     reasoning = spent.get("reasoning_tokens")
-                    reasoning_only = (exc.output_limited and type(reasoning) is int and reasoning > 0
-                                      and reasoning == spent.get("completion_tokens"))
+                    completion = spent.get("completion_tokens")
+                    reasoning_dominated = (exc.output_limited and type(reasoning) is int and type(completion) is int
+                                           and 0 < reasoning <= completion and reasoning > completion - reasoning)
+                    reasoning_only = reasoning_dominated and reasoning == completion
                     if exc.output_limited and not reasoning_only and not inspect and not agent.stop_confirmation:
                         reply_calls = (exc.reply or {}).get("tool_calls")
-                        dispatch = isinstance(reply_calls, list) and any(
-                            isinstance(call, dict) and isinstance(function := call.get("function"), dict)
-                            and function.get("name") == "tasks" for call in reply_calls
-                        )
-                        if dispatch:
+                        if not isinstance(reply_calls, list):
+                            reply_calls = []
+                        tool_names = {
+                            name for call in reply_calls
+                            if isinstance(call, dict) and isinstance(function := call.get("function"), dict)
+                            and isinstance(name := function.get("name"), str)
+                        }
+                        if "tasks" in tool_names:
                             next_step = ("Send the highest-impact task update first. State the change in a short "
                                          "paragraph and cite the earlier assignment or evidence. Omit unchanged "
                                          "compact for open work. Send other updates in separate calls.")
-                        else:
+                        elif tool_names & {"write", "edit"} or (not tool_names and not reasoning_dominated):
                             next_step += (" For a file change, write one small line range with overwrite=true "
                                           "and explicit start and end bounds, or edit one match. To add at the "
                                           "end, put only the new text in append. Preserve the rest of the file.")
                     failure = "was empty" if exc.empty_reply else "exhausted its output budget"
-                    detail = " The provider counted the whole budget as reasoning." if reasoning_only else ""
+                    detail = (" The provider counted the whole budget as reasoning." if reasoning_only else
+                              f" Reasoning used {reasoning:,} of {completion:,} output tokens." if reasoning_dominated
+                              else "")
                     self.receive(agent, f"The previous answer {failure}.{detail} {next_step} No previous tools ran.",
                                  "high", "harness", kind="empty_reply" if exc.empty_reply else "output_limit")
                 elif retryable:
