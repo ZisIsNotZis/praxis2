@@ -2393,6 +2393,12 @@ class Harness:
                 }[band]
                 if inspect:
                     next_step = "Finish your read-only answer from the evidence you have."
+                elif ratio >= self.economic and (state := self.work.states.get(agent.path)):
+                    note_chars = sum(len(note["content"]) for note in state.memories.values())
+                    if note_chars >= 32_000:
+                        next_step += (f" Your private notes hold {note_chars:,} characters and carry forward."
+                                      " Keep the active reminders and decisions you still need."
+                                      " Move longer evidence you may revisit to a file and remove stale notes.")
                 warning = f"[{band.upper()}] Last input was {current_tokens:,} tokens ({ratio:.0%} of the window). {next_step}"
                 kind = f"context_{band}"
                 if kind not in agent.context_bands:

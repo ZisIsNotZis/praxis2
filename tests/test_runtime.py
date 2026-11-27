@@ -97,6 +97,24 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(sum(row.get("kind") == "context_focused" for row in rows), 1)
         self.assertFalse(any(row.get("kind") in {"context_economic", "context_degrade"} for row in rows))
 
+    def test_economic_context_notice_identifies_large_notes_without_repeating_them(self):
+        engine = self.harness(
+            {"role": "assistant", "content": "", "tool_calls": [call("first", "tree")]},
+            {"role": "assistant", "content": "", "tool_calls": [call("second", "tree")]},
+            {"role": "assistant", "content": "Verified."},
+        )
+        engine.model.window = 180
+        root = engine.agents["/"]
+        with engine.changed:
+            for index in range(5):
+                engine.work.memory(root, f"note-{index}", "x" * 8_000, 0, 0, "")
+        engine.user_input("/", "Finish the verification.")
+        self.assertTrue(engine.wait_for_idle(8)["idle"])
+        warnings = [row["content"] for row in root.rows if row.get("kind") == "context_economic"]
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("Your private notes hold 40,000 characters", warnings[0])
+        self.assertNotIn("x" * 100, warnings[0])
+
     def test_transport_errors_recover_without_operator_or_reexecuting_tools(self):
         requests = [
             {"role": "assistant", "content": "", "tool_calls": [call("tree", "tree")]},
