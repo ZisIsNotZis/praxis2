@@ -933,6 +933,36 @@ class RuntimeTest(unittest.TestCase):
             self.assertEqual(loaded.hot, trajectory.hot)
             self.assertEqual(loaded[:], rows)
 
+    def test_startup_reports_interior_corruption_in_a_child_trajectory(self):
+        original = self.harness(hold=True)
+        root = original.agents["/"]
+        paths = [root.directory / name for name in ("a", "b")]
+        for directory in paths:
+            directory.mkdir()
+        with original.changed:
+            first, second = original.attach_subtrees(paths, root)
+            original.append(first, [row("assistant", "Valid history")])
+            original.append(second, [row("assistant", "Still here")])
+        original.close()
+
+        first_bytes = first.log_file.read_bytes()
+        second_bytes = second.log_file.read_bytes()
+        torn = b'{"role":"assistant","content":'
+        first.log_file.write_bytes(first_bytes + torn)
+        corrupt = b'{invalid}\n' + second_bytes
+        second.log_file.write_bytes(corrupt)
+        with self.assertRaisesRegex(ValueError, "Invalid interior trajectory record"):
+            self.harness(hold=True)
+        self.assertEqual(second.log_file.read_bytes(), corrupt)
+        self.assertEqual(first.log_file.read_bytes(), first_bytes)
+        [tail] = first.log_file.parent.glob("interrupted-tail-*.txt")
+        self.assertEqual(tail.read_bytes(), torn)
+
+        second.log_file.write_bytes(second_bytes)
+        restored = self.harness(hold=True)
+        self.assertEqual(restored.agents["/a"].last_assistant["content"], "Valid history")
+        self.assertEqual(restored.agents["/b"].last_assistant["content"], "Still here")
+
     def test_compacted_history_pages_from_disk_with_original_reasoning(self):
         engine = self.harness()
         agent = engine.agents["/"]

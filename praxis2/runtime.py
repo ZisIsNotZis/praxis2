@@ -195,6 +195,13 @@ class Agent:
     def __post_init__(self):
         self.rows = Trajectory(self.log_file)
 
+    def replay_trajectory(self):
+        for index, entry in enumerate(self.rows.replay()):
+            self.index_row(index, entry)
+            if entry.get("usage") and entry.get("kind") != "unavailable_reply":
+                self.usage = entry["usage"]
+        return self
+
     @property
     def log_file(self):
         return self.directory / ".praxis2" / "trajectory.jsonl"
@@ -671,7 +678,7 @@ class Harness:
                 self.changed.notify_all()
             return count
 
-    def read_agent(self, path, directory, parent, *, entry_skill=None, entry_skill_root=False):
+    def prepare_agent(self, path, directory, parent, *, entry_skill=None, entry_skill_root=False):
         agent = Agent(path, directory, parent)
         resources = self.instruction_resources(directory)
         for resource in resources:
@@ -701,10 +708,6 @@ class Harness:
             detail = " ".join(description.split()) if isinstance(description, str) else ""
             descriptions.append(f"- {name}: {detail}" if detail else f"- {name}")
         agent.skill_descriptions = "\n".join(descriptions)
-        for index, entry in enumerate(agent.rows.replay()):
-            agent.index_row(index, entry)
-            if entry.get("usage") and entry.get("kind") != "unavailable_reply":
-                agent.usage = entry["usage"]
         return agent
 
     @staticmethod
@@ -789,10 +792,14 @@ class Harness:
                 raise ToolError(f"Duplicate Agent directory: {directory}")
             if path != "/" and not self.work.retired(path):
                 self.take_directory_lock(directory)
-            agent = self.read_agent(path, directory, parent, entry_skill=entry_skill if path == "/" else None,
-                                    entry_skill_root=entry_skill_root)
-            self.agents[path] = agent
-            self.work.load_memory(agent)
+            self.agents[path] = self.prepare_agent(path, directory, parent,
+                                                   entry_skill=entry_skill if path == "/" else None,
+                                                   entry_skill_root=entry_skill_root)
+        # Each trajectory is locked and independent until recovery builds the shared indexes.
+        # Overlap disk reads while retaining parent-first memory restoration.
+        with ThreadPoolExecutor(max_workers=2, thread_name_prefix="praxis2-replay") as readers:
+            for agent in readers.map(Agent.replay_trajectory, self.agents.values()):
+                self.work.load_memory(agent)
         self.restore_activity()
         self.save_agents()
 
@@ -1519,7 +1526,8 @@ class Harness:
                         raise ToolError(str(exc)) from None
                     locked.append(location)
                     parent_path = parent.path if previous_parent is None else attached[previous_parent].path
-                    agent = self.read_agent(path, location, parent_path)
+                    agent = self.prepare_agent(path, location, parent_path)
+                    agent.replay_trajectory()
                     attached[location] = agent
                     self.agents[path] = agent
                     state = self.work.states.get(path)
