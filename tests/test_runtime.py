@@ -3,6 +3,7 @@ from codecs import BOM_UTF8, BOM_UTF16_BE, BOM_UTF16_LE
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from datetime import datetime, timedelta, timezone
+import errno
 import hashlib
 from http.client import IncompleteRead
 from io import BytesIO
@@ -5516,6 +5517,37 @@ sys.exit(7)
         self.assertEqual(sum(r.get("kind") == "input" for r in root.rows), 1)
         self.assertEqual(sum(r.get("kind") == "scheduled_wait" for r in root.rows), 1)
         self.assertIn("Keep this question queued", str(engine.model.messages[0]))
+
+    def test_cold_trajectory_read_error_retries_without_losing_the_turn(self):
+        engine = self.harness({"role": "assistant", "content": "The original input was answered."}, hold=True)
+        root = engine.agents["/"]
+        original = Path.open
+        project = engine.messages
+        failed = threading.Event()
+
+        def open_trajectory(path, mode="r", *args, **kwargs):
+            if path == root.log_file and mode == "rb" and not failed.is_set():
+                failed.set()
+                raise OSError(errno.ENOMEM, "temporary trajectory read failure")
+            return original(path, mode, *args, **kwargs)
+
+        def project_messages(*args, **kwargs):
+            with patch.object(Path, "open", open_trajectory):
+                return project(*args, **kwargs)
+
+        with patch.object(Trajectory, "HOT_BYTES", 0):
+            engine.user_input(root.path, "Finish this original task after the read failure.")
+            with patch("praxis2.runtime.DIRECTORY_CHECK_S", .1), patch.object(engine, "messages", project_messages):
+                with engine.changed:
+                    engine.hold = False
+                    engine.changed.notify_all()
+                self.assertTrue(failed.wait(1))
+                self.assertTrue(engine.wait_for_idle(2)["idle"])
+
+        self.assertFalse(root.paused)
+        self.assertEqual(len(engine.model.messages), 1)
+        self.assertIn("Finish this original task", str(engine.model.messages[0]))
+        self.assertEqual(sum(r.get("kind") == "input" for r in root.rows), 1)
 
     def test_directory_check_respects_a_new_schedule_hold(self):
         engine = self.harness({"role": "assistant", "content": "Answered after the hold."}, hold=True)

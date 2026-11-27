@@ -4,12 +4,17 @@ from array import array
 from bisect import bisect_left
 from collections import deque
 from datetime import datetime, timezone
+import errno
 from itertools import islice
 import json
 from os import SEEK_END
 
 
 TURN_BOUNDARIES = frozenset({"usage", "error", "tools_started"})
+
+
+class TrajectoryReadUnavailable(OSError):
+    """A cold trajectory read could not get filesystem memory."""
 
 
 class Trajectory:
@@ -60,10 +65,15 @@ class Trajectory:
     def range(self, start, end):
         hot_start, hot = self.hot
         if start < min(end, hot_start):
-            with self.path.open("rb") as stream:
-                stream.seek(self.offsets[start])
-                for line in islice(stream, min(end, hot_start) - start):
-                    yield json.loads(line)
+            try:
+                with self.path.open("rb") as stream:
+                    stream.seek(self.offsets[start])
+                    for line in islice(stream, min(end, hot_start) - start):
+                        yield json.loads(line)
+            except OSError as error:
+                if error.errno != errno.ENOMEM:
+                    raise
+                raise TrajectoryReadUnavailable(*error.args) from error
         yield from hot[max(0, start - hot_start):max(0, end - hot_start)]
 
     def remember(self, offset, entry, size, *, cache=True):

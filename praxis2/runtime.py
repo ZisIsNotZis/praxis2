@@ -27,7 +27,7 @@ from .processes import Processes
 from .routed_model import REASONING_ROUTE, RoutedModel, RoutesWaiting
 from .tools import (REASONED_TOOLS, REASON_LIMIT, SPECS, Assignment, ToolError, ToolResult, WorkspaceTools,
                     check_tool_arguments, checkpoint_text, default_process_action, limit_text, write_atomic)
-from .trajectory import TURN_BOUNDARIES, Trajectory
+from .trajectory import TURN_BOUNDARIES, Trajectory, TrajectoryReadUnavailable
 from .work import COMMANDS, DIRECTORY_CHECK_S, RELEASE, Work, display_time, task_text, timer_started_at
 
 
@@ -2623,6 +2623,16 @@ class Harness:
                 self.revision += 1
                 self.changed.notify_all()
 
+    def defer_storage_turn(self, agent):
+        with self.changed:
+            agent.storage_retry_at = time.monotonic() + DIRECTORY_CHECK_S
+            if agent.queued_started_ms is None:
+                agent.queued_started_ms = agent.turn_started_ms or agent.grace_started_ms or time.time_ns() // 1_000_000
+            agent.turn_started_ms = None
+            agent.grace_started_ms = None
+            if self.balance_probe is agent:
+                self.balance_probe = None
+
     def execute_scheduled_turn(self, agent):
         try:
             if self.stop_event.is_set():
@@ -2637,15 +2647,12 @@ class Harness:
             except OSError:
                 storage_ready = False
             if not storage_ready:
-                with self.changed:
-                    agent.storage_retry_at = time.monotonic() + DIRECTORY_CHECK_S
-                    if agent.queued_started_ms is None:
-                        agent.queued_started_ms = agent.grace_started_ms or time.time_ns() // 1_000_000
-                    agent.grace_started_ms = None
-                    if self.balance_probe is agent:
-                        self.balance_probe = None
+                self.defer_storage_turn(agent)
                 return
             self.run_turn(agent)
+        except TrajectoryReadUnavailable:
+            LOG.warning("Trajectory read for %s could not allocate filesystem memory. Retrying.", agent.path)
+            self.defer_storage_turn(agent)
         except Exception:
             LOG.exception("Could not prepare a turn for %s", agent.directory)
             with self.changed:
@@ -2689,14 +2696,9 @@ class Harness:
             if waiting is None:
                 self.bind_context(agent)
             self.flush(agent)
-            # Visibility events added during binding are included in this request.
-            agent.due = None
-            agent.grace_due = None
-            agent.grace_started_ms = None
             projected_user_rows = []
             categories = {}
             forced = agent.forced
-            agent.forced = None
             cutoff = self.work.sequence
             if waiting is None:
                 native_replay = getattr(self.model, "replay", None) == "native"
@@ -2715,6 +2717,11 @@ class Harness:
                     if RESPONSES_REPLAY in message or REASONING_ROUTE in message else message
                     for message in messages
                 ] if native_replay else messages
+            # Consume the wake and any forced checkpoint only after the request is ready.
+            agent.due = None
+            agent.grace_due = None
+            agent.grace_started_ms = None
+            agent.forced = None
             input_through = len(agent.rows)
             agent.input_through = input_through  # A subsequent event can arrive before this request's receipt.
             inspect = agent.inspect_assignment
