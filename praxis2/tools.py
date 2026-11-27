@@ -1320,7 +1320,8 @@ class WorkspaceTools:
         For any assignment with a still-applicable saved checkpoint, set reuse_memory=true. This also
         works for open assignments and covers a child delivering before your dispatch arrives. For a
         new or idle child without an applicable checkpoint, give compact as your complete replacement.
-        Put each child's specific outcome in its task.
+        Put each child's specific outcome in its task. Give parallel writers distinct output directories,
+        normally their own. Let one owner integrate their results into shared files.
         Identify children by path. Use IDs from dispatch receipts or live status with history(task_id=...).
         Leave the active assignment list to the harness.
         For a child-specific update, put the decision, constraint, or correction in its task.
