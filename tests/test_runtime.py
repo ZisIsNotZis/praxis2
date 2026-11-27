@@ -1126,8 +1126,8 @@ class RuntimeTest(unittest.TestCase):
         self.assertIn("closes every open assignment", confirmation)
         self.assertIn("only when every listed assignment is resolved", confirmation)
         self.assertIn("compact with completed_task_ids", confirmation)
-        for task_id in result["task_ids"]:
-            self.assertIn(f"#{task_id}", confirmation)
+        for task_id, assignment in zip(result["task_ids"], ("one", "two")):
+            self.assertIn(f"#{task_id}: {assignment}", confirmation)
         for text in ("one", "two", "A decision I need later."):
             self.assertIn(text, result["content"])
         self.assertEqual(self.harness_message(engine, 2).count("A decision I need later."), 1)
@@ -1194,6 +1194,34 @@ class RuntimeTest(unittest.TestCase):
         self.assertIn("Verified the output independently.", parent_reply)
         self.assertEqual(root.last_assistant["content"], "I reviewed the delivery.")
         self.assertIn("child: idle", WorkspaceTools(engine, root).tasks([]).splitlines())
+
+    def test_child_delivery_confirmation_restates_the_parents_own_outcome(self):
+        outcome = "Deliver a picture whose action a first-time reader can understand."
+        child_assignment = "Describe what you see in this one frame."
+        child_result = "The chair is clear. I cannot tell who is yielding."
+
+        engine = self.harness({"role": "assistant", "content": "", "tool_calls": [call(
+            "dispatch", "tasks", compact="Work on the picture.", wait_for_event=True,
+            tasks=[{"path": "reader", "task": child_assignment}])]},
+            {"role": "assistant", "content": child_result},
+            {"role": "assistant", "content": child_result},
+            {"role": "assistant", "content": child_result},
+            {"role": "assistant", "content": "Save the verified picture and how to rebuild it."})
+        root = engine.agents["/"]
+        (root.directory / "reader").mkdir()
+        with engine.changed:
+            engine.user_input(root.path, outcome, track_task=True)
+            parent_id = engine.work.states[root.path].tasks[0]["id"]
+        self.assertTrue(engine.wait_for_idle(8)["idle"])
+        self.assertEqual(len(engine.model.messages), 5)
+        parent_confirmation = engine.model.messages[4]
+        self.assertIn(child_result, self.harness_message(engine, 4))
+        prompt = parent_confirmation[-1]["content"]
+        self.assertIn("Your own open assignments", prompt)
+        self.assertIn(f"#{parent_id}: {outcome}", prompt)
+        self.assertIn("A child's report is evidence for your work", prompt)
+        self.assertNotIn(child_assignment, prompt)
+        self.assertNotIn(child_result, prompt)
 
     def test_new_child_reuses_a_saved_checkpoint_across_restart(self):
         directory = self.folder.name

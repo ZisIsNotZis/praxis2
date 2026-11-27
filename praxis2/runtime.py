@@ -2464,9 +2464,20 @@ class Harness:
                            "active Harness-held items stay open.")
             else:
                 assignment_ids = ", ".join(f"#{task['id']}" for task in state.tasks)
+                first, *updates = state.tasks
+                grounding = []
+                for task in (first, updates[-1]) if updates else (first,):
+                    excerpt = self.assignment_preview(task, 320, 160)
+                    body = excerpt["preview"] if "preview" in excerpt else task_text(task, include_time=False)
+                    grounding.append(f"- #{task['id']}: {body}")
+                if len(updates) > 1:
+                    earlier = ", ".join(f"#{task['id']}" for task in updates[:-1])
+                    grounding.append(f"- Other open assignments: {earlier}. Read with history(task_id=...).")
                 prompt = (f"There are no active dependencies. A second reply without tools closes every open "
-                          f"assignment ({assignment_ids}) and puts you in idle. Re-read the goals and requirements. "
-                          "What evidence shows the intended outcomes work at the required quality? "
+                          f"assignment ({assignment_ids}) and puts you in idle.\nYour own open assignments:\n"
+                          + "\n".join(grounding) + "\n"
+                          "A child's report is evidence for your work. Before you close your own assignment, "
+                          "check what a person can now do or see because of the work and what remains open. "
                           "Deliver this way only when every listed assignment is resolved. ")
                 if len(state.tasks) > 1:
                     prompt += ('If only some assignments are ready, call compact with completed_task_ids '
