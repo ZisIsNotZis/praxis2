@@ -3579,6 +3579,26 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(len(engine.model.messages), 3)
         self.assertIn("exited with code 0", str(engine.model.messages[1]))
 
+    def test_checkpoint_with_only_preview_processes_remains_runnable(self):
+        engine = self.harness({"role": "assistant", "content": "", "tool_calls": [
+            call("checkpoint", "compact", compact="The previews are available.", wait_for_event=True),
+        ]}, hold=True)
+        root = engine.agents["/"]
+        previews = {
+            42424: {"agent": root.path, "name": "baseline", "pid": 42424, "deadline": 0, "interval": 0},
+            42425: {"agent": root.path, "name": "candidate", "pid": 42425, "deadline": 0, "interval": 0},
+        }
+        with engine.changed:
+            engine.user_input("/", "Keep comparing the two previews.", track_task=True)
+            root.due = root.grace_due = None
+        with patch.dict(engine.processes.running, previews):
+            self.assertEqual(engine.work.dependencies(root), {"processes": ["baseline", "candidate"]})
+            self.assertTrue(engine.perform_turn(root, engine.messages(root), len(root.rows), cutoff=engine.work.sequence))
+        self.assertTrue(root.usage["compacted"])
+        self.assertTrue(root.usage["follow"])
+        self.assertTrue(engine.work.active(root.path))
+        self.assertIn("Keep working with the preview", root.rows[-1]["content"])
+
     def test_compact_can_wait_for_a_live_child(self):
         child_started, child_release = threading.Event(), threading.Event()
 

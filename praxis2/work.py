@@ -220,7 +220,10 @@ class Work:
                                                   ("processes", processes), ("timers", timers)) if values}
 
     def can_wait(self, agent):
-        return bool(self.dependencies(agent).keys() - {"paused_subagents"})
+        dependencies = self.dependencies(agent)
+        return bool(dependencies.keys() - {"paused_subagents", "processes"}) or any(
+            self.engine.processes.has_timeout_notice(process) for process in self.processes(agent)
+        )
 
     def note(self, agent, name):
         state = self.states.get(agent.path)

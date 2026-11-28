@@ -2449,8 +2449,12 @@ class Harness:
             result.append(row("_meta", "", kind="usage", usage=usage, run_started_ms=agent.turn_started_ms))
             if checkpoint_wait_unavailable:
                 detail = "Continue from the checkpoint, or schedule a reminder to check a concrete dependency."
-                if self.work.dependencies(agent).get("paused_subagents"):
+                dependencies = self.work.dependencies(agent)
+                if dependencies.get("paused_subagents"):
                     detail += " Paused children cannot wake you on their own. Inspect, resume, reassign, or withdraw their work."
+                if dependencies.get("processes"):
+                    detail += (" A running preview or a command without a pending timeout reminder may stay open. "
+                               "Keep working with the preview, or wait explicitly for a finite command with process status.")
                 result.append(row("user", "Checkpoint saved. This assignment has no event to wait for. " + detail,
                                   kind="checkpoint_wait_unavailable", source="harness", priority=None))
             self.append(agent, result)

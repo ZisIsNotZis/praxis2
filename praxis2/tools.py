@@ -1510,7 +1510,8 @@ class WorkspaceTools:
         Use completed_task_ids to deliver a verified subset with its acceptance evidence while
         keeping at least one assignment open. If a dependency owns your next move, set
         wait_for_event=true. An open assignment continues from the saved checkpoint when there is
-        no dependency or scheduled wake. When your checkpoint still holds, you can wait from a status call.
+        no runnable child, timer, pending process timeout reminder or other scheduled wake. A preview
+        can stay open while you continue. Use process status with wait_for_event for a finite command.
         """
         summary = checkpoint_text(compact)
         if summary is None or type(wait_for_event) is not bool:
