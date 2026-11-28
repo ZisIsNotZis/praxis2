@@ -2317,6 +2317,7 @@ class Harness:
         loaded_in_batch = set()
         images = []
         wait_for_event = False
+        checkpoint_wait = False
         tool_failed = False
         spawned = 0
         running_log_read = None
@@ -2335,12 +2336,13 @@ class Harness:
                 response = f"error: {exc}"
                 tool_failed = True
             else:
-                wait_for_event |= ((name in {"compact", "tasks", "process"} and args.get("wait_for_event") is True) or
+                if name == "compact":
+                    checkpoint_wait |= args.get("wait_for_event") is True
+                    continue
+                wait_for_event |= ((name in {"tasks", "process"} and args.get("wait_for_event") is True) or
                                    (name == "start_process" and args.get("wait_for_exit") is True))
                 if name == "process" and args.get("action", "spawn") == "spawn":
                     spawned += 1
-                if name == "compact":
-                    continue
             retained.append(call)
             tool_meta = {}
             if isinstance(response, ToolResult):
@@ -2391,14 +2393,20 @@ class Harness:
             result.append(row("user", [{"type": "text", "text": "Image from the preceding read call:"}, *images],
                               kind="tool_image"))
         agent.last_running_log_read = None if wait_on_log else running_log_read
-        follow = bool(calls) and (tool_failed or not (wait_for_event or wait_on_log))
         usage["work_ms"] = round((time.monotonic() - started) * 1000)
-        usage["follow"] = follow
         with self.changed:
             if self.discard_unavailable_turn(agent, assistant, usage):
                 return False
             if not calls and self.discard_superseded_turn(agent, assistant, usage, started):
                 return False
+            checkpoint_wait_unavailable = False
+            if checkpoint_wait and not (tool_failed or wait_for_event or wait_on_log):
+                state = self.work.states.get(agent.path)
+                wait_for_event = (not state or not state.tasks or agent.wake_at is not None
+                                  or bool(self.work.dependencies(agent)))
+                checkpoint_wait_unavailable = not wait_for_event
+            follow = bool(calls) and (tool_failed or not (wait_for_event or wait_on_log))
+            usage["follow"] = follow
             usage["compacted"] = agent.summary_version != starting_version
             assistant.pop("tool_calls", None)
             if retained:
@@ -2411,6 +2419,10 @@ class Harness:
                 for entry in result:
                     entry["compact_version"] = agent.summary_version
             result.append(row("_meta", "", kind="usage", usage=usage, run_started_ms=agent.turn_started_ms))
+            if checkpoint_wait_unavailable:
+                result.append(row("user", "Checkpoint saved. This assignment has no event to wait for. "
+                                  "Continue from the checkpoint, or schedule a reminder to check a concrete dependency.",
+                                  kind="checkpoint_wait_unavailable", source="harness", priority=None))
             self.append(agent, result)
             agent.usage = usage
             if follow and spawned == len(calls) and agent.grace_due is None:

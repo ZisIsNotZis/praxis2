@@ -1850,11 +1850,15 @@ class RuntimeTest(unittest.TestCase):
                               {"role": "assistant", "content": "Reviewed stop"})
         root = engine.agents["/"]
         (root.directory / "branch" / "leaf").mkdir(parents=True)
-        engine.dispatch_tasks(root, [{"path": "branch", "task": "branch work"}], compact="Branch background")
-        branch = engine.agents["/branch"]
+        with engine.changed:
+            engine.dispatch_tasks(root, [{"path": "branch", "task": "branch work"}], compact="Branch background")
+            branch = engine.agents["/branch"]
+            engine.work.memory(branch, "review", "Check the branch draft", 60, 1, "deadline")
         self.wait_for(lambda: not branch.active and branch.summary is not None)
-        engine.dispatch_tasks(branch, [{"path": "leaf", "task": "leaf work"}], compact="Leaf background")
-        leaf = engine.agents["/branch/leaf"]
+        with engine.changed:
+            engine.dispatch_tasks(branch, [{"path": "leaf", "task": "leaf work"}], compact="Leaf background")
+            leaf = engine.agents["/branch/leaf"]
+            engine.work.memory(leaf, "review", "Check the leaf draft", 60, 1, "deadline")
         self.wait_for(lambda: not leaf.active and leaf.summary is not None)
         engine.dispatch_tasks(root, [{"path": "branch", "task": "/compact"}])
         self.wait_for(lambda: len(engine.model.messages) >= 4 and not branch.active)
@@ -1862,9 +1866,7 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(engine.model.tool_names[2], set())
         self.assertIn("branch work", self.harness_message(engine, 2))
         self.assertIn("branch work", self.harness_message(engine, 3))
-        with engine.changed:
-            engine.work.memory(leaf, "review", "Check draft", 60, 1, "deadline")
-            engine.dispatch_tasks(root, [{"path": "branch", "task": "/decommission"}])
+        engine.dispatch_tasks(root, [{"path": "branch", "task": "/decommission"}])
         self.assertTrue(engine.wait_for_idle(7)["idle"])
         self.assertEqual(engine.model.tool_names[4:6], [set(), set()])
         self.assertEqual(leaf.summary, "Leaf final")
@@ -2163,8 +2165,10 @@ class RuntimeTest(unittest.TestCase):
             return reply, {"prompt_tokens": 100}
 
         with patch.object(engine.model, "complete", side_effect=answer):
-            engine.dispatch_tasks(root, [{"path": "child", "task": "Old assignment"}], compact="Context")
-            child = engine.agents["/child"]
+            with engine.changed:
+                engine.dispatch_tasks(root, [{"path": "child", "task": "Old assignment"}], compact="Context")
+                child = engine.agents["/child"]
+                engine.work.memory(child, "review", "Check the old result", 60, 1, "deadline")
             self.wait_for(lambda: child.summary == "Old work waiting" and not child.active)
             engine.processes.start(child, "process", WorkspaceTools(engine, child),
                                    [sys.executable, "-u", "-c", "import time; print('partial'); time.sleep(30)"])
@@ -2477,8 +2481,10 @@ class RuntimeTest(unittest.TestCase):
         root = engine.agents["/"]
         directory = root.directory / "project"
         directory.mkdir()
-        engine.dispatch_tasks(root, [{"path": "project", "task": "Check"}], compact="Goal")
-        member = engine.agents["/project"]
+        with engine.changed:
+            engine.dispatch_tasks(root, [{"path": "project", "task": "Check"}], compact="Goal")
+            member = engine.agents["/project"]
+            engine.work.memory(member, "review", "Check the project result", 60, 1, "deadline")
         self.wait_for(lambda: member.summary == "Working memory" and not member.active)
         engine.dispatch_tasks(root, [{"path": "project", "task": "/decommission"}])
         self.assertTrue(engine.wait_for_idle(5)["idle"])
@@ -3463,10 +3469,130 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(len(engine.model.messages), 2)
         self.assertIn("Waiting for new information.", engine.model.messages[-1][1]["content"])
 
+    def test_compact_keeps_work_moving_when_the_assignment_has_nothing_to_wait_for(self):
+        checkpoint = "The old edition is closed. Verify the new edition next."
+
+        def park_at_restart_boundary(messages, tools, **options):
+            with engine.changed:
+                engine.hold = True
+            return ({
+                "role": "assistant", "content": "", "reasoning_content": "A private summary.",
+                "tool_calls": [call("checkpoint", "compact", compact=checkpoint, wait_for_event=True)],
+            }, {"prompt_tokens": 100, "terminal_public_text": False})
+
+        engine = self.harness()
+        root = engine.agents["/"]
+        with patch.object(engine.model, "complete", side_effect=park_at_restart_boundary) as complete:
+            engine.user_input("/", "Verify the current edition.", track_task=True)
+            self.wait_for(lambda: root.summary == checkpoint and not root.active)
+            self.assertEqual(complete.call_count, 1)
+        self.assertTrue(engine.work.active(root.path))
+        self.assertFalse(engine.work.dependencies(root))
+        self.assertTrue(root.usage["compacted"])
+        self.assertTrue(root.usage["follow"])
+        self.assertIsNone(root.own_delivery_row)
+        self.assertFalse(any(entry.get("kind") == "error" for entry in root.rows))
+        engine.close()
+
+        reopened = self.harness({"role": "assistant", "content": "The new edition is verified."},
+                                {"role": "assistant", "content": "Keep the verification evidence."})
+        self.assertTrue(reopened.wait_for_idle(4)["idle"])
+        self.assertEqual(len(reopened.model.messages), 2)
+        self.assertTrue(any("no event to wait for" in str(item["content"]) for item in reopened.model.messages[0]))
+        self.assertFalse(reopened.work.active("/"))
+
+    def test_compact_can_wait_for_a_reminder_added_later_in_the_same_batch(self):
+        engine = self.harness(
+            {"role": "assistant", "content": "", "tool_calls": [
+                call("checkpoint", "compact", compact="Check when the planned reminder arrives.", wait_for_event=True),
+                call("timer", "memory", name="review", content="Review now.", timer_period_s=60),
+            ]},
+            {"role": "assistant", "content": "The reminder arrived and the review is verified."},
+            {"role": "assistant", "content": "The review is complete."},
+        )
+        root = engine.agents["/"]
+        engine.user_input("/", "Review the result when it is due.", track_task=True)
+        self.wait_for(lambda: root.usage and root.usage.get("compacted") and not root.active)
+        self.assertFalse(root.usage["follow"])
+        self.assertEqual(engine.work.dependencies(root), {"timers": ["review"]})
+        self.assertEqual(len(engine.model.messages), 1)
+        self.assertIsNone(root.wake_at)
+        with engine.changed:
+            timer = engine.work.note(root, "review")
+            engine.work.update_timers(root, engine.work.states[root.path], timer["due"] + 1)
+            engine.work.deliver()
+        self.assertTrue(engine.wait_for_idle(4)["idle"])
+        self.assertEqual(len(engine.model.messages), 3)
+
+    def test_compact_can_wait_for_a_managed_process(self):
+        program = ("from pathlib import Path\n"
+                   "import time\n"
+                   "for _ in range(200):\n"
+                   "    if Path('finish-check').is_file():\n"
+                   "        break\n"
+                   "    time.sleep(.02)\n"
+                   "else:\n"
+                   "    raise SystemExit(7)\n")
+        engine = self.harness(
+            {"role": "assistant", "content": "", "tool_calls": [
+                call("checkpoint", "compact", compact="Wait for the test result.", wait_for_event=True),
+                call("check", "process", name="review", argv=[sys.executable, "-c", program], report_interval_s=0),
+            ]},
+            {"role": "assistant", "content": "The check succeeded."},
+            {"role": "assistant", "content": "The review is complete."},
+        )
+        root = engine.agents["/"]
+        gate = root.directory / "finish-check"
+        self.addCleanup(gate.touch)
+        engine.user_input("/", "Review the test result.", track_task=True)
+        self.wait_for(lambda: root.usage and root.usage.get("compacted") and not root.active)
+        self.assertFalse(root.usage["follow"])
+        self.assertEqual(engine.work.dependencies(root), {"processes": ["review"]})
+        self.assertEqual(len(engine.model.messages), 1)
+        gate.touch()
+        self.assertTrue(engine.wait_for_idle(4)["idle"])
+        self.assertEqual(len(engine.model.messages), 3)
+        self.assertIn("exited with code 0", str(engine.model.messages[1]))
+
+    def test_compact_can_wait_for_a_live_child(self):
+        child_started, child_release = threading.Event(), threading.Event()
+
+        def review_child():
+            child_started.set()
+            if not child_release.wait(4):
+                raise AssertionError("Child review was not released.")
+            return {"role": "assistant", "content": "The report is correct."}
+
+        engine = self.harness(
+            {"role": "assistant", "content": "", "tool_calls": [
+                call("dispatch", "tasks", tasks=[{"path": "reviewer", "task": "Check the report."}],
+                     compact="Wait for the independent reviewer."),
+                call("checkpoint", "compact", compact="Use the review to decide.", wait_for_event=True),
+            ]},
+            review_child,
+            {"role": "assistant", "content": "The report has independent evidence."},
+            {"role": "assistant", "content": "The review confirms the result."},
+            {"role": "assistant", "content": "The report is ready."},
+        )
+        self.addCleanup(child_release.set)
+        root = engine.agents["/"]
+        (root.directory / "reviewer").mkdir()
+        engine.user_input("/", "Independently verify the report.", track_task=True)
+        self.assertTrue(child_started.wait(4))
+        self.wait_for(lambda: root.usage and root.usage.get("compacted") and not root.active)
+        self.assertFalse(root.usage["follow"])
+        self.assertEqual(engine.work.dependencies(root), {"subagents": ["reviewer"]})
+        self.assertEqual(len(engine.model.messages), 2)
+        child_release.set()
+        self.assertTrue(engine.wait_for_idle(4)["idle"])
+        self.assertEqual(len(engine.model.messages), 5)
+        self.assertIn("delivered assignments", str(engine.model.messages[3]))
+
     def test_visibility_update_in_current_request_does_not_schedule_another_turn(self):
         engine = self.harness({"role": "assistant", "content": "Done."},
                               {"role": "assistant", "content": "", "tool_calls": [
                                   call("save", "compact", compact="Waiting for review.", wait_for_event=True),
+                                  call("review", "memory", name="review", content="Check the review evidence.", timer_period_s=60),
                               ]})
         root = engine.agents["/"]
         child = root.directory / "retired"
@@ -3478,7 +3604,7 @@ class RuntimeTest(unittest.TestCase):
         self.assertIn("/retired", root.known_visible)
         child.rename(root.directory / "archived")
 
-        engine.user_input("/", "Save state and await my review.", track_task=True)
+        engine.user_input("/", "Save state and check the review again at the deadline.", track_task=True)
         self.wait_for(lambda: root.summary == "Waiting for review." and not root.active)
 
         self.assertIn("Agents no longer visible: retired", "\n".join(
