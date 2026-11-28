@@ -6677,6 +6677,26 @@ sys.exit(7)
         self.assertEqual(totals["priced"], 3)
         self.assertEqual(totals["cost_nano"], 968_000)
 
+    def test_token_pricing_uses_the_shared_beijing_calendar_across_years(self):
+        from praxis2.billing import token_cost
+        from praxis2.metrics import milliseconds
+
+        usage = {"pricing_model": "flash", "cache_hit_tokens": 100,
+                 "cache_miss_tokens": 200, "completion_tokens": 10}
+        off_peak = {"input_hit": 2_000, "input_miss": 200_000, "output": 40_000}
+        peak = {part: cost * 2 for part, cost in off_peak.items()}
+        for when, expected in (
+            ("2026-08-16T23:59:59+08:00", None),
+            ("2026-08-17T00:00:00+08:00", off_peak),
+            ("2027-01-01T09:30:00+08:00", off_peak),
+            ("2027-01-04T09:30:00+08:00", peak),
+            ("2027-01-04T12:00:00+08:00", off_peak),
+            ("2028-01-01T00:00:00+08:00", None),
+        ):
+            with self.subTest(when=when):
+                at = milliseconds(when)
+                self.assertEqual(token_cost(usage, at, at), expected)
+
     def test_search_and_fetch_record_only_billable_results_on_tool_rows(self):
         from io import BytesIO
 

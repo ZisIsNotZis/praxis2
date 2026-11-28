@@ -1,21 +1,22 @@
 """DeepSeek's published onshore RMB rates. Amounts are integer nano-yuan."""
 
-from datetime import datetime, timezone
+from datetime import datetime
 
-from .deepseek_tariff import next_off_peak
+from .deepseek_tariff import BEIJING, STATUTORY_DAYS, next_off_peak
 
 
 FLASH = {"deepseek-flash", "deepseek-v4-flash", "deepseek-v4-flash-vision-exp"}
 TOKEN_RATES = {"flash": (40, 2_000, 8_000), "pro": (300, 9_000, 27_000)}
 TOKEN_PARTS = ("input_hit", "input_miss", "output")
 WEB_CALL_NANO = 5_000_000
+TARIFF_START = datetime(2026, 8, 17, tzinfo=BEIJING)
 
 
 def tariff_band(ms):
-    utc = datetime.fromtimestamp(ms / 1000, timezone.utc)
-    if utc.year != 2026 or utc < datetime(2026, 8, 16, 16, tzinfo=timezone.utc):
-        return None
     timestamp = ms / 1000
+    local = datetime.fromtimestamp(timestamp, BEIJING)
+    if local < TARIFF_START or local.year not in STATUTORY_DAYS:
+        return None
     return "peak" if next_off_peak(timestamp) > timestamp else "off_peak"
 
 
