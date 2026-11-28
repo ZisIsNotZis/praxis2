@@ -812,6 +812,10 @@ class Harness:
             parent = directory_key(self.root, parent_directory) if parent_directory else None
             if path in self.agents:
                 raise ToolError(f"Duplicate Agent directory: {directory}")
+            if (self.work.open_directory_assignment(path) is not None
+                    and self.work.directory_is_missing(directory / ".praxis2") is True):
+                # The durable assignment survives, but its former trajectory cannot be reconstructed here.
+                continue
             if path != "/" and not self.work.retired(path):
                 self.take_directory_lock(directory)
             self.agents[path] = self.prepare_agent(path, directory, parent,
@@ -1721,6 +1725,10 @@ class Harness:
                 path = self.resolve_agent_path(agent, path, require_existing=False)
                 location = self.child_location(agent, path)
                 target = self.agents.get(path)
+                if (operation == "run" and self.work.open_directory_assignment(path) is not None
+                        and self.work.directory_is_missing(location / ".praxis2") is True):
+                    label = self.relative_agent_path(agent, path)
+                    raise ToolError(f"Restore the work records for {label} before resuming its saved assignments.")
                 brief_only = item.get("brief_only", False)
                 if type(brief_only) is not bool:
                     raise ToolError("brief_only must be boolean.")

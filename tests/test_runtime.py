@@ -5361,6 +5361,39 @@ sys.exit(7)
             self.assertFalse(state.directory_missing)
             self.assertEqual([task["id"] for task in state.tasks], [task_id])
 
+    def test_restart_preserves_assignments_when_only_the_child_records_are_missing(self):
+        folder = Path(self.folder.name).resolve()
+        project = folder / "project"
+        project.mkdir()
+        metadata = project / ".praxis2"
+        retained = project / ".saved-review"
+        previous = Harness(folder, ScriptedModel([]), hold=True)
+        try:
+            parent = previous.agents["/"]
+            previous.dispatch_tasks(parent, [{"path": "project", "task": "Verify the original review."}],
+                                    compact="Shared plan.")
+            task_id = previous.work.states["/project"].tasks[0]["id"]
+        finally:
+            previous.close()
+        metadata.rename(retained)
+
+        with patch("praxis2.work.DIRECTORY_CHECK_S", .03):
+            engine = Harness(folder, ScriptedModel([]), hold=True)
+            self.addCleanup(engine.close)
+            root = engine.agents["/"]
+            self.wait_for(lambda: engine.work.states["/project"].directory_missing)
+            self.assertNotIn("/project", engine.agents)
+            self.assertFalse(metadata.exists())
+            with self.assertRaisesRegex(ToolError, "Restore the work records"):
+                engine.dispatch_tasks(root, [{"path": "project", "task": "Resume."}], structured=True)
+            self.assertFalse(metadata.exists())
+            self.assertIn("Verify the original review.", WorkspaceTools(engine, root).history(task_id=task_id))
+            retained.rename(metadata)
+            self.wait_for(lambda: not engine.work.states["/project"].directory_missing)
+            engine.dispatch_tasks(root, [{"path": "project", "task": "Review the recovered result."}], structured=True)
+            self.assertIn("/project", engine.agents)
+            self.assertEqual(engine.work.states["/project"].tasks[0]["id"], task_id)
+
     def test_late_model_reply_cannot_recreate_a_missing_workspace(self):
         entered, release = threading.Event(), threading.Event()
 

@@ -658,8 +658,9 @@ class Work:
             label = Path(os.path.relpath(directory, recipient)).as_posix()
             ids = ", ".join(f"#{task['id']}" for task in state.tasks if task["issuer"] == issuer)
             if missing:
-                body = (f"Agent {label}'s directory is unavailable. Open assignments {ids} still need resolution. "
-                        "Check what was archived or restore the directory before accepting the work.")
+                body = (f"Agent {label}'s directory or work records are unavailable. "
+                        f"Open assignments {ids} still need resolution. "
+                        "Check what was archived or restore the work records before resuming.")
             else:
                 body = f"Agent {label}'s directory is available again. Check its open assignments {ids}."
             self.emit(issuer, body, "assignment_directory", path, source_relative=label)
@@ -675,7 +676,10 @@ class Work:
                       for path in self.states if (state := self.open_directory_assignment(path)) is not None]
         updates = []
         for path, state, task_ids, before in checks:
-            missing = self.directory_is_missing(engine.root / path.lstrip("/"))
+            directory = engine.root / path.lstrip("/")
+            missing = self.directory_is_missing(directory)
+            if missing is False:
+                missing = self.directory_is_missing(directory / ".praxis2")
             if missing is not None and missing != before:
                 updates.append((path, state, task_ids, before, missing))
         with engine.changed:
