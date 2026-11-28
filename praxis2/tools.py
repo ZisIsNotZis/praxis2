@@ -1431,6 +1431,7 @@ class WorkspaceTools:
     def tasks(self, tasks: list[Assignment], compact: str | None = None, reason: BriefReason = "", *,
               wait_for_event: bool = False, reuse_memory: bool = False):
         """Delegate independent outcomes to direct children using their directories.
+        For a new child, create its directory within your own before calling tasks.
         A status check is tasks: []. Use it when you need live status to decide what to assign or review.
         Wait means work is still open. A successful dispatch receipt confirms the assignment was recorded.
         When children can proceed and your next decision needs their results, set wait_for_event=true on

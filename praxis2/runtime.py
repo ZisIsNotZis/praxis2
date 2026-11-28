@@ -879,7 +879,7 @@ class Harness:
         directory = self.root / path.lstrip("/")
         return Path(os.path.relpath(directory, receiver.directory)).as_posix()
 
-    def resolve_agent_path(self, agent, path, *, default_parent=False):
+    def resolve_agent_path(self, agent, path, *, default_parent=False, require_existing=True):
         if path is None or path == "":
             parent = self.owner_parent(agent) if default_parent else None
             if parent is None:
@@ -891,7 +891,7 @@ class Harness:
         if supplied.anchor and not supplied.is_absolute():
             raise ToolError("Use a full absolute path or a path relative to your directory.")
         location = (agent.directory / supplied).resolve()
-        if not location.is_relative_to(self.root) or not location.is_dir():
+        if not location.is_relative_to(self.root) or (require_existing and not location.is_dir()):
             raise ToolError(f"No Agent directory in this workspace at {path}.")
         relative = location.relative_to(self.root)
         if any(part.casefold() in {".git", ".praxis2"} for part in relative.parts):
@@ -1596,6 +1596,9 @@ class Harness:
         label = self.relative_agent_path(agent, path)
         try:
             location = (self.root / path[1:]).resolve(strict=True)
+        except FileNotFoundError as exc:
+            raise ToolError(f"Child directory {label} does not exist. Create it inside your directory "
+                            "or select an existing directory before retrying tasks.") from exc
         except OSError as exc:
             raise ToolError(f"Cannot resolve child directory {label}: {exc}") from exc
         if not location.is_dir() or not location.is_relative_to(agent.directory) or location == agent.directory:
@@ -1692,7 +1695,7 @@ class Harness:
                     raise ToolError(f"Task entry {index} exceeds 16,000 characters. Give the outcome and essential constraints.")
                 if operation != "run" and task not in (None, ""):
                     raise ToolError(f'state="{operation}" does not take task text.')
-                path = self.resolve_agent_path(agent, path)
+                path = self.resolve_agent_path(agent, path, require_existing=False)
                 location = self.child_location(agent, path)
                 target = self.agents.get(path)
                 if (operation != "run" or (not structured and task in COMMANDS)) and (

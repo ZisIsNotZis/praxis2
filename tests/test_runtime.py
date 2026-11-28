@@ -1325,11 +1325,15 @@ class RuntimeTest(unittest.TestCase):
     def test_task_errors_point_to_the_single_dispatch_that_can_be_retried(self):
         engine = self.harness()
         root = engine.agents["/"]
-        (root.directory / "child").mkdir()
         tools = WorkspaceTools(engine, root)
         task = {"path": "child", "task": "Verify the ordinary import path."}
         with engine.changed:
             engine.draining = True
+            with self.assertRaisesRegex(ToolError, r"Child directory child does not exist. Create it"):
+                tools.tasks([task], compact="Current memory.")
+            self.assertIsNone(root.summary)
+            self.assertFalse((root.directory / "child").exists())
+            (root.directory / "child").mkdir()
             with self.assertRaisesRegex(ToolError, r'Task entry 1 needs nonempty task text'):
                 tools.tasks([{"path": "child", "state": "run"}], compact="Current memory.")
             with self.assertRaisesRegex(ToolError, r'Task entry 1 has unknown fields: task_id'):
