@@ -1223,7 +1223,7 @@ class RuntimeTest(unittest.TestCase):
             self.assertIn("message", {t["function"]["name"] for t in engine.tool_specs(child)})
             self.assertEqual(engine.invoke(child, WorkspaceTools(engine, child), "msg", "message",
                                            {"content": "Try the import preview.", "reason": "Validate the workflow."}),
-                             "Message sent to ...")
+                             'Message sent to your parent at "..".')
             update = next(r for r in parent.rows if r.get("kind") == "agent_message")
             self.assertEqual(update["priority"], "high")
             self.assertEqual(update["content"], "Message from Agent child:\nTry the import preview.\nReason: Validate the workflow.")

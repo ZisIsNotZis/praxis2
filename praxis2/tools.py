@@ -1460,8 +1460,9 @@ class WorkspaceTools:
                                           structured=True, reuse_memory=reuse_memory)
 
     def message(self, content: str, reason: BriefReason = ""):
-        """Send your parent a question that changes direction or something they can try.
+        """Send a message to your direct parent about a decision they own or a result they can try.
         Include your recommendation or what to look for. Continue independent work while the assignment stays open.
+        For feedback on your child's work, leave it with the shared evidence. Use tasks when the assignment changes.
         """
         if not isinstance(content, str) or not content.strip() or len(content) > 8_000:
             raise ToolError("Provide nonempty message content of at most 8,000 characters.")
@@ -1477,7 +1478,7 @@ class WorkspaceTools:
             engine.work.emit(parent, body, "agent_message", agent.path, source_relative=sender)
             engine.work.save(())
             engine.work.deliver()
-        return f"Message sent to {engine.relative_agent_path(agent, parent)}."
+        return f'Message sent to your parent at "{engine.relative_agent_path(agent, parent)}".'
 
     def memory(self, name: Annotated[str, {"maxLength": NOTE_NAME_LIMIT}],
                content: Annotated[str | None, {"maxLength": NOTE_LIMIT}] = None, timer_period_s: Size = 0,
