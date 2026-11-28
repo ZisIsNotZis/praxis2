@@ -37,6 +37,12 @@ class InstanceUnavailable(SystemExit):
     """The local connection failed before a complete reply arrived."""
 
 
+class HTTPResponseError(SystemExit):
+    def __init__(self, status, message):
+        self.status = status
+        super().__init__(message or f"Praxis2 returned HTTP {status}.")
+
+
 def client(port, route, params=None, body=None, *, timeout=10):
     url = f"http://127.0.0.1:{port}/api/{route}"
     if params:
@@ -47,7 +53,7 @@ def client(port, route, params=None, body=None, *, timeout=10):
         with urlopen(request, timeout=timeout) as response:
             return json.load(response)
     except HTTPError as exc:
-        raise SystemExit(exc.read().decode("utf-8", errors="replace")) from None
+        raise HTTPResponseError(exc.code, exc.read().decode("utf-8", errors="replace")) from None
     except TimeoutError:
         raise InstanceUnavailable(f"Praxis2 timed out on port {port} waiting for {route}.") from None
     except (URLError, ConnectionError, IncompleteRead) as exc:
@@ -72,6 +78,9 @@ def watch_project(port, *, path=None, cursor=None, follow_root=None):
             reply = client(port, "watch", request, timeout=timeout)
         except InstanceUnavailable:
             if root is None:
+                raise
+        except HTTPResponseError as exc:
+            if root is None or exc.status not in (502, 503, 504):
                 raise
         else:
             if root is not None and reply.get("workspace") != root:

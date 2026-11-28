@@ -29,7 +29,7 @@ from praxis2.model import ConcurrencyLimit, CredentialsUnavailable, Insufficient
 from praxis2.processes import Processes
 from praxis2.routed_model import RoutesWaiting
 from praxis2.runtime import Agent, Harness, acquire_lock, row
-from praxis2.server import Server
+from praxis2.server import Handler, Server
 from praxis2.tools import ToolError, WorkspaceTools, declare_function
 from praxis2.trajectory import Trajectory
 from praxis2.work_store import WorkStore
@@ -7534,11 +7534,24 @@ sys.exit(7)
                 expected = engine.wait_for_changes(cursor, 0)
                 time.sleep(1.2)
                 self.assertIsNone(watcher.poll())
-                with Server(("127.0.0.1", port), engine) as server:
+                unavailable = threading.Event()
+                handle_get = Handler.do_GET
+
+                def watch_during_startup(handler):
+                    if not unavailable.is_set():
+                        unavailable.set()
+                        handler.send_response(503)
+                        handler.send_header("Content-Length", "0")
+                        handler.end_headers()
+                        return
+                    return handle_get(handler)
+
+                with Server(("127.0.0.1", port), engine) as server, patch.object(Handler, "do_GET", watch_during_startup):
                     serving = threading.Thread(target=server.serve_forever, daemon=True)
                     serving.start()
                     try:
-                        output, error = watcher.communicate(timeout=6)
+                        output, error = watcher.communicate(timeout=12)
+                        self.assertTrue(unavailable.is_set())
                         self.assertEqual(watcher.returncode, 0, error)
                         self.assertEqual(json.loads(output), {"workspace": str(workspace), **expected})
                         wrong = subprocess.run(cli + ["--cursor", expected["cursor"],
