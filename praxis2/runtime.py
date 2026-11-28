@@ -26,7 +26,8 @@ from .model import (RESPONSES_REPLAY, ConcurrencyLimit, CredentialsUnavailable, 
 from .processes import Processes
 from .routed_model import REASONING_ROUTE, RoutedModel, RoutesWaiting
 from .tools import (REASONED_TOOLS, REASON_LIMIT, SPECS, Assignment, ToolError, ToolResult, WorkspaceTools,
-                    check_tool_arguments, checkpoint_text, default_process_action, limit_text, write_atomic)
+                    check_tool_arguments, checkpoint_text, default_process_action, inline_image_error,
+                    limit_text, write_atomic)
 from .trajectory import TURN_BOUNDARIES, Trajectory, TrajectoryReadUnavailable
 from .work import COMMANDS, DIRECTORY_CHECK_S, RELEASE, Work, display_time, task_text, timer_started_at
 
@@ -415,6 +416,7 @@ class Harness:
         self.agents = {}
         self.agents_by_directory = {}
         self.children_by_parent = {}
+        self._image_checks = {}
         self.processes = Processes(self)
         self.revision = 0
         try:
@@ -1925,6 +1927,21 @@ class Harness:
             index += 1
         return False
 
+    def project_attachment_parts(self, parts):
+        projected = []
+        for part in parts:
+            if part["type"] == "image_url" and (url := part["image_url"]["url"]).startswith("data:"):
+                # Keep only digests and verdicts. The URI itself can be several MB.
+                fingerprint = sha256(url.encode("utf-8")).digest()
+                if fingerprint not in self._image_checks:
+                    if len(self._image_checks) >= 2048:
+                        self._image_checks.clear()
+                    self._image_checks[fingerprint] = inline_image_error(url)
+                if error := self._image_checks[fingerprint]:
+                    part = {"type": "text", "text": f"Saved image omitted: {error}"}
+            projected.append(part)
+        return projected
+
     def messages(self, agent, *, projected_user_rows=None, categories=None, native_replay=False):
         result = [{"role": "system", "content": self.system_prompt(agent)}]
         entry_skill = self.entry_skill if agent.path == "/" else None
@@ -1954,7 +1971,8 @@ class Harness:
                       for part in entry["content"] if part["type"] == "image_url"]
             if categories is not None:
                 categories[len(result)] = "compact"
-            result.append({"role": "user", "content": [{"type": "text", "text": body}, *images] if images else body})
+            content = self.project_attachment_parts([{"type": "text", "text": body}, *images]) if images else body
+            result.append({"role": "user", "content": content})
         elif binding:
             body = self.context_text(agent.path, binding["snapshot"])
             if entry_skill:
@@ -2011,6 +2029,8 @@ class Harness:
                 message["content"] = "Automated supervisor observation:\n" + message["content"]
             if kind == "task_delivery":
                 message["content"] = self.project_task_delivery(entry)
+            if kind == "tool_image":
+                message["content"] = self.project_attachment_parts(entry["content"])
             if kind == "process" and (release_start := entry.get("process_release_start")) is not None:
                 if launch := process_calls.get(entry.get("call_id")):
                     message["content"] = self.project_process_exit(

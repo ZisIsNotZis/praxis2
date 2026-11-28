@@ -3277,16 +3277,15 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(sum(r.get("kind") == "context_degrade" for r in engine.agents["/"].rows), 1)
 
     def test_read_attaches_an_image_in_degrade_band(self):
-        import base64
+        from PIL import Image
 
         engine = self.harness({"role": "assistant", "content": "", "tool_calls": [
             call("first", "read", file="first.png"), call("second", "read", file="second.png")]},
             {"role": "assistant", "content": "Checked."})
         engine.model.window = 120
         root = engine.agents["/"]
-        png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a2WQAAAAASUVORK5CYII=")
         for name in ("first.png", "second.png"):
-            (root.directory / name).write_bytes(png)
+            Image.new("RGB", (2, 2), "red").save(root.directory / name)
         engine.user_input(root.path, "Inspect the screenshots.")
         self.assertTrue(engine.wait_for_idle(6)["idle"])
         images = [r for r in root.rows if r.get("kind") == "tool_image"]
@@ -6769,6 +6768,38 @@ sys.exit(7)
         path.write_bytes(header + (1425).to_bytes(4, "big") + (9117).to_bytes(4, "big"))
         with self.assertRaisesRegex(ToolError, "1425×9117px.*viewport screenshot"):
             WorkspaceTools(engine, root).read("full-page.png")
+
+    def test_corrupt_image_is_rejected_and_old_receipt_does_not_block_the_model(self):
+        from PIL import Image
+
+        engine = self.harness({"role": "assistant", "content": "Continued."})
+        root = engine.agents["/"]
+        buffer = BytesIO()
+        Image.new("RGB", (20, 20), "red").save(buffer, format="PNG")
+        complete = buffer.getvalue()
+        incomplete = complete[:len(complete) // 2]
+        (root.directory / "broken.png").write_bytes(incomplete)
+        (root.directory / "good.png").write_bytes(complete)
+        tools = WorkspaceTools(engine, root)
+        with self.assertRaisesRegex(ToolError, "Unable to decode the image"):
+            tools.read("broken.png")
+        good = tools.read("good.png").image
+        bad = "data:image/png;base64," + base64.b64encode(incomplete).decode("ascii")
+        safe_part = {"type": "image_url", "image_url": {"url": good}}
+        bad_part = {"type": "image_url", "image_url": {"url": bad}}
+        original = [{"type": "text", "text": "Prior images."}, bad_part, safe_part]
+        with engine.changed:
+            engine.append(root, [row("user", original, kind="tool_image")])
+
+        engine.user_input(root.path, "Continue with the valid image.")
+        self.assertTrue(engine.wait_for_idle(6)["idle"])
+        messages = engine.model.messages[0]
+        shown = next(message["content"] for message in messages if isinstance(message["content"], list))
+        self.assertEqual(shown[0], original[0])
+        self.assertIn("Saved image omitted", shown[1]["text"])
+        self.assertEqual(shown[2], safe_part)
+        self.assertEqual([part["image_url"]["url"] for part in shown if part["type"] == "image_url"], [good])
+        self.assertEqual(next(entry["content"] for entry in root.rows if entry.get("kind") == "tool_image"), original)
 
     def test_image_read_identifies_the_bytes_attached_before_overwrite(self):
         engine = self.harness()

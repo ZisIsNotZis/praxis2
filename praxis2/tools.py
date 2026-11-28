@@ -40,6 +40,7 @@ FEEDBACK_NAME_LIMIT = 120
 FEEDBACK_LIMIT = 4_000
 TOOL_OUTPUT_CHARS = 18_000
 IMAGE_ATTACHMENT_BYTES = 2_000_000
+IMAGE_ATTACHMENT_PIXELS = 16_777_216
 IMAGE_FORMATS = {"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP", "image/gif": "GIF"}
 BriefReason = Annotated[str, {"maxLength": REASON_LIMIT,
                              "description": "In a few words or sentences, explain why you need this tool."}]
@@ -135,6 +136,40 @@ class ToolError(Exception):
     pass
 
 
+def validate_image(raw, format_name):
+    try:
+        from PIL import Image
+    except ImportError:
+        raise ToolError("Install the Pillow dependency to attach images.") from None
+    try:
+        with Image.open(BytesIO(raw), formats=[format_name]) as image:
+            if image.width * image.height > IMAGE_ATTACHMENT_PIXELS:
+                raise ToolError("The image exceeds 16 million pixels. Use a smaller copy or read an image region.")
+            image.verify()
+        with Image.open(BytesIO(raw), formats=[format_name]) as image:
+            image.load()
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+        raise ToolError("Unable to decode the image. Use a valid, complete image file.") from None
+
+
+def inline_image_error(url):
+    """Check stored attachment bytes without changing the trajectory."""
+    header, _, data = url.partition(",")
+    mime, _, encoding = header.removeprefix("data:").partition(";")
+    if mime not in IMAGE_FORMATS or encoding != "base64" or len(data) > 4 * ((IMAGE_ATTACHMENT_BYTES + 2) // 3):
+        return "Invalid image attachment format or size."
+    try:
+        raw = base64.b64decode(data, validate=True)
+        if len(raw) > IMAGE_ATTACHMENT_BYTES:
+            return "Image exceeds the 2 MB attachment limit."
+        validate_image(raw, IMAGE_FORMATS[mime])
+    except ValueError:
+        return "Invalid image attachment encoding."
+    except ToolError as exc:
+        return str(exc)
+    return None
+
+
 def crop_image(raw, region, format_name):
     if (not isinstance(region, list) or len(region) not in (4, 5)
             or not all(type(value) is int for value in region)):
@@ -152,7 +187,7 @@ def crop_image(raw, region, format_name):
         raise ToolError("Install the Pillow dependency to read an image region.") from None
     try:
         with Image.open(BytesIO(raw), formats=[format_name]) as image:
-            if image.width * image.height > 16_777_216:
+            if image.width * image.height > IMAGE_ATTACHMENT_PIXELS:
                 raise ToolError("The source image exceeds 16 million pixels. Use a smaller copy.")
             if x + width > image.width or y + height > image.height:
                 raise ToolError(f"The region extends outside the {image.width}×{image.height}px image.")
@@ -163,7 +198,7 @@ def crop_image(raw, region, format_name):
         with BytesIO() as attachment:
             crop.save(attachment, format="PNG")
             return attachment.getvalue()
-    except (OSError, ValueError, Image.DecompressionBombError):
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
         raise ToolError("Unable to decode the image region. Use a valid image of the named format.") from None
 
 
@@ -558,6 +593,8 @@ class WorkspaceTools:
                 if max(width, height) > 8192:
                     raise ToolError(f"PNG is {width}×{height}px. DeepSeek accepts at most 8192px on either side. "
                                     "Use a viewport screenshot or crop the relevant area.")
+            if image_region is None:
+                validate_image(raw, IMAGE_FORMATS[kind])
             encoded = base64.b64encode(raw).decode("ascii")
             return ToolResult(description, f"data:{kind};base64,{encoded}")
         if info.st_size > 32_000_000:
