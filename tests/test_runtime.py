@@ -2263,6 +2263,48 @@ class RuntimeTest(unittest.TestCase):
                 self.assertEqual(engine.work.tick(), [])
             self.assertEqual(engine.work.next_timer(), deadline)
 
+    def test_work_delivery_isolates_a_recipient_with_unavailable_storage(self):
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        (root.directory / "child").mkdir()
+        with engine.changed:
+            engine.draining = True
+            engine.dispatch_tasks(root, [{"path": "child", "task": "Verify the output."}], compact="Context.")
+            child = engine.agents["/child"]
+            journal = child.log_file.parent
+            saved = journal.with_name(".saved-review")
+            journal.rename(saved)
+            try:
+                engine.work.emit(child.path, "First child result.", "process", event_id="first")
+                engine.work.emit(root.path, "Independent result.", "process", event_id="independent")
+                engine.work.emit(child.path, "Second child result.", "process", event_id="second")
+                engine.work.save(())
+                engine.work.deliver()
+                self.assertIn("independent", root.work_receipts)
+                self.assertNotIn("first", child.work_receipts)
+                self.assertNotIn("second", child.work_receipts)
+            finally:
+                saved.rename(journal)
+
+            append = engine.append
+            def fail_child(agent, entries):
+                if agent is child:
+                    raise OSError("Transient trajectory write error")
+                append(agent, entries)
+
+            with patch.object(engine, "append", side_effect=fail_child):
+                engine.work.emit(root.path, "Another independent result.", "process", event_id="another")
+                engine.work.deliver()
+                self.assertIn("another", root.work_receipts)
+                self.assertNotIn("first", child.work_receipts)
+                self.assertNotIn("second", child.work_receipts)
+
+            engine.work.deliver()
+            engine.work.deliver()
+            self.assertEqual([r.get("work_id") for r in child.rows if r.get("kind") == "process"],
+                             ["first", "second"])
+            self.assertFalse(engine.work.outbox)
+
     def test_work_outbox_and_timer_survive_restart(self):
         engine = self.harness()
         root = engine.agents["/"]

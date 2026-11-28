@@ -1289,8 +1289,9 @@ class Harness:
             event = row("user", content, source=source, priority=priority, **meta)
             events = [event]
             kind = meta.get("kind")
-            if agent.stop_confirmation and kind != "work_confirm" and kind not in REPLY_RETRY_EVENTS:
-                agent.stop_confirmation = None
+            invalidates_confirmation = (agent.stop_confirmation and kind != "work_confirm"
+                                        and kind not in REPLY_RETRY_EVENTS)
+            if invalidates_confirmation:
                 events.append(row("user", "New information invalidated the pending wait or delivery confirmation. "
                                   "Handle this as an ordinary turn; the canceled confirmation no longer asks "
                                   "for a checkpoint reply.", source="harness", kind="work_confirmation_invalid",
@@ -1302,6 +1303,8 @@ class Harness:
                 self.revision += 1
             else:
                 self.append(agent, events)
+            if invalidates_confirmation:
+                agent.stop_confirmation = None
             if priority == "high":
                 self.schedule(agent, self.high_delay, debounce=True)
             elif priority == "low":

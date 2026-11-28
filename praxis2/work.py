@@ -279,31 +279,46 @@ class Work:
 
     def deliver(self):
         pending = []
+        deferred = set()
         for event in self.outbox:
             agent = self.engine.agents.get(event["path"])
             if agent is not None and event["id"] in agent.work_receipts:
                 continue
-            if agent is None or self.retired(agent.path) or not agent.directory.is_dir():
-                pending.append(event)
-                continue
             pending.append(event)
-            self.deliver_event(agent, event)
+            if agent is not None and not self.retired(agent.path):
+                self.deliver_when_available(agent, event, deferred)
         if len(pending) != len(self.outbox):
             self.outbox = pending
             self.save(())
         for path, events in list(self.reminders.items()):
             agent = self.engine.agents.get(path)
-            if agent is None or self.retired(agent.path) or not agent.directory.is_dir():
+            if agent is None or self.retired(path) or path in deferred:
                 continue
             pending = [event for event in events if event["id"] not in agent.work_receipts]
             for event in pending:
-                self.deliver_event(agent, event)
+                self.deliver_when_available(agent, event, deferred)
             if len(pending) != len(events):
-                self.save_memory(agent, reminders=pending)
+                try:
+                    self.save_memory(agent, reminders=pending)
+                except OSError:
+                    LOG.debug("Could not clear delivered reminders for %s; will retry.", path, exc_info=True)
+                    continue
                 if pending:
                     self.reminders[path] = pending
                 else:
                     del self.reminders[path]
+
+    def deliver_when_available(self, agent, event, deferred):
+        if agent.path in deferred:
+            return
+        try:
+            if self.directory_is_missing(agent.log_file.parent) is False:
+                self.deliver_event(agent, event)
+                return
+        except OSError:
+            LOG.debug("Could not write an event for %s; will retry.", agent.path, exc_info=True)
+        # Preserve order for this recipient while other directories keep receiving work.
+        deferred.add(agent.path)
 
     def deliver_event(self, agent, event):
         if any(entry.get("work_id") == event["id"] for entry in agent.pending):
@@ -691,7 +706,7 @@ class Work:
                     memory["due"] is not None and memory["due"] <= now for memory in state.memories.values())):
                 continue
             agent = self.engine.agents.get(path)
-            if agent is None or not agent.directory.is_dir():
+            if agent is None or self.directory_is_missing(agent.log_file.parent) is not False:
                 continue
             if state.retired:
                 if state.commands:
@@ -754,7 +769,7 @@ class Work:
                            default=None)
             if deadline is not None and (due is None or deadline < due):
                 agent = self.engine.agents.get(path)
-                if agent is not None and agent.directory.is_dir():
+                if agent is not None and self.directory_is_missing(agent.log_file.parent) is False:
                     due = deadline
         return due
 
