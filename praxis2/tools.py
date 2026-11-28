@@ -99,6 +99,8 @@ class ProcessOptions(TypedDict, total=False):
     output_chars: Annotated[int, {"minimum": 0,
                                   "description": "At spawn, limit automatic log excerpts. Zero sends only exit status "
                                                  "and reminders. The full log remains readable."}]
+    capture_output: Annotated[bool, {"description": "At spawn, set false to discard stdout and stderr, including "
+                                                     "from the saved log. The exit status is still reported."}]
     soft_timeout_s: Annotated[int, {"minimum": 0,
                                    "description": "Send a reminder after this many seconds. The process keeps running."}]
 
@@ -1361,6 +1363,8 @@ class WorkspaceTools:
         For programs that produce a report or verbose diagnostics, print the decisive result and its path.
         Successful exits default to a short log excerpt. Set output_chars on spawn for a specific excerpt size.
         Use output_chars=0 if you only need the exit code and log path.
+        When a command must inspect private settings and you need only its exit status, set capture_output=false
+        to discard stdout and stderr before recording. Keep credentials out of argv, stdin and tool messages.
         Each Agent can have one running process per name.
         For verification, run the check directly when possible and use output_chars to trim the preview.
         If a shell wrapper runs several required checks, return a failing exit status when any check fails.

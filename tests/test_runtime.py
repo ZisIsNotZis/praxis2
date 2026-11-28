@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import socket
 import sqlite3
+import stat
 import subprocess
 import sys
 import tempfile
@@ -3299,7 +3300,10 @@ class RuntimeTest(unittest.TestCase):
         for tag in ("first", "second"):
             tools.process("check", [sys.executable, "-c", f"print({tag!r})"], call_id=tag)
             self.wait_for(lambda: not engine.processes.running, timeout=10)
-        outputs = {log.name: tools.read(str(log)) for log in root.log_file.parent.glob("process/*/*.txt")}
+        logs = list(root.log_file.parent.glob("process/*/*.txt"))
+        if os.name != "nt":
+            self.assertEqual([stat.S_IMODE(log.stat().st_mode) for log in logs], [0o600, 0o600])
+        outputs = {log.name: tools.read(str(log)) for log in logs}
         self.assertEqual(outputs.pop("run-check.txt"), "first")
         self.assertEqual(list(outputs.values()), ["second"])
 
@@ -4037,6 +4041,36 @@ class RuntimeTest(unittest.TestCase):
         self.assertIn("output truncated", receipts["excerpt"])
         self.assertIn("\nhead\n", receipts["excerpt"])
         self.assertIn("\ntail\n", receipts["excerpt"])
+
+    def test_process_capture_off_discards_both_output_streams_at_launch(self):
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        tools = WorkspaceTools(engine, root)
+        fixture = ("synthetic-stdout-value", "synthetic-stderr-value")
+        (root.directory / "fixture.txt").write_text("\n".join(fixture), encoding="utf-8")
+        program = ("from pathlib import Path; import sys; "
+                   "out, err = Path('fixture.txt').read_text().splitlines(); "
+                   "print(out); print(err, file=sys.stderr); sys.exit(7)")
+        args = {"name": "private-check", "argv": [sys.executable, "-c", program]}
+        process_spec = next(item["function"] for item in engine.tool_specs(root)
+                            if item["function"]["name"] == "process")
+        self.assertEqual(process_spec["parameters"]["properties"]["capture_output"]["type"], "boolean")
+        with self.assertRaisesRegex(ToolError, "capture_output"):
+            engine.invoke(root, tools, "invalid-capture", "process", {**args, "capture_output": "false"})
+        self.assertFalse(engine.processes.running)
+        started = engine.invoke(root, tools, "private-check", "process", {**args, "capture_output": False})
+        self.assertIn("Output capture is off.", started)
+        self.wait_for(lambda: any(row.get("process_exit_name") == "private-check" for row in root.rows))
+        receipt = next(row for row in root.rows if row.get("process_exit_name") == "private-check")
+        self.assertIn("exited with code 7", receipt["content"])
+        self.assertIn('"capture_output": false', receipt["content"])
+        log = Path(receipt["log_path"])
+        self.assertEqual(log.read_bytes(), b"")
+        self.assertIn("is empty.", tools.read(str(log)))
+        self.assertEqual(tools.grep("synthetic-.*-value", path=str(log)), "(no matches)")
+        persisted = root.log_file.read_text(encoding="utf-8")
+        for marker in fixture:
+            self.assertNotIn(marker, persisted)
 
     def test_successful_process_uses_short_excerpt_unless_explicitly_overridden(self):
         engine = self.harness(hold=True)

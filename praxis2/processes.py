@@ -157,7 +157,7 @@ class Processes:
                 self.save(owner)
 
     def start(self, agent, call_id, tools, argv, cwd=".", report_interval_s=None, soft_timeout_s=None, read_only=False,
-              stdin=None, reason="", name=None, output_chars=None):
+              stdin=None, reason="", name=None, output_chars=None, capture_output=True):
         if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
             raise ToolError("Provide a nonempty argv array of strings.")
         if read_only:
@@ -180,6 +180,8 @@ class Processes:
             raise ToolError("Process interval and timeout must be nonnegative.")
         if output_chars is not None and (type(output_chars) is not int or output_chars < 0):
             raise ToolError("Process output_chars must be a nonnegative integer.")
+        if type(capture_output) is not bool:
+            raise ToolError("Process capture_output must be boolean.")
         executable = re.sub(r"[^\w.-]+", "_", Path(argv[0]).name).strip(".") or "process"
         date = datetime.now(timezone.utc)
         logs = agent.log_file.parent / "process" / executable
@@ -190,7 +192,7 @@ class Processes:
         source = tempfile.TemporaryFile() if input_bytes is not None else nullcontext(subprocess.DEVNULL)
         with source as input_stream, ExitStack() as log_stack:
             try:
-                stream = log_stack.enter_context(output.open("xb"))
+                stream = log_stack.enter_context(open(output, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)))
             except FileExistsError:
                 stream = log_stack.enter_context(tempfile.NamedTemporaryFile(
                     dir=logs, prefix=f"run-{label}-", suffix=".txt", delete=False))
@@ -201,15 +203,16 @@ class Processes:
             try:
                 environment = child_environment()
                 receipt = {}
+                stdout = stream if capture_output else subprocess.DEVNULL
                 if windows:
                     process = subprocess.Popen(
-                        launch_argv, cwd=workdir, stdin=input_stream, stdout=stream,
+                        launch_argv, cwd=workdir, stdin=input_stream, stdout=stdout,
                         stderr=subprocess.STDOUT, env=environment, shell=False,
                         creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW,
                     )
                 else:
                     process, receipt = process_exit.launch(launch_argv, cwd=workdir, stdin=input_stream,
-                                                           output=output, stream=stream, env=environment)
+                                                           output=output, stream=stdout, env=environment)
             except (OSError, ValueError) as exc:
                 with suppress(OSError):
                     stream.close()
@@ -231,6 +234,8 @@ class Processes:
             record.update(name=name, spawn_name=name)
         if output_chars is not None:
             record["output_chars"] = output_chars
+        if not capture_output:
+            record["capture_output"] = False
         with self.engine.changed:
             self.running[process.pid] = record
             try:
@@ -249,7 +254,8 @@ class Processes:
             self.monitor(record, process)
         reminder = (f"\nIf it is still running after {deadline}s, you get a reminder and the process continues."
                     if soft_timeout_s else "")
-        return (f"Started process {name if name is not None else process.pid}. "
+        capture_notice = "Output capture is off. " if not capture_output else ""
+        return (f"Started process {name if name is not None else process.pid}. {capture_notice}"
                 f"Output: {self.log_label(agent, output)} (project-relative)\n"
                 "The exit notification includes the result." + reminder)
 
@@ -275,6 +281,8 @@ class Processes:
             options["stdin"] = record["stdin"]
         if "output_chars" in record:
             options["output_chars"] = record["output_chars"]
+        if "capture_output" in record:
+            options["capture_output"] = record["capture_output"]
         return ("\nStarted with: " + json.dumps(options, ensure_ascii=False)
                 + (f"\nReason: {record['reason']}" if record.get("reason") else "") + "\n" + RELEASE)
 
@@ -287,6 +295,8 @@ class Processes:
         view["report_interval_s"] = record.get("interval")
         if "output_chars" in record:
             view["output_chars"] = record["output_chars"]
+        if "capture_output" in record:
+            view["capture_output"] = record["capture_output"]
         return json.dumps(view, ensure_ascii=False)
 
     def invoke(self, agent, call_id, tools, *, name, argv=None, path=None, action="spawn", reason="",
