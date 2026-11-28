@@ -2,7 +2,9 @@
 
 Praxis2 在同一项目里可以换模型和账号。先选足以完成当前工作的模型，再用订阅额度、等待时间和已知成本决定怎么继续。工作目标、已完成的动作和可用证据随轨迹保留。
 
-项目选择、账号冷却、额度观测跨进程保留，跨协议从同一公开工具轨迹继续。各线路默认请求 `medium`，显式档位可覆盖默认值。ChatGPT 默认原生重放。DeepSeek 官方和火山 DeepSeek V4.1 Flash Economy 都将 `medium` 映射为 `high`。 [DeepSeek 档位说明](https://api-docs.deepseek.com/guides/thinking_mode/) · [火山模型说明](https://console.volcengine.com/ark/region%3Acn-beijing/docs/deepseek-v4-1-flash)OpenAI 公开接口返回的请求速率计数与订阅余量分别记录。本地额度数据源和策略开关见运行手册。 [运行手册](OPERATIONS.zh.md)
+项目选择、账号冷却、额度观测跨进程保留，跨协议从同一公开工具轨迹继续。各线路默认请求 `medium`，显式档位可覆盖默认值。ChatGPT 默认原生重放。DeepSeek 官方和火山 DeepSeek V4.1 Flash Economy 都将 `medium` 映射为 `high`。 [DeepSeek 档位说明](https://api-docs.deepseek.com/guides/thinking_mode/) · [火山模型说明](https://console.volcengine.com/ark/region%3Acn-beijing/docs/deepseek-v4-1-flash)
+
+OpenAI 公开接口返回的请求速率计数与订阅余量分别记录。本地额度数据源和策略开关见运行手册。 [运行手册](OPERATIONS.zh.md)
 
 ## 服务与路由
 
@@ -10,9 +12,9 @@ Praxis2 在同一项目里可以换模型和账号。先选足以完成当前工
 
 | 初始优先级 | 线路 | 策略 |
 | --- | --- | --- |
-| 1 | ChatGPT 订阅，`gpt-6.2-sol:high` | 首选 Responses。已知适用窗口任一达到 85% 已用，就让自动运行离开该账号，给操作者留约 15%。 |
-| 2 | 火山方舟 Coding Plan，`deepseek-v4.1-flash-economy:high` | 依次使用显式配置的订阅账号。模型 ID 已见于方舟文档，`high` 的参数映射、工具轮次和额度读取仍需按协议实测。 |
-| 3 | DeepSeek 官方 API | 订阅与可选本地线路均不可用时，仅在北京时间谷价时段发出请求。 [谷价规则](OPERATIONS.zh.md#启动与观察) |
+| 1 | ChatGPT 订阅，`gpt-6.2-sol:medium` | 首选 Responses。已知适用窗口任一达到 85% 已用，就让自动运行离开该账号，给操作者留约 15%。 |
+| 2 | 火山方舟 Coding Plan，`deepseek-v4.1-flash-economy:medium` | 依次使用显式配置的订阅账号。方舟将 `medium` 按 `high` 执行。兼容入口的工具轮次和额度来源见下文。 |
+| 3 | DeepSeek 官方 API，`medium` | 订阅与可选本地线路均不可用时，仅在北京时间谷价时段发出请求。 [谷价规则](OPERATIONS.zh.md#启动与观察) |
 | 可配置 | 其他订阅、API 或本地服务 | 提供可用能力、额度来源和排序。其他付费线路需要显式加入自动池。 |
 
 自动模式在每次请求开始时选择最高的可用层级。同一层内沿用健康账号，火山优先保留当前账号。ChatGPT 恢复后在下一次请求切回；任一订阅恢复后停止使用按量后备。在线路间切换和手动选择都发生在请求边界；已经发出的模型请求和已经执行的工具按原线路结算。手动选择可以固定线路或恢复自动模式，状态中始终能看到有效选择及原因。
