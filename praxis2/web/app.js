@@ -69,15 +69,22 @@ function contextTip(usage, windowTokens) {
   const parts = Object.entries(usage.context_parts || {});
   const sum = parts.reduce((total, [, count]) => total + count, 0);
   const labels = { system: "System", tool_specs: "Tools", user: "User", compact: "Working memory",
-    event: "Event", assistant: "Assistant output", tool_call: "Tool call", tool: "Tool result" };
+    event: "Event", assistant: "Assistant history", assistant_text: "Assistant output",
+    tool_call: "Tool call", tool: "Tool result" };
   const lines = [windowTokens && usage.prompt_tokens != null
     ? "Context " + usage.prompt_tokens.toLocaleString() + " / " + windowTokens.toLocaleString() + " tokens"
     : "No context measurement yet"];
   if (sum) {
-    lines.push("Input breakdown by text length");
+    lines.push("Projected text by length");
     for (const [key, count] of parts) {
       if (count) lines.push((labels[key] || key) + " " + (count / sum * 100).toFixed(1) + "%");
     }
+  }
+  if (Number.isInteger(usage.replayed_reasoning_chars)) {
+    lines.push("Plaintext reasoning replayed " + usage.replayed_reasoning_chars.toLocaleString() + " chars");
+  }
+  if (Number.isInteger(usage.native_replay_items)) {
+    lines.push("Native replay " + usage.native_replay_items.toLocaleString() + " items");
   }
   return lines.join("\n");
 }

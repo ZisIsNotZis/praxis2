@@ -209,14 +209,17 @@ def usage_record(response, model, duration, mode, messages, *, official=False):
 
 
 def context_parts(messages, tools, categories=None):
+    """Measure the projected visible text, before protocol-specific encoding."""
     parts = {"tool_specs": len(json.dumps(tools, ensure_ascii=False))}
     categories = categories or {}
     for index, message in enumerate(messages):
         role = categories.get(index, message["role"])
+        if role == "assistant":
+            role = "assistant_text"
         content = message.get("content") or ""
         if isinstance(content, list):
             content = "".join(part.get("text", "") for part in content)
-        parts[role] = parts.get(role, 0) + len(content) + len(message.get("reasoning_content") or "")
+        parts[role] = parts.get(role, 0) + len(content)
         if message.get("tool_calls"):
             parts["tool_call"] = parts.get("tool_call", 0) + len(json.dumps(message["tool_calls"], ensure_ascii=False))
     return parts

@@ -24,7 +24,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from praxis2.migrate import adopt
-from praxis2.model import ConcurrencyLimit, CredentialsUnavailable, InsufficientBalance, Model, ModelError, ModelTransportError, usage_record
+from praxis2.model import ConcurrencyLimit, CredentialsUnavailable, InsufficientBalance, Model, ModelError, ModelTransportError, context_parts, usage_record
 from praxis2.processes import Processes
 from praxis2.routed_model import RoutesWaiting
 from praxis2.runtime import Agent, Harness, acquire_lock, row
@@ -3419,6 +3419,15 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(parts["event"], len(process))
         self.assertEqual(parts["user"], len(operator))
         self.assertTrue(all(set(message) == {"role", "content"} for message in incoming))
+
+    def test_context_breakdown_excludes_provider_reasoning_from_assistant_text(self):
+        messages = [{"role": "assistant", "content": "Reviewed.",
+                     "reasoning_content": "Reasoning kept in the trajectory."},
+                    {"role": "tool", "content": "Verified."}]
+
+        parts = context_parts(messages, [])
+
+        self.assertEqual(parts, {"tool_specs": 2, "assistant_text": 9, "tool": 9})
 
     def test_process_preview_keeps_initial_failure_and_latest_output(self):
         engine = self.harness()
