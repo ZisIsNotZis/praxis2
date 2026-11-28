@@ -36,6 +36,7 @@ LOG = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parent.parent
 MODEL_FIELDS = {"role", "content", "tool_calls", "tool_call_id", "reasoning_content"}
 METHODS = {spec["function"]["name"]: spec["function"]["parameters"] for spec in SPECS}
+LEGACY_TOOL_NAMES = {"message": "message_parent"}
 INSPECTION_METHODS = {"tree", "read", "grep", "history", "skill", "git"}
 INSPECTION_SPECS = [tool for tool in SPECS if tool["function"]["name"] in INSPECTION_METHODS]
 READ_ONLY_METHODS = INSPECTION_METHODS | {"git_status", "git_diff", "git_show", "git_blame"}
@@ -52,6 +53,7 @@ RECOVERY_VALUE.maxlist = 4
 
 
 def tool_changes_workspace(name, args):
+    name = LEGACY_TOOL_NAMES.get(name, name)
     if not isinstance(args, dict) or name not in METHODS:
         return False
     if name == "process":
@@ -1937,7 +1939,7 @@ class Harness:
             function = tool["function"]
             if function["name"] in {"search", "fetch"} and not getattr(self.model, "official", False):
                 continue
-            if function["name"] == "message" and agent.parent is None:
+            if function["name"] == "message_parent" and agent.parent is None:
                 continue
             if function["name"] == "skill":
                 tool = {**tool, "function": {**function, "description": function["description"] +
@@ -2210,6 +2212,7 @@ class Harness:
         return parsed
 
     def invoke(self, agent, workspace, call_id, name, args):
+        name = LEGACY_TOOL_NAMES.get(name, name)
         if isinstance(args, str):
             raise ToolError(args)
         if name not in METHODS:
@@ -2233,7 +2236,7 @@ class Harness:
             if "text" in args:
                 raise ToolError("Supply whole-file text once, using text.")
             args["text"] = args.pop("content")
-        if name == "message" and set(args) != {"content"}:
+        if name == "message_parent" and set(args) != {"content"}:
             raise ToolError("Provide nonempty message content of at most 8,000 characters.")
         if name == "tasks" and "tasks" not in args:
             raise ToolError("Supply tasks as a list, empty for direct child status. "

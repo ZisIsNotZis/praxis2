@@ -1463,7 +1463,7 @@ class WorkspaceTools:
         return self.engine.dispatch_tasks(self.agent, tasks, compact, reason, wait_for_event,
                                           structured=True, reuse_memory=reuse_memory)
 
-    def message(self, content: str, reason: BriefReason = ""):
+    def message_parent(self, content: str, reason: BriefReason = ""):
         """Send a message to your direct parent about a decision they own or a result they can try.
         Include your recommendation or what to look for. Continue independent work while the assignment stays open.
         For feedback on your child's work, leave it with the shared evidence. Use tasks when the assignment changes.
@@ -1638,7 +1638,7 @@ TOOL_FUNCTIONS = (
     WorkspaceTools.search, WorkspaceTools.fetch, WorkspaceTools.tree, WorkspaceTools.read,
     WorkspaceTools.grep, WorkspaceTools.history, WorkspaceTools.skill, WorkspaceTools.git,
     WorkspaceTools.write, WorkspaceTools.edit, WorkspaceTools.delete, WorkspaceTools.move,
-    WorkspaceTools.copy, WorkspaceTools.process, WorkspaceTools.tasks, WorkspaceTools.message,
+    WorkspaceTools.copy, WorkspaceTools.process, WorkspaceTools.tasks, WorkspaceTools.message_parent,
     WorkspaceTools.memory, WorkspaceTools.compact, WorkspaceTools.feedback,
 )
 SPECS = [declare_function(function) for function in TOOL_FUNCTIONS]

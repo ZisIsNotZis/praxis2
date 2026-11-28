@@ -1200,7 +1200,7 @@ class RuntimeTest(unittest.TestCase):
         legacy = {k: v for k, v in result.items() if k != "memory_offset"}
         self.assertEqual(engine.project_task_delivery(legacy), delivery)
         self.assertFalse(any(r.get("kind") == "memory" and r.get("source") == child.path for r in parent.rows))
-        self.assertNotIn("message", {t["function"]["name"] for t in engine.tool_specs(parent)})
+        self.assertNotIn("message_parent", {t["function"]["name"] for t in engine.tool_specs(parent)})
         completed = result["task_ids"][-1]
         original = WorkspaceTools(engine, child).history(task_id=completed)
         self.assertIn("Task #", original)
@@ -1220,8 +1220,10 @@ class RuntimeTest(unittest.TestCase):
             engine.draining = True
             engine.dispatch_tasks(parent, [{"path": "child", "task": "Improve import."}], compact="Shared goal.")
             child = engine.agents["/child"]
-            self.assertIn("message", {t["function"]["name"] for t in engine.tool_specs(child)})
-            self.assertEqual(engine.invoke(child, WorkspaceTools(engine, child), "msg", "message",
+            names = {t["function"]["name"] for t in engine.tool_specs(child)}
+            self.assertIn("message_parent", names)
+            self.assertNotIn("message", names)
+            self.assertEqual(engine.invoke(child, WorkspaceTools(engine, child), "msg", "message_parent",
                                            {"content": "Try the import preview.", "reason": "Validate the workflow."}),
                              'Message sent to your parent at "..".')
             update = next(r for r in parent.rows if r.get("kind") == "agent_message")
@@ -1230,7 +1232,10 @@ class RuntimeTest(unittest.TestCase):
             self.assertTrue(engine.work.active(child.path))
             self.assertIsNone(child.summary)
             with self.assertRaisesRegex(ToolError, "Only a child Agent"):
-                engine.invoke(parent, WorkspaceTools(engine, parent), "msg", "message", {"content": "Hi"})
+                engine.invoke(parent, WorkspaceTools(engine, parent), "msg", "message_parent", {"content": "Hi"})
+            self.assertEqual(engine.invoke(child, WorkspaceTools(engine, child), "old", "message",
+                                           {"content": "Legacy invocation."}),
+                             'Message sent to your parent at "..".')
 
     def test_brief_only_reviewer_keeps_upstream_memory_out_through_reload(self):
         engine = self.harness(hold=True)
@@ -7648,7 +7653,7 @@ sys.exit(7)
             engine.dispatch_tasks(project, [{"path": "reviewer", "task": "Check the next artifact."}],
                                   reuse_memory=True, structured=True)
             reviewer = engine.agents["/project/reviewer"]
-            WorkspaceTools(engine, reviewer).message("The local preview is ready.")
+            WorkspaceTools(engine, reviewer).message_parent("The local preview is ready.")
             internal = engine.wait_for_changes(result["cursor"], 0, path="project")
             self.assertTrue(internal["changed"])
             message_index = internal["projects"]["project"]["agent_message_row"]
@@ -7667,7 +7672,7 @@ sys.exit(7)
         self.assertEqual(current["delivery_row"], child_index)
         self.assertEqual(current["own_delivery_row"], index)
         with engine.changed:
-            WorkspaceTools(engine, project).message("Please review the remaining scope.")
+            WorkspaceTools(engine, project).message_parent("Please review the remaining scope.")
         notified = engine.wait_for_changes(overview["cursor"], 0)
         self.assertTrue(notified["changed"])
         message_row = notified["projects"]["."]["agent_message_row"]
