@@ -945,8 +945,19 @@ class Harness:
             parents.append(agent)
         return parents
 
+    def memory_ancestors(self, agent):
+        state = self.work.states.get(agent.path)
+        if state and state.brief_only:
+            return []
+        parents = self.visible_ancestors(agent, self.up_depth)
+        for index, parent in enumerate(parents):
+            state = self.work.states.get(parent.path)
+            if state and state.brief_only:
+                return parents[:index + 1]
+        return parents
+
     def visible_agents(self, agent):
-        return [*self.visible_ancestors(agent, self.up_depth), agent,
+        return [*self.memory_ancestors(agent), agent,
                 *self.visible_descendants(agent, self.down_depth)]
 
     def visible_descendants(self, agent, depth):
@@ -1520,6 +1531,9 @@ class Harness:
         for target in self.observers(agent):
             if target.path in exclude:
                 continue
+            if (kind == "memory" and target.directory.is_relative_to(agent.directory)
+                    and agent not in self.memory_ancestors(target)):
+                continue
             label = self.relative_agent_path(target, agent.path)
             priority = "low" if self.work.active(target.path) else None
             self.receive(target, describe(label), priority, agent.path, kind=kind, source_relative=label, **meta)
@@ -1674,6 +1688,7 @@ class Harness:
         with self.changed:
             prepared = []
             locations = {}
+            brief_paths = set()
             state = self.work.states.get(agent.path)
             if state and (state.stop or state.retired):
                 raise ToolError("This Agent is stopping or decommissioned.")
@@ -1701,6 +1716,14 @@ class Harness:
                 path = self.resolve_agent_path(agent, path, require_existing=False)
                 location = self.child_location(agent, path)
                 target = self.agents.get(path)
+                brief_only = item.get("brief_only", False)
+                if type(brief_only) is not bool:
+                    raise ToolError("brief_only must be boolean.")
+                if brief_only or path in brief_paths:
+                    if (not structured or operation != "run" or target is not None or path in self.work.states
+                            or (location / ".praxis2").exists() or path in locations):
+                        raise ToolError("Use brief_only on a single assignment to a fresh reviewer directory.")
+                    brief_paths.add(path)
                 if (operation != "run" or (not structured and task in COMMANDS)) and (
                         target is None or self.work.retired(path)):
                     raise ToolError(f"{self.relative_agent_path(agent, path)} has no commissioned Agent.")
@@ -1709,7 +1732,7 @@ class Harness:
                 if operation == "decommission" and (self.status(target) != "idle" or target.wake_at is not None):
                     raise ToolError(f'Cannot decommission "{self.relative_agent_path(agent, path)}" while it is running or waiting.')
                 if (operation == "run" and (structured or task not in COMMANDS)
-                        and compact is None and not reuse_memory):
+                        and compact is None and not reuse_memory and not brief_only):
                     current = self.work.states.get(path)
                     updating = (structured and current is not None and not current.retired and not current.stop
                                 and any(assignment["issuer"] == agent.path for assignment in current.tasks))
@@ -1765,7 +1788,7 @@ class Harness:
                 checkpoint = (compact.strip() if compact is not None and
                               (not structured or any(op == "run" for _, _, _, op in prepared)) else None)
                 accepted = self.work.append_batch(agent, targets, structured=structured,
-                                                  checkpoint=checkpoint, reason=reason)
+                                                  checkpoint=checkpoint, reason=reason, brief_paths=brief_paths)
             except BaseException:
                 for member in recommissioned:
                     if self.work.retired(member.path):

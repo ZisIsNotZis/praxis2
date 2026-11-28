@@ -1232,6 +1232,54 @@ class RuntimeTest(unittest.TestCase):
             with self.assertRaisesRegex(ToolError, "Only a child Agent"):
                 engine.invoke(parent, WorkspaceTools(engine, parent), "msg", "message", {"content": "Hi"})
 
+    def test_brief_only_reviewer_keeps_upstream_memory_out_through_reload(self):
+        engine = self.harness(hold=True)
+        parent = engine.agents["/"]
+        spec = next(tool["function"] for tool in engine.tool_specs(parent) if tool["function"]["name"] == "tasks")
+        fields = spec["parameters"]["properties"]["tasks"]["items"]["properties"]
+        self.assertEqual(fields["brief_only"]["type"], "boolean")
+        for name in ("review", "collaborator"):
+            (parent.directory / name).mkdir()
+        with engine.changed:
+            first = engine.compact(parent, "Expected answer before assignment.", engine.snapshot(parent))
+            engine.dispatch_tasks(parent, [{"path": "review", "task": "Try the ordinary entry.", "brief_only": True}],
+                                  structured=True)
+            engine.dispatch_tasks(parent, [{"path": "collaborator", "task": "Work on the feature."}],
+                                  structured=True, reuse_memory=True)
+            reviewer = engine.agents["/review"]
+            ordinary = engine.agents["/collaborator"]
+            self.assertIn("Try the ordinary entry.", str(engine.messages(reviewer)))
+            self.assertNotIn("Expected answer", str(engine.messages(reviewer)))
+            self.assertIn("Expected answer before assignment.", str(engine.messages(ordinary)))
+            with self.assertRaisesRegex(ToolError, "outside your visible context"):
+                WorkspaceTools(engine, reviewer).history(agent_path="..", checkpoint_version=first)
+            with self.assertRaisesRegex(ToolError, "fresh reviewer directory"):
+                engine.dispatch_tasks(parent, [{"path": "collaborator", "task": "Try again.", "brief_only": True}],
+                                      structured=True)
+            engine.compact(reviewer, "Observed the ordinary entry.", engine.snapshot(reviewer))
+            (reviewer.directory / "helper").mkdir()
+            engine.dispatch_tasks(reviewer, [{"path": "helper", "task": "Take a second look."}],
+                                  structured=True, reuse_memory=True)
+            helper = engine.agents["/review/helper"]
+            engine.compact(parent, "Expected answer after assignment.", engine.snapshot(parent))
+            self.assertNotIn("Expected answer", str(engine.messages(reviewer)))
+            self.assertNotIn("Expected answer", str(engine.messages(helper)))
+            self.assertIn("Observed the ordinary entry.", str(engine.messages(helper)))
+            self.assertIn("Expected answer after assignment.", str(engine.messages(ordinary)))
+        engine.close()
+
+        reopened = Harness(self.folder.name, ScriptedModel([]), hold=True)
+        self.addCleanup(reopened.close)
+        with reopened.changed:
+            parent = reopened.agents["/"]
+            reviewer = reopened.agents["/review"]
+            helper = reopened.agents["/review/helper"]
+            reopened.compact(parent, "Expected answer after reload.", reopened.snapshot(parent))
+            self.assertNotIn("Expected answer", str(reopened.messages(reviewer)))
+            self.assertNotIn("Expected answer", str(reopened.messages(helper)))
+            self.assertIn("Expected answer after reload.", str(reopened.messages(reopened.agents["/collaborator"])))
+            self.assertIn("Observed the ordinary entry.", str(reopened.messages(parent)))
+
     @staticmethod
     def harness_message(engine, index):
         return "\n".join(str(message["content"]) for message in engine.model.messages[index])

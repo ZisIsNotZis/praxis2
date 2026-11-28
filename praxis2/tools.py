@@ -68,6 +68,7 @@ class Assignment(TypedDict):
     task: NotRequired[str]
     reason: NotRequired[BriefReason]
     state: NotRequired[Literal["run", "compact", "decommission", "withdraw"]]
+    brief_only: NotRequired[Annotated[bool, {"description": "For a fresh reviewer who should start with the task brief and without upstream working memory."}]]
 
 
 class GitOptions(TypedDict, total=False):
@@ -1441,6 +1442,9 @@ class WorkspaceTools:
         For any assignment with a still-applicable saved checkpoint, set reuse_memory=true. This also
         works for open assignments and covers a child delivering before your dispatch arrives. For a
         new or idle child without an applicable checkpoint, give compact as your complete replacement.
+        For a fresh blind review, use brief_only=true in the task and put all intended starting material
+        in task. That directory and its descendants do not inherit working memory from above that reviewer.
+        Workspace files remain readable; leave expected results out of the materials the reviewer reads.
         Put each child's specific outcome in its task. Give parallel writers distinct output directories,
         normally their own. Let one owner integrate their results into shared files.
         Identify children by path. Use IDs from dispatch receipts or live status with history(task_id=...).

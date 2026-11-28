@@ -47,6 +47,7 @@ class WorkState:
     stop: dict | None = None
     retired: bool = False
     directory_missing: bool = False
+    brief_only: bool = False
 
 
 class Work:
@@ -135,6 +136,8 @@ class Work:
                 data.pop("memories")
             if not state.directory_missing:
                 data.pop("directory_missing")
+            if not state.brief_only:
+                data.pop("brief_only")
             states[key] = data if self.anchor == self.engine.root else self.map_state(data, self.to_journal)
         if paths is None:
             deleted = self.store.state_keys - states.keys()
@@ -313,7 +316,7 @@ class Work:
         self.engine.receive(agent, event["content"], event.get("priority", "high"), event["source"],
                             work_id=event["id"], **fields)
 
-    def append_batch(self, parent, targets, *, checkpoint=None, reason="", structured=False):
+    def append_batch(self, parent, targets, *, checkpoint=None, reason="", structured=False, brief_paths=()):
         accepted = []
         for item in targets:
             target, task, task_reason, *operation = item
@@ -347,6 +350,8 @@ class Work:
                         target.forced = "work_compact"
                         self.engine.schedule(target, 0)
             else:
+                if target.path in brief_paths:
+                    state.brief_only = True
                 state.tasks.append({"id": version, "task": task, "issuer": parent.path,
                                     "reason": task_reason, "time": time.time()})
                 if not state.stop and not any(command["command"] != "/compact" for command in state.commands):
