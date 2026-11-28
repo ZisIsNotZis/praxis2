@@ -6493,6 +6493,46 @@ sys.exit(7)
         self.assertIn(hashlib.sha256(old).hexdigest(), result.text)
         self.assertEqual(base64.b64decode(result.image.split(",", 1)[1]), old)
 
+    def test_read_image_region_attaches_exact_scaled_pixels_with_source_fingerprint(self):
+        from PIL import Image
+
+        engine = self.harness(
+            {"role": "assistant", "content": "", "tool_calls": [
+                call("crop", "read", file="render.png", image_region=[1, 0, 2, 1, 2])]},
+            {"role": "assistant", "content": "Checked the image."},
+        )
+        root = engine.agents["/"]
+        path = root.directory / "render.png"
+        with Image.new("RGBA", (4, 3), (1, 2, 3, 255)) as source:
+            source.putpixel((1, 0), (13, 53, 92, 120))
+            source.putpixel((2, 0), (19, 59, 99, 255))
+            source.save(path)
+        original = path.read_bytes()
+        engine.user_input(root.path, "Inspect a local part of the render.", inspect=True)
+        self.assertTrue(engine.wait_for_idle(5)["idle"])
+
+        rows = list(root.rows)
+        receipt = next(entry for entry in rows if entry.get("tool_call_id") == "crop")
+        self.assertIn(hashlib.sha256(original).hexdigest(), receipt["content"])
+        self.assertIn("PNG region [1, 0, 2, 1, 2]", receipt["content"])
+        image_row = next(entry for entry in rows if entry.get("kind") == "tool_image")
+        url = next(part["image_url"]["url"] for part in image_row["content"] if part["type"] == "image_url")
+        cropped = base64.b64decode(url.split(",", 1)[1])
+        self.assertIn(hashlib.sha256(cropped).hexdigest(), receipt["content"])
+        with Image.open(BytesIO(cropped)) as image:
+            self.assertEqual(image.size, (4, 2))
+            self.assertEqual(image.getpixel((0, 1)), (13, 53, 92, 120))
+            self.assertEqual(image.getpixel((3, 1)), (19, 59, 99, 255))
+        self.assertEqual(path.read_bytes(), original)
+
+        tools = WorkspaceTools(engine, root)
+        for region, detail in (([True, 0, 2, 2], "expects"), ([3, 0, 2, 1], "outside"),
+                               ([0, 0, 4000, 4000, 8], "output pixel limit")):
+            with self.subTest(region=region), self.assertRaisesRegex(ToolError, detail):
+                tools.read("render.png", image_region=region)
+        with self.assertRaisesRegex(ToolError, "without fingerprinting"):
+            tools.read("render.png", image_region=[0, 0, 1, 1], fingerprint=True)
+
     def test_explicit_relative_executable_is_resolved_from_command_cwd(self):
         engine = self.harness()
         root = engine.agents["/"]

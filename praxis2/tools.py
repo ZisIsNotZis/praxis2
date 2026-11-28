@@ -8,6 +8,7 @@ from difflib import get_close_matches
 import fnmatch
 import hashlib
 from inspect import Parameter, getdoc, signature
+from io import BytesIO
 from itertools import takewhile
 import json
 import mimetypes
@@ -38,6 +39,8 @@ NOTE_LIMIT = 8_000
 FEEDBACK_NAME_LIMIT = 120
 FEEDBACK_LIMIT = 4_000
 TOOL_OUTPUT_CHARS = 18_000
+IMAGE_ATTACHMENT_BYTES = 2_000_000
+IMAGE_FORMATS = {"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP", "image/gif": "GIF"}
 BriefReason = Annotated[str, {"maxLength": REASON_LIMIT,
                              "description": "In a few words or sentences, explain why you need this tool."}]
 
@@ -128,6 +131,38 @@ def process_text(data):
 
 class ToolError(Exception):
     pass
+
+
+def crop_image(raw, region, format_name):
+    if (not isinstance(region, list) or len(region) not in (4, 5)
+            or not all(type(value) is int for value in region)):
+        raise ToolError("Image region expects [x, y, width, height] and an optional integer zoom.")
+    x, y, width, height = region[:4]
+    zoom = region[4] if len(region) == 5 else 1
+    if min(x, y) < 0 or min(width, height) < 1 or not 1 <= zoom <= 8:
+        raise ToolError("Use a nonnegative image origin, positive size and zoom from 1 to 8.")
+    output = width * zoom, height * zoom
+    if output[0] * output[1] > 4_194_304 or max(output) > 8192:
+        raise ToolError("The image region exceeds the output pixel limit. Reduce the area or zoom.")
+    try:
+        from PIL import Image
+    except ImportError:
+        raise ToolError("Install the Pillow dependency to read an image region.") from None
+    try:
+        with Image.open(BytesIO(raw), formats=[format_name]) as image:
+            if image.width * image.height > 16_777_216:
+                raise ToolError("The source image exceeds 16 million pixels. Use a smaller copy.")
+            if x + width > image.width or y + height > image.height:
+                raise ToolError(f"The region extends outside the {image.width}×{image.height}px image.")
+            crop = image.crop((x, y, x + width, y + height)).convert("RGBA")
+        if zoom != 1:
+            crop = crop.resize(output, Image.Resampling.NEAREST)
+        crop.info.clear()
+        with BytesIO() as attachment:
+            crop.save(attachment, format="PNG")
+            return attachment.getvalue()
+    except (OSError, ValueError, Image.DecompressionBombError):
+        raise ToolError("Unable to decode the image region. Use a valid image of the named format.") from None
 
 
 def checkpoint_text(value):
@@ -454,7 +489,7 @@ class WorkspaceTools:
 
     def read(self, file: str, ranges: list[LineRange] | None = None, line_numbers: bool | None = None,
              offset=None, limit: Size | None = None, fingerprint: bool = False,
-             byte_offset=None, byte_limit=None, start=None, end=None):
+             byte_offset=None, byte_limit=None, start=None, end=None, image_region: list[Size] | None = None):
         """Read UTF-8 or BOM-marked UTF-16 text in zero-based Python line slices, or open a small image.
         Pass ranges as an array of objects, for example ranges=[{"start":-1,"end":null}] for the last line.
         Start is inclusive, end is exclusive, and null or omitted bounds are open.
@@ -463,6 +498,8 @@ class WorkspaceTools:
         Batch independent reads. Reuse evidence when its inputs have not changed.
         Set fingerprint=true to return only byte size and SHA-256 when comparing file versions.
         Fingerprinting works on text and binary files and does not take ranges. Image reads include SHA-256.
+        For a closer look, use image_region=[x, y, width, height] from the top-left, with optional zoom
+        as a fifth integer (1–8). It attaches a PNG crop of the first frame and identifies the source.
         Files may be anywhere in the current Harness workspace.
         """
         if (isinstance(ranges, list) and len(ranges) == 2
@@ -472,6 +509,9 @@ class WorkspaceTools:
             check_line_ranges(ranges)
         if type(fingerprint) is not bool:
             raise ToolError("Fingerprint must be boolean.")
+        if image_region is not None and (fingerprint or any(option is not None for option in
+                (ranges, line_numbers, offset, limit, byte_offset, byte_limit, start, end))):
+            raise ToolError("Use image_region by itself, without fingerprinting or text and byte ranges.")
         path = self.resolve(file, existing=True, records=True, read_only=True)
         info = path.stat()
         if stat.S_ISDIR(info.st_mode):
@@ -490,16 +530,25 @@ class WorkspaceTools:
             return f"{file} ({after.st_size} bytes, SHA-256 {digest})"
         process_log = self.agent.is_process_log(path) or path in self.agent.process_logs
         kind = mimetypes.guess_type(path.name)[0]
+        if image_region is not None and kind not in IMAGE_FORMATS:
+            raise ToolError("image_region requires a PNG, JPEG, WebP or GIF file.")
         if byte_offset is not None or byte_limit is not None:
             if any(option is not None for option in (ranges, offset, limit, line_numbers, start, end)):
                 raise ToolError("Use byte offsets or line ranges.")
             return self.read_bytes(path, 0 if byte_offset is None else byte_offset,
                                    4096 if byte_limit is None else byte_limit, process_log=process_log)
-        if kind in {"image/png", "image/jpeg", "image/webp", "image/gif"}:
+        if kind in IMAGE_FORMATS:
             with path.open("rb") as stream:
-                raw = stream.read(2_000_001)
-            if len(raw) > 2_000_000:
+                raw = stream.read(IMAGE_ATTACHMENT_BYTES + 1)
+            if len(raw) > IMAGE_ATTACHMENT_BYTES:
                 raise ToolError("Image exceeds the 2 MB attachment limit. Use a smaller copy.")
+            description = f"Image: {file} ({len(raw)} bytes, SHA-256 {hashlib.sha256(raw).hexdigest()})"
+            if image_region is not None:
+                raw = crop_image(raw, image_region, IMAGE_FORMATS[kind])
+                if len(raw) > IMAGE_ATTACHMENT_BYTES:
+                    raise ToolError("The PNG crop exceeds the 2 MB attachment limit. Reduce the area or zoom.")
+                kind = "image/png"
+                description += f"\nPNG region {image_region} ({len(raw)} bytes, SHA-256 {hashlib.sha256(raw).hexdigest()})"
             if getattr(self.engine.model, "official", False) and raw.startswith(b"\x89PNG\r\n\x1a\n"):
                 if len(raw) < 24 or raw[12:16] != b"IHDR":
                     raise ToolError("Invalid PNG header. Regenerate the image before reading it.")
@@ -508,8 +557,7 @@ class WorkspaceTools:
                     raise ToolError(f"PNG is {width}×{height}px. DeepSeek accepts at most 8192px on either side. "
                                     "Use a viewport screenshot or crop the relevant area.")
             encoded = base64.b64encode(raw).decode("ascii")
-            digest = hashlib.sha256(raw).hexdigest()
-            return ToolResult(f"Image: {file} ({len(raw)} bytes, SHA-256 {digest})", f"data:{kind};base64,{encoded}")
+            return ToolResult(description, f"data:{kind};base64,{encoded}")
         if info.st_size > 32_000_000:
             raise ToolError("This file exceeds the 32 MB line reader limit. Use grep to find relevant text.")
         raw = path.read_bytes()
