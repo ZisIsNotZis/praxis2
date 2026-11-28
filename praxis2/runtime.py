@@ -1655,10 +1655,10 @@ class Harness:
             raise ToolError("reuse_memory must be boolean.")
         compact = checkpoint_text(compact)
         if reuse_memory and (not structured or compact is not None or tasks == []):
-            raise ToolError("Use reuse_memory with a dispatch and omit compact.")
+            raise ToolError("Use reuse_memory with a dispatch and omit the checkpoint.")
         if structured and tasks == []:
             if compact is not None:
-                raise ToolError("Omit the compact field to check child status. To save memory alone, use compact.")
+                raise ToolError("Omit the checkpoint to check child status. To save memory alone, use compact.")
             present = self.present_agent_paths(below=agent)
             with self.changed:
                 children = [child for child in self.work.children(agent) if child.path in present]
@@ -1702,7 +1702,7 @@ class Harness:
             if state and (state.stop or state.retired):
                 raise ToolError("This Agent is stopping or decommissioned.")
             if reuse_memory and not agent.summary:
-                raise ToolError("Supply compact first so the child can inherit your working memory.")
+                raise ToolError("Save your own working memory first so the child can inherit it.")
             for index, item in enumerate(tasks, 1):
                 if not isinstance(item, dict):
                     raise ToolError(f"Task entry {index} must be an object with a path.")
@@ -1751,8 +1751,8 @@ class Harness:
                                 and any(assignment["issuer"] == agent.path for assignment in current.tasks))
                     if not updating:
                         label = self.relative_agent_path(agent, path)
-                        raise ToolError(f'Supply your working memory as compact to start an assignment for "{label}". '
-                                        "Retry the same tasks call with nonempty text in its top-level compact field, "
+                        raise ToolError(f'Save your own working memory to start an assignment for "{label}". '
+                                        "Use own_memory in the tasks tool or compact in the dispatch API, "
                                         "or set reuse_memory=true if your saved checkpoint still applies.")
                 locations[path] = location
                 prepared.append((path, task or None, self.check_reason(item.get("reason", reason)), operation))
@@ -1760,7 +1760,7 @@ class Harness:
                 if any(op != "withdraw" for _, _, _, op in prepared):
                     raise ToolError("Send withdrawals in a separate batch from other task changes.")
                 if compact is not None or reuse_memory or wait_for_event:
-                    raise ToolError("Omit compact, reuse_memory and wait_for_event when withdrawing assignments.")
+                    raise ToolError("Omit the checkpoint, reuse_memory and wait_for_event when withdrawing assignments.")
                 if len(locations) != len(prepared):
                     raise ToolError("Provide each child once in a withdrawal batch.")
                 return self.work.withdraw(agent, [(self.agents[path], why) for path, _, why, _ in prepared])
@@ -2249,9 +2249,14 @@ class Harness:
             args["text"] = args.pop("content")
         if name == "message_parent" and set(args) != {"content"}:
             raise ToolError("Provide nonempty message content of at most 8,000 characters.")
-        if name == "tasks" and "tasks" not in args:
-            raise ToolError("Supply tasks as a list, empty for direct child status. "
-                            "To save memory alone, use compact.")
+        if name == "tasks":
+            if "tasks" not in args:
+                raise ToolError("Supply tasks as a list, empty for direct child status. "
+                                "To save memory alone, use compact.")
+            if "compact" in args:
+                if "own_memory" in args:
+                    raise ToolError("Supply your checkpoint once, using own_memory.")
+                args["own_memory"] = args.pop("compact")
         if name == "feedback":
             args.setdefault("name", None)
             args.setdefault("content", None)

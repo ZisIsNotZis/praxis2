@@ -1315,7 +1315,7 @@ class RuntimeTest(unittest.TestCase):
         child_result = "The chair is clear. I cannot tell who is yielding."
 
         engine = self.harness({"role": "assistant", "content": "", "tool_calls": [call(
-            "dispatch", "tasks", compact="Work on the picture.", wait_for_event=True,
+            "dispatch", "tasks", own_memory="Work on the picture.", wait_for_event=True,
             tasks=[{"path": "reader", "task": child_assignment}])]},
             {"role": "assistant", "content": child_result},
             {"role": "assistant", "content": child_result},
@@ -1346,7 +1346,7 @@ class RuntimeTest(unittest.TestCase):
             (root.directory / "child").mkdir()
             tools = WorkspaceTools(previous, root)
             assignments = [{"path": "child", "task": task}]
-            with self.assertRaisesRegex(ToolError, "Supply compact first"):
+            with self.assertRaisesRegex(ToolError, "Save your own working memory first"):
                 tools.tasks(assignments, reuse_memory=True)
             self.assertNotIn("/child", previous.agents)
             with previous.changed:
@@ -1370,7 +1370,12 @@ class RuntimeTest(unittest.TestCase):
         root = engine.agents["/"]
         spec = next(item["function"] for item in engine.tool_specs(root) if item["function"]["name"] == "tasks")
         self.assertEqual(set(spec["parameters"]["required"]), {"tasks"})
-        self.assertEqual(spec["parameters"]["properties"]["compact"]["type"], ["string", "null"])
+        self.assertEqual(spec["parameters"]["properties"]["own_memory"]["type"], ["string", "null"])
+        self.assertNotIn("compact", spec["parameters"]["properties"])
+        self.assertIn("your own entire checkpoint", spec["parameters"]["properties"]["own_memory"]["description"])
+        with self.assertRaisesRegex(ToolError, "Supply your checkpoint once"):
+            engine.invoke(root, WorkspaceTools(engine, root), "dispatch", "tasks",
+                          {"tasks": [], "compact": "Old checkpoint", "own_memory": "New checkpoint"})
         with self.assertRaisesRegex(ToolError, r"^Supply tasks.*use compact"):
             engine.invoke(root, WorkspaceTools(engine, root), "dispatch", "tasks", {"compact": "Memory"})
         self.assertIsNone(root.summary)
@@ -1383,19 +1388,19 @@ class RuntimeTest(unittest.TestCase):
         with engine.changed:
             engine.draining = True
             with self.assertRaisesRegex(ToolError, r"Child directory child does not exist. Create it"):
-                tools.tasks([task], compact="Current memory.")
+                tools.tasks([task], own_memory="Current memory.")
             self.assertIsNone(root.summary)
             self.assertFalse((root.directory / "child").exists())
             (root.directory / "child").mkdir()
             with self.assertRaisesRegex(ToolError, r'Task entry 1 needs nonempty task text'):
-                tools.tasks([{"path": "child", "state": "run"}], compact="Current memory.")
+                tools.tasks([{"path": "child", "state": "run"}], own_memory="Current memory.")
             with self.assertRaisesRegex(ToolError, r'Task entry 1 has unknown fields: task_id'):
-                tools.tasks([{**task, "task_id": 7}], compact="Current memory.")
-            with self.assertRaisesRegex(ToolError, r'Retry the same tasks call .* top-level compact'):
-                tools.tasks([task], compact=None)
+                tools.tasks([{**task, "task_id": 7}], own_memory="Current memory.")
+            with self.assertRaisesRegex(ToolError, r'Use own_memory in the tasks tool'):
+                tools.tasks([task], own_memory=None)
             self.assertIsNone(root.summary)
             self.assertNotIn("/child", engine.agents)
-            self.assertIn("assignment pending delivery", tools.tasks([task], compact="Current memory."))
+            self.assertIn("assignment pending delivery", tools.tasks([task], own_memory="Current memory."))
             self.assertEqual(root.summary, "Current memory.")
             self.assertEqual(sum(r["role"] == "compact" for r in root.rows), 1)
 
@@ -1417,15 +1422,15 @@ class RuntimeTest(unittest.TestCase):
         with engine.changed:
             engine.draining = True
             tools = WorkspaceTools(engine, root)
-            tools.tasks([{"path": "child", "task": "Review the import dialog."}], compact="Use the fixture.")
+            tools.tasks([{"path": "child", "task": "Review the import dialog."}], own_memory="Use the fixture.")
             (root.directory / "finished").mkdir()
-            tools.tasks([{"path": "finished", "task": "Verify completed work."}], compact="Use the fixture.")
+            tools.tasks([{"path": "finished", "task": "Verify completed work."}], own_memory="Use the fixture.")
             engine.work.states["/finished"].tasks.clear()
 
-            waiting = tools.tasks([], compact=None, wait_for_event=True)
+            waiting = tools.tasks([], own_memory=None, wait_for_event=True)
             self.assertIn("child:", waiting)
             self.assertNotIn("finished:", waiting)
-            self.assertIn("finished:", tools.tasks([], compact=None))
+            self.assertIn("finished:", tools.tasks([], own_memory=None))
 
     def test_tasks_appends_an_update_without_rewriting_the_parents_checkpoint(self):
         engine = self.harness()
@@ -1435,13 +1440,13 @@ class RuntimeTest(unittest.TestCase):
         with engine.changed:
             engine.draining = True
             tools = WorkspaceTools(engine, root)
-            tools.tasks([{"path": "child", "task": "Review the import dialog."}], compact="Use the test fixture.")
+            tools.tasks([{"path": "child", "task": "Review the import dialog."}], own_memory="Use the test fixture.")
             child = engine.agents["/child"]
             checkpoint = root.summary_version
             prior_id = engine.work.sequence
             correction = {"path": "child", "task": "Include the retry after the network returns."}
             with self.assertRaisesRegex(ToolError, 'start an assignment for "new"'):
-                tools.tasks([correction, {"path": "new", "task": "Review the export dialog."}], compact="null")
+                tools.tasks([correction, {"path": "new", "task": "Review the export dialog."}], own_memory="null")
             self.assertEqual(engine.work.sequence, prior_id)
             self.assertEqual(len(engine.work.view(child)["tasks"]), 1)
             self.assertNotIn("/new", engine.agents)
@@ -1496,7 +1501,7 @@ class RuntimeTest(unittest.TestCase):
                 self.assertEqual(engine.invoke(nested, WorkspaceTools(engine, nested), "leaf", "tasks", {"tasks": []}),
                                  "No direct child Agents.")
                 probe.assert_not_called()
-            with self.assertRaisesRegex(ToolError, "Omit the compact field"):
+            with self.assertRaisesRegex(ToolError, "Omit the checkpoint"):
                 engine.invoke(root, WorkspaceTools(engine, root), "status", "tasks",
                               {"tasks": [], "compact": "New memory"})
 
@@ -2124,7 +2129,7 @@ class RuntimeTest(unittest.TestCase):
         with engine.changed:
             engine.compact(root, "Previous parent plan.", engine.snapshot(root))
             WorkspaceTools(engine, root).tasks([{"path": "child", "task": "Confirm the outcome."}],
-                                               compact="Current parent decision.")
+                                               own_memory="Current parent decision.")
             child = engine.agents["/child"]
             before_update = engine.messages(child)
             self.assertIn("Current parent decision.", before_update[1]["content"])

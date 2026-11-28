@@ -1430,8 +1430,11 @@ class WorkspaceTools:
         return self.engine.processes.invoke(self.agent, call_id, self, name=name, argv=argv, path=path,
                                             action=action, reason=reason, wait_for_event=wait_for_event, **options)
 
-    def tasks(self, tasks: list[Assignment], compact: str | None = None, reason: BriefReason = "", *,
-              wait_for_event: bool = False, reuse_memory: bool = False):
+    def tasks(self, tasks: list[Assignment],
+              own_memory: Annotated[str | None, {"description": "Replaces your own entire checkpoint. "
+                                                 "Write what you need to resume your work as the caller. "
+                                                 "Write directions for each child in its task."}] = None,
+              reason: BriefReason = "", *, wait_for_event: bool = False, reuse_memory: bool = False):
         """Delegate independent outcomes to direct children using their directories.
         For a new child, create its directory within your own before calling tasks.
         A status check is tasks: []. Use it when you need live status to decide what to assign or review.
@@ -1441,9 +1444,10 @@ class WorkspaceTools:
         The successful batch yields until an event, such as a delivery or new input.
         For any assignment with a still-applicable saved checkpoint, set reuse_memory=true. This also
         works for open assignments and covers a child delivering before your dispatch arrives. For a
-        new or idle child without an applicable checkpoint, give compact as your complete replacement.
-        For a fresh blind review, use brief_only=true in the task and put all intended starting material
-        in task. That directory and its descendants do not inherit working memory from above that reviewer.
+        new or idle child without an applicable checkpoint, save your own work in own_memory.
+        For a fresh independent review, use brief_only=true in the entry and put its starting material
+        in task. This dispatch can omit own_memory. The reviewer and its descendants start without
+        working memory from above the reviewer.
         Workspace files remain readable; leave expected results out of the materials the reviewer reads.
         Put each child's specific outcome in its task. Give parallel writers distinct output directories,
         normally their own. Let one owner integrate their results into shared files.
@@ -1453,14 +1457,14 @@ class WorkspaceTools:
         Include only children whose next action changes. Say what changes and why in a short paragraph.
         Cite an earlier task or file for detail. Keep routine sign-offs and evidence reviews at your level.
         The child owns the method and routine checks.
-        Refresh compact when a decision changes how you will resume or coordinate work.
-        Omit compact and task text for checkpoint and decommission requests. Request a checkpoint when visible
+        Refresh own_memory when a decision changes how you will resume or coordinate work.
+        Omit own_memory and task text for checkpoint and decommission requests. Request a checkpoint when visible
         memory is too old for a decision. Decommission only an idle child.
         If a direct child's assignments are superseded, use state="withdraw" with a reason. This closes your
         assignments without requesting a reply or accepting a delivery. The child must have no live work
-        or unresolved tool effects. Send withdrawals in their own batch with no task text or compact.
+        or unresolved tool effects. Send withdrawals in their own batch with no task text or own_memory.
         """
-        return self.engine.dispatch_tasks(self.agent, tasks, compact, reason, wait_for_event,
+        return self.engine.dispatch_tasks(self.agent, tasks, own_memory, reason, wait_for_event,
                                           structured=True, reuse_memory=reuse_memory)
 
     def message_parent(self, content: str, reason: BriefReason = ""):
