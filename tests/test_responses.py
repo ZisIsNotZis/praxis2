@@ -2,6 +2,7 @@ from email.message import Message
 from io import BytesIO
 import json
 from contextlib import closing
+from pathlib import Path
 from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
@@ -11,6 +12,8 @@ from urllib.error import HTTPError
 
 from praxis2.model import RESPONSES_REPLAY, CredentialsUnavailable, InsufficientBalance, ModelError, ModelTransportError
 from praxis2.responses import InvalidReplay, ResponsesModel
+from praxis2.routed_model import RoutedModel
+from praxis2.routing import Route, Router
 from praxis2.runtime import Harness
 
 
@@ -120,6 +123,31 @@ class ResponsesTests(unittest.TestCase):
             with self.assertRaises(InsufficientBalance) as failure:
                 self.model.complete([], [])
         self.assertEqual(failure.exception.code, "subscription_sharing_usage_limit_exceeded")
+
+    def test_stream_overload_is_transient(self):
+        error = {"code": "server_is_overloaded", "message": "Our servers are currently overloaded."}
+        events = [
+            {"type": "error", "error": error},
+            {"type": "response.failed", "response": {"error": error}},
+        ]
+        for event in events:
+            with self.subTest(event=event), patch("praxis2.responses.urlopen", return_value=stream(event)):
+                with self.assertRaises(ModelError) as failure:
+                    self.model.complete([], [])
+                self.assertTrue(failure.exception.retryable)
+                self.assertFalse(failure.exception.account_limited)
+
+    def test_stream_overload_cools_primary_and_continues_on_fallback(self):
+        event = {"type": "error", "code": "server_is_overloaded", "message": "Model busy"}
+        fallback = SimpleNamespace(complete=lambda *args, **kwargs: ({"content": "Continued."}, {}), window=128_000)
+        with TemporaryDirectory() as directory, patch("praxis2.responses.urlopen", return_value=stream(event)):
+            router = Router(Path(directory) / "routes.json", [Route("ChatGPT", self.model),
+                            Route("Fallback", fallback, tier=1)])
+            routed = RoutedModel(router)
+            reply, usage = routed.complete([], [], project="/project")
+            self.assertEqual(reply["content"], "Continued.")
+            self.assertEqual(usage["route_attempts"][0]["code"], "server_is_overloaded")
+            self.assertEqual(router.select("/another-project").route.label, "Fallback")
 
     def test_unexplained_terminal_failure_is_transient(self):
         cases = [{"type": "error"}, {"type": "response.failed", "response": {"status": "failed"}}]

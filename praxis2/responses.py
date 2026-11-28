@@ -14,6 +14,10 @@ from .model import (ACCOUNT_BALANCE_CODES, CONNECTION_ERRORS, DEFAULT_REASONING_
 
 ENDPOINT = "https://api.openai.com/v1/responses"
 TERMINAL_EVENTS = {"response.completed", "response.failed", "response.incomplete", "error"}
+TRANSIENT_RESPONSES_SERVICE_CODES = {
+    "server_error", "server_is_overloaded", "subscription_sharing_usage_unavailable",
+    "subscription_sharing_user_unavailable",
+}
 REJECTED = "ChatGPT rejected the OAuth session. Run `python -m praxis2 chatgpt-login` to sign in again."
 
 
@@ -184,10 +188,8 @@ class ResponsesModel:
             return InsufficientBalance(f"ChatGPT plan usage limit reached. {message}", **fields)
         if code in ACCOUNT_BALANCE_CODES and status in {None, 402, 429}:
             return InsufficientBalance(message, **fields)
-        retryable = status in RETRYABLE_HTTP_STATUSES or status is None and code in {
-            "server_error", "rate_limit_exceeded", "subscription_sharing_usage_unavailable",
-            "subscription_sharing_user_unavailable",
-        }
+        retryable = status in RETRYABLE_HTTP_STATUSES or (status is None and (
+            code == "rate_limit_exceeded" or code in TRANSIENT_RESPONSES_SERVICE_CODES))
         overflow = code == "context_length_exceeded" or any(
             term in diagnostics.lower() for term in ("maximum context", "context length", "context window")
         )

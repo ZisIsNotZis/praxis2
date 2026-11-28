@@ -6,8 +6,9 @@ import threading
 import time
 from sys import float_info
 
-from .model import (RESPONSES_REPLAY, CredentialsUnavailable, InsufficientBalance,
+from .model import (RESPONSES_REPLAY, RETRYABLE_HTTP_STATUSES, CredentialsUnavailable, InsufficientBalance,
                     ModelError, ModelTransportError, RoutesWaiting)
+from .responses import TRANSIENT_RESPONSES_SERVICE_CODES
 from .routing import QuotaWindow
 
 REASONING_ROUTE = "_reasoning_route"
@@ -172,9 +173,8 @@ class RoutedModel:
                     retry_after = getattr(exc, "retry_after", None)
                     if (not exc.overflow and (exc.account_limited or isinstance(
                             exc, (CredentialsUnavailable, InsufficientBalance, ModelTransportError))
-                            or (exc.retryable and (exc.status in {408, 429, 500, 502, 503, 504}
-                                                   or exc.code in {"server_error", "subscription_sharing_usage_unavailable",
-                                                                   "subscription_sharing_user_unavailable"})))):
+                            or (exc.retryable and (exc.status in RETRYABLE_HTTP_STATUSES
+                                                   or exc.code in TRANSIENT_RESPONSES_SERVICE_CODES)))):
                         self.router.cooldown(
                             route.label, time.time() + retry_after if retry_after is not None else None,
                             quota=isinstance(exc, InsufficientBalance),
