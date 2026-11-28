@@ -3960,6 +3960,11 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(len(engine.model.messages), 1)
         self.assertIsNone(root.summary_version)
         self.assertTrue(engine.work.active(root.path))
+        with engine.changed:
+            record = next(iter(engine.processes.running.values()))
+            self.assertEqual(record["deadline"], 180)
+            receipt = next(row["content"] for row in root.rows if row.get("role") == "tool")
+            self.assertIn("still running after 180s", receipt)
         gate.touch()
         self.assertTrue(engine.wait_for_idle(10)["idle"])
         self.assertEqual(len(engine.model.messages), 3)

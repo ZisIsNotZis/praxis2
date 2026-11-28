@@ -1393,7 +1393,8 @@ class WorkspaceTools:
         Spawn takes argv without a shell and path as cwd (default .).
         Start previews in the foreground. On Linux, the supervisor reaps adopted children during the run
         and cleans up remaining descendants on exit.
-        Status updates default to 300s. The 3600s soft timeout sends one reminder and leaves the process running.
+        Status updates default to 300s. A spawn with wait_for_event defaults to a 180s reminder.
+        Other launches default to 3600s. The reminder leaves the process running.
         At spawn, use report_interval_s=0 for previews whose logs only show routine access, and soft_timeout_s=0
         if a reminder would be unnecessary. Use action="report" with report_interval_s to change periodic updates
         on a running process. Its logs and exit notification are still available.

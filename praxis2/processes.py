@@ -157,7 +157,7 @@ class Processes:
                 self.save(owner)
 
     def start(self, agent, call_id, tools, argv, cwd=".", report_interval_s=None, soft_timeout_s=None, read_only=False,
-              stdin=None, reason="", name=None, output_chars=None, capture_output=True):
+              stdin=None, reason="", name=None, output_chars=None, capture_output=True, *, wait_for_event=False):
         if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
             raise ToolError("Provide a nonempty argv array of strings.")
         if read_only:
@@ -175,7 +175,8 @@ class Processes:
         if not program.is_absolute() and ("/" in argv[0] or "\\" in argv[0]):
             launch_argv = [str(tools.resolve(str(workdir / program), existing=True)), *argv[1:]]
         interval = setting("PROCESS_REPORT_INTERVAL_S", 300, int) if report_interval_s is None else report_interval_s
-        deadline = setting("PROCESS_SOFT_TIMEOUT_S", 3600, int) if soft_timeout_s is None else soft_timeout_s
+        default_deadline = 180 if wait_for_event else 3600
+        deadline = setting("PROCESS_SOFT_TIMEOUT_S", default_deadline, int) if soft_timeout_s is None else soft_timeout_s
         if interval < 0 or deadline < 0:
             raise ToolError("Process interval and timeout must be nonnegative.")
         if output_chars is not None and (type(output_chars) is not int or output_chars < 0):
@@ -253,7 +254,7 @@ class Processes:
             self.engine.process_update(record, "started")
             self.monitor(record, process)
         reminder = (f"\nIf it is still running after {deadline}s, you get a reminder and the process continues."
-                    if soft_timeout_s else "")
+                    if deadline and (wait_for_event or soft_timeout_s is not None) else "")
         capture_notice = "Output capture is off. " if not capture_output else ""
         return (f"Started process {name if name is not None else process.pid}. {capture_notice}"
                 f"Output: {self.log_label(agent, output)} (project-relative)\n"
@@ -347,7 +348,8 @@ class Processes:
                 if record is not None:
                     raise ToolError(f'A running process named "{name}" already exists here.\n'
                                     f'Existing record: {self.describe(agent, record)}')
-                return self.start(agent, call_id, tools, argv, cwd=path or ".", name=name, reason=reason, **options)
+                return self.start(agent, call_id, tools, argv, cwd=path or ".", name=name, reason=reason,
+                                  wait_for_event=wait_for_event, **options)
             if action not in {"report", "kill", "interrupt", "handoff"}:
                 raise ToolError("Unknown process action.")
             if argv is not None or (path and action != "handoff") or (options and action != "report"):
