@@ -174,6 +174,8 @@ def main():
         if name == "stats":
             selection.add_argument("--workspace", action="store_true", help="Summarize all directories.")
             selection.add_argument("--scheduled", action="store_true", help="Summarize directories in the current scheduling scope.")
+            item.add_argument("--since", metavar="TIME", help="Report billing from this ISO 8601 time, inclusive.")
+            item.add_argument("--until", metavar="TIME", help="Report billing before this ISO 8601 time.")
         if name == "tail":
             item.add_argument("--limit", type=int, default=30)
             item.add_argument("--json", action="store_true")
@@ -296,8 +298,14 @@ def main():
                     content = f"{usage['prompt_tokens']} in / {usage['completion_tokens']} out · {usage['cache_hit_tokens']} cached"
                 print(f"{entry['time']} {entry['role']} {entry.get('source_relative', entry.get('source', ''))} {content}")
             return
-    elif args.command == "stats" and (args.workspace or args.scheduled):
-        reply = client(args.port, "stats", {"scope": "workspace" if args.workspace else "scheduled"})
+    elif args.command == "stats":
+        params = {"path": args.path}
+        if args.workspace or args.scheduled:
+            params = {"scope": "workspace" if args.workspace else "scheduled"}
+        for bound in ("since", "until"):
+            if (value := getattr(args, bound)) is not None:
+                params[bound] = value
+        reply = client(args.port, "stats", params)
     else:
         reply = client(args.port, args.command, {"path": args.path} if hasattr(args, "path") else None)
     print(json.dumps(reply, ensure_ascii=False, indent=2))

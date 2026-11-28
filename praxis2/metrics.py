@@ -206,6 +206,16 @@ class Activity:
         return {**self.requests.view(), "billing": UsageIndex.view(self.totals)}
 
     @staticmethod
+    def billing_in_range(activities, start, end):
+        """Count each recorded sample once using the same basis as lifetime billing."""
+        totals = EMPTY_TOTALS
+        for activity in activities:
+            for sample in activity.samples:
+                if (start is None or sample.time >= start) and (end is None or sample.time < end):
+                    totals = add_totals(totals, sample.totals())
+        return UsageIndex.view(totals)
+
+    @staticmethod
     def workspace_view(activities, *, scope="workspace"):
         """Summarize committed activity without reopening any trajectories."""
         counts, sums, failed_model_usage = Counter(), Counter(), Counter()

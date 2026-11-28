@@ -7167,6 +7167,63 @@ sys.exit(7)
         self.assertEqual(reopened["projects"]["project"], reviewed["projects"]["project"])
         self.assertEqual(reopened["cursor"], reviewed["cursor"])
 
+    def test_stats_billing_period_counts_start_boundary_tools_and_scheduled_scope(self):
+        engine = self.harness(hold=True)
+        child = Agent("/child", Path(self.folder.name) / "child", "/")
+        child.directory.mkdir()
+        start = "2026-11-25T03:00:00Z"
+        end = "2026-11-25T04:00:00Z"
+        with engine.changed:
+            root = engine.agents["/"]
+            engine.agents[child.path] = child
+            engine.scheduling_projects = frozenset({child.path})
+            root.activity.record(root.path, row("tool", "", time="2026-11-25T02:59:59Z", billing_nano={"fetch": 1}))
+            root.activity.record(root.path, row("_meta", "", time="2026-11-25T03:30:00Z", kind="usage",
+                                                usage={"billing_nano": {"output": 200}}))
+            child.activity.record(child.path, row("tool", "", time="2026-11-25T03:40:00Z", billing_nano={"search": 700}))
+            child.activity.record(child.path, row("tool", "", time=end, billing_nano={"search": 1000}))
+            child.activity.record(child.path, row("_meta", "", time="2026-11-25T04:01:00Z", kind="usage",
+                                                  usage={"started_at_ms": round(datetime.fromisoformat(start).timestamp() * 1000),
+                                                         "prompt_tokens": 100, "cache_hit_tokens": 60,
+                                                         "billing_nano": {"input_hit": 300}}))
+            child.activity.record(child.path, row("_meta", "", time="2026-11-25T03:20:00Z", kind="usage",
+                                                  usage={"prompt_tokens": 200, "cache_hit_tokens": 80}))
+
+        with Server(("127.0.0.1", 0), engine) as server:
+            serving = threading.Thread(target=server.serve_forever, daemon=True)
+            serving.start()
+            url = f"http://127.0.0.1:{server.server_port}/api/stats"
+
+            def stats(**params):
+                with urlopen(url + "?" + urlencode(params), timeout=3) as response:
+                    return json.load(response)
+
+            try:
+                local_start = "2026-11-25T11:00:00+08:00"
+                cli = [sys.executable, "-X", "utf8", "-B", "-m", "praxis2", "--port", str(server.server_port),
+                       "stats", "--scheduled", "--since", local_start, "--until", end]
+                result = subprocess.run(cli, capture_output=True, encoding="utf-8", timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                scheduled = json.loads(result.stdout)
+                self.assertEqual(scheduled["paths"], ["child"])
+                self.assertEqual(scheduled["since"], local_start)
+                self.assertEqual(scheduled["until"], end)
+                billing = scheduled["billing"]
+                self.assertEqual((billing["requests"], billing["priced"], billing["cost_nano"]), (3, 2, 1000))
+                self.assertEqual((billing["prompt_tokens"], billing["cache_hit_tokens"]), (300, 140))
+                self.assertEqual(stats(path="child", since=start, until=end)["billing"], billing)
+                self.assertEqual(stats(scope="workspace", since=start, until=end)["billing"]["cost_nano"], 1200)
+                self.assertEqual(stats(scope="workspace", until=start)["billing"]["cost_nano"], 1)
+
+                for params in ({"since": ""}, {"since": "2026-11-25"}, {"since": end, "until": start}):
+                    with self.subTest(params=params), self.assertRaises(HTTPError) as error:
+                        stats(**params)
+                    self.assertEqual(error.exception.code, 400)
+                    error.exception.close()
+            finally:
+                server.shutdown()
+                serving.join(3)
+
     def test_workspace_stats_weight_cache_by_tokens_without_changing_default_scope(self):
         engine = self.harness(hold=True)
         child = Agent("/child", Path(self.folder.name) / "child", "/")

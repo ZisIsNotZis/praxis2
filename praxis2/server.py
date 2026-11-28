@@ -1,5 +1,6 @@
 """Loopback HTTP UI and diagnostics API."""
 
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
@@ -29,6 +30,18 @@ def bounded_wait_seconds(seconds):
     if not isfinite(seconds) or seconds < 0:
         raise ValueError("Wait seconds must be finite and nonnegative.")
     return min(seconds, MAX_WAIT_SECONDS)
+
+
+def stats_bound(value, name):
+    if value is None:
+        return None
+    try:
+        when = datetime.fromisoformat(value)
+        if when.utcoffset() is not None:
+            return when.timestamp() * 1000
+    except ValueError:
+        pass
+    raise ValueError(f"{name} needs an ISO 8601 timestamp with a time zone.")
 
 
 class Server(ThreadingHTTPServer):
@@ -122,7 +135,8 @@ class Handler(BaseHTTPRequestHandler):
             filename, mime = STATIC[url.path]
             self.send_bytes(200, (WEB / filename).read_bytes(), mime)
             return
-        params = {key: values[-1] for key, values in parse_qs(url.query).items()}
+        params = {key: values[-1] for key, values in
+                  parse_qs(url.query, keep_blank_values=url.path == "/api/stats").items()}
         try:
             if url.path in {"/api/balance", "/api/routes"}:
                 requested = params.get("path")
@@ -188,22 +202,11 @@ class Handler(BaseHTTPRequestHandler):
                 rows = [engine.trajectory_entry(agent, entry) for entry in records.range(start, end)]
                 self.send_json({"start": start, "end": end, "total": total, "rows": rows})
                 return
-            if url.path not in {"/api/chatml", "/api/stats", "/api/preview", "/api/memory", "/api/instructions"}:
-                self.send_json({"error": "Not found."}, 404)
+            if url.path == "/api/stats":
+                self.send_json(self.statistics(engine, params))
                 return
-            if url.path == "/api/stats" and "scope" in params:
-                scope = params["scope"]
-                if scope not in {"workspace", "scheduled"}:
-                    raise ValueError("Use scope=workspace or scope=scheduled.")
-                if "path" in params:
-                    raise ValueError("Choose either a statistics scope or a directory path.")
-                with engine.changed:
-                    agents = [agent for agent in engine.agents.values()
-                              if scope == "workspace" or engine.in_scheduling_scope(agent.path)]
-                    value = Activity.workspace_view((agent.activity for agent in agents), scope=scope)
-                    if scope == "scheduled":
-                        value["paths"] = sorted(agent.path.lstrip("/") or "." for agent in agents)
-                self.send_json(value)
+            if url.path not in {"/api/chatml", "/api/preview", "/api/memory", "/api/instructions"}:
+                self.send_json({"error": "Not found."}, 404)
                 return
             with engine.changed:
                 agent = engine.workspace_agent(params.get("path", "."))
@@ -214,14 +217,43 @@ class Handler(BaseHTTPRequestHandler):
                     value = {"summary": agent.summary, "reply": (agent.last_assistant or {}).get("content")}
                 elif url.path == "/api/memory":
                     value = engine.work.note(agent, params.get("name", ""))
-                elif url.path == "/api/instructions":
+                else:  # /api/instructions
                     value = {"system": engine.system_prompt(agent),
                              "tools": engine.tool_specs(agent, inspect=agent.inspect_assignment)}
-                else:
-                    value = agent.activity.diagnostics()
             self.send_json(value)
         except (ValueError, ToolError) as exc:
             self.send_json({"error": str(exc)}, 400)
+
+    @staticmethod
+    def statistics(engine, params):
+        scope = params.get("scope")
+        if scope is not None:
+            if scope not in {"workspace", "scheduled"}:
+                raise ValueError("Use scope=workspace or scope=scheduled.")
+            if "path" in params:
+                raise ValueError("Choose either a statistics scope or a directory path.")
+        since, until = params.get("since"), params.get("until")
+        start, end = stats_bound(since, "since"), stats_bound(until, "until")
+        if start is not None and end is not None and start >= end:
+            raise ValueError("until must be later than since.")
+        with engine.changed:
+            if scope is None:
+                agent = engine.workspace_agent(params.get("path", "."))
+                if start is None and end is None:
+                    return agent.activity.diagnostics()
+                agents = [agent]
+            else:
+                agents = [agent for agent in engine.agents.values()
+                          if scope == "workspace" or engine.in_scheduling_scope(agent.path)]
+            activities = (agent.activity for agent in agents)
+            if start is not None or end is not None:
+                return {"scope": scope or "directory", "since": since, "until": until,
+                        "paths": sorted(agent.path.lstrip("/") or "." for agent in agents),
+                        "billing": Activity.billing_in_range(activities, start, end)}
+            value = Activity.workspace_view(activities, scope=scope)
+            if scope == "scheduled":
+                value["paths"] = sorted(agent.path.lstrip("/") or "." for agent in agents)
+            return value
 
     def do_POST(self):
         if not self.allowed():
