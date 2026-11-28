@@ -3,11 +3,13 @@
 import argparse
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
+from http.client import IncompleteRead
 import json
 import logging
 import os
 from pathlib import Path
 import sys
+from time import sleep
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
@@ -31,6 +33,10 @@ def reserve_amount(value):
     return amount
 
 
+class InstanceUnavailable(SystemExit):
+    """The local connection failed before a complete reply arrived."""
+
+
 def client(port, route, params=None, body=None, *, timeout=10):
     url = f"http://127.0.0.1:{port}/api/{route}"
     if params:
@@ -43,9 +49,44 @@ def client(port, route, params=None, body=None, *, timeout=10):
     except HTTPError as exc:
         raise SystemExit(exc.read().decode("utf-8", errors="replace")) from None
     except TimeoutError:
-        raise SystemExit(f"Praxis2 timed out on port {port} waiting for {route}.") from None
-    except URLError as exc:
-        raise SystemExit(f"Praxis2 is not reachable on port {port}: {exc.reason}") from None
+        raise InstanceUnavailable(f"Praxis2 timed out on port {port} waiting for {route}.") from None
+    except (URLError, ConnectionError, IncompleteRead) as exc:
+        reason = exc.reason if isinstance(exc, URLError) else exc
+        raise InstanceUnavailable(f"Praxis2 is not reachable on port {port}: {reason}") from None
+
+
+def watch_project(port, *, path=None, cursor=None, follow_root=None):
+    params = {} if path is None else {"path": path}
+    root = str(follow_root.resolve()) if follow_root is not None else None
+    if root is not None:
+        params["root"] = root
+    delay = 1
+    while True:
+        if cursor is None:
+            request = {**params, "seconds": 0}
+            timeout = 10
+        else:
+            request = {**params, "cursor": cursor, "seconds": MAX_WAIT_SECONDS}
+            timeout = MAX_WAIT_SECONDS + 5
+        try:
+            reply = client(port, "watch", request, timeout=timeout)
+        except InstanceUnavailable:
+            if root is None:
+                raise
+        else:
+            if root is not None and reply.get("workspace") != root:
+                raise SystemExit("The watch response did not identify the expected workspace.")
+            if cursor is None and (root is None or not reply["stopping"]):
+                cursor = reply["cursor"]
+                delay = 1
+                continue
+            if cursor is not None and (reply["changed"] or (reply["stopping"] and root is None)):
+                return reply
+            if not reply["stopping"]:
+                delay = 1
+                continue
+        sleep(delay)
+        delay = min(delay * 2, 10)
 
 
 def main():
@@ -117,6 +158,8 @@ def main():
     watch = sub.add_parser("watch", help="Wait for the next significant project change.")
     watch.add_argument("--path", help="Observe one Agent directory instead of top-level projects.")
     watch.add_argument("--cursor", help="Resume from a cursor returned by a prior watch.")
+    watch.add_argument("--follow-restarts", type=Path, metavar="ROOT",
+                       help="Keep waiting across restarts of this workspace.")
     wait = sub.add_parser("wait", help="Wait until all scheduled Agent work and managed processes are idle.")
     wait.add_argument("--seconds", type=float, metavar="SECONDS", default=30,
                       help=f"Return after at most {MAX_WAIT_SECONDS} seconds, even if work is still active.")
@@ -229,17 +272,7 @@ def main():
             body["projects"] = args.project
         reply = client(args.port, args.command, body=body, timeout=args.drain_seconds + 10)
     elif args.command == "watch":
-        params = {"seconds": MAX_WAIT_SECONDS}
-        if args.path is not None:
-            params["path"] = args.path
-        if args.cursor is None:
-            params["cursor"] = client(args.port, "watch", {**params, "seconds": 0})["cursor"]
-        else:
-            params["cursor"] = args.cursor
-        while True:
-            reply = client(args.port, "watch", params, timeout=MAX_WAIT_SECONDS + 5)
-            if reply["changed"] or reply["stopping"]:
-                break
+        reply = watch_project(args.port, path=args.path, cursor=args.cursor, follow_root=args.follow_restarts)
     elif args.command == "wait":
         try:
             seconds = bounded_wait_seconds(args.seconds)

@@ -162,8 +162,11 @@ class Handler(BaseHTTPRequestHandler):
                     self.send_json(status, etag=tag)
                 return
             if url.path == "/api/watch":
+                if "root" in params and params["root"] != str(engine.root):
+                    raise ToolError("The expected workspace root does not match this instance.")
                 timeout = bounded_wait_seconds(float(params.get("seconds", 30)))
-                self.send_json(engine.wait_for_changes(params.get("cursor"), timeout, path=params.get("path")))
+                observed = engine.wait_for_changes(params.get("cursor"), timeout, path=params.get("path"))
+                self.send_json({"workspace": str(engine.root), **observed})
                 return
             if url.path == "/api/wait":
                 timeout = bounded_wait_seconds(float(params.get("seconds", 30)))

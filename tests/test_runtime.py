@@ -7064,6 +7064,66 @@ sys.exit(7)
             engine.append(root, [row("_meta", "", kind="usage", usage={"route": "ChatGPT"})])
         self.assertEqual(engine.wait_for_changes(fallback["cursor"], 0)["projects"]["."]["route"], "ChatGPT")
 
+    def test_cli_watch_keeps_its_cursor_across_a_local_restart(self):
+        workspace = Path(self.folder.name).resolve()
+        watcher = None
+        try:
+            with closing(Harness(workspace, ScriptedModel([]), hold=True)) as engine:
+                cursor = engine.wait_for_changes(None, 0)["cursor"]
+                entered = threading.Event()
+                wait = engine.wait_for_changes
+
+                def observe(previous, timeout, *, path=None):
+                    if previous == cursor and timeout > 0:
+                        entered.set()
+                    return wait(previous, timeout, path=path)
+
+                with Server(("127.0.0.1", 0), engine) as server, patch.object(engine, "wait_for_changes", observe):
+                    port = server.server_port
+                    serving = threading.Thread(target=server.serve_forever, daemon=True)
+                    serving.start()
+                    cli = [sys.executable, "-X", "utf8", "-B", "-m", "praxis2", "--port", str(port), "watch"]
+                    try:
+                        watcher = subprocess.Popen(cli + ["--cursor", cursor, "--follow-restarts", str(workspace)],
+                                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8")
+                        self.assertTrue(entered.wait(5))
+                        request = Request(f"http://127.0.0.1:{port}/api/stop",
+                                          data=json.dumps({"root": str(workspace)}).encode(),
+                                          headers={"Content-Type": "application/json"})
+                        with urlopen(request, timeout=3) as response:
+                            self.assertEqual(json.load(response)["status"], "stopping")
+                        serving.join(3)
+                        self.assertFalse(serving.is_alive())
+                    finally:
+                        server.shutdown()
+
+            with closing(Harness(workspace, ScriptedModel([]), hold=True)) as engine:
+                engine.user_input("/", "An assignment arrived before the port reopened.", track_task=True)
+                expected = engine.wait_for_changes(cursor, 0)
+                time.sleep(1.2)
+                self.assertIsNone(watcher.poll())
+                with Server(("127.0.0.1", port), engine) as server:
+                    serving = threading.Thread(target=server.serve_forever, daemon=True)
+                    serving.start()
+                    try:
+                        output, error = watcher.communicate(timeout=6)
+                        self.assertEqual(watcher.returncode, 0, error)
+                        self.assertEqual(json.loads(output), {"workspace": str(workspace), **expected})
+                        wrong = subprocess.run(cli + ["--cursor", expected["cursor"],
+                                                      "--follow-restarts", str(workspace / "other")],
+                                               capture_output=True, encoding="utf-8", timeout=5)
+                        self.assertNotEqual(wrong.returncode, 0)
+                        self.assertIn("expected workspace", wrong.stderr)
+                        self.assertEqual(wrong.stdout, "")
+                    finally:
+                        server.shutdown()
+                        serving.join(3)
+        finally:
+            if watcher is not None:
+                if watcher.poll() is None:
+                    watcher.kill()
+                watcher.communicate(timeout=5)
+
     def test_watch_reports_a_projects_own_delivery_and_restores_it(self):
         engine = self.harness(hold=True)
         root = engine.agents["/"]
