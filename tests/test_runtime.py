@@ -3661,7 +3661,7 @@ class RuntimeTest(unittest.TestCase):
                       "assert Path('release').exists()\n"
                       "with Path('started').open('a') as receipt: receipt.write('once\\n')")
             return {"role": "assistant", "content": "", "tool_calls": [
-                call("start", "process", name=name, argv=[sys.executable, "-c", script]),
+                call("start", "process", name=name, argv=[sys.executable, "-c", script], timeout_spec=1200),
             ]}
 
         engine = self.harness(response, {"role": "assistant", "content": "The check exited successfully."})
@@ -3682,12 +3682,17 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(len(receipts), 1)
         self.assertIn("exited with code 0", receipts[0]["content"])
         self.assertIn('"output_chars": 0', receipts[0]["content"])
+        self.assertIn('"soft_timeout_s": 1200', receipts[0]["content"])
+        result = next(entry for entry in root.rows if entry.get("tool_call_id") == "start")
+        self.assertIn("after 1200s, you get a reminder and the process continues", result["content"])
         [launch] = [tool for entry in root.rows if entry["role"] == "assistant"
                     for tool in entry.get("tool_calls", [])]
         canonical = json.loads(launch["function"]["arguments"])
         self.assertEqual(canonical["name"], "verification")
         self.assertIs(canonical["wait_for_event"], True)
         self.assertEqual(canonical["reason"], "Verify the fixture.")
+        self.assertEqual(canonical["soft_timeout_s"], 1200)
+        self.assertNotIn("timeout_spec", canonical)
 
     def test_displaced_process_options_keep_ambiguous_spawns_rejected(self):
         engine = self.harness(hold=True)
@@ -3705,6 +3710,13 @@ class RuntimeTest(unittest.TestCase):
                 spawn = call("start", "process", argv=argv, name='verify",", ", ' + suffix, **explicit)
                 [(_, call_id, name, args)] = engine.parse_calls({"tool_calls": [spawn]}, root.directory)
                 with self.assertRaisesRegex(ToolError, "provide spawn options as separate fields"):
+                    engine.invoke(root, tools, call_id, name, args)
+        for options in ({"timeout_spec": {"signal": "kill"}}, {"timeout_spec": True}, {"timeout_spec": -1},
+                        {"timeout_spec": 10, "soft_timeout_s": 20}, {"timeout_spec": 10, "action": "status"}):
+            with self.subTest(options=options):
+                process_call = call("invalid", "process", argv=argv, name="verify", **options)
+                [(_, call_id, name, args)] = engine.parse_calls({"tool_calls": [process_call]}, root.directory)
+                with self.assertRaisesRegex(ToolError, r'soft_timeout_s|Unknown process field "timeout_spec"'):
                     engine.invoke(root, tools, call_id, name, args)
         self.assertFalse(engine.processes.running)
 

@@ -110,9 +110,20 @@ def unique_tool_fields(pairs):
 
 
 def recover_process_options(args, directory):
-    """Recover a displaced spawn suffix without changing the command or directory."""
+    """Normalize provider spawn options without changing the command or directory."""
+    if default_process_action(args.get("action"), args.get("argv")) != "spawn":
+        return args
+    if "timeout_spec" in args:
+        if "soft_timeout_s" in args:
+            raise ToolError("Supply the reminder interval once, using soft_timeout_s.")
+        seconds = args["timeout_spec"]
+        if type(seconds) is not int or seconds < 0:
+            raise ToolError("Use soft_timeout_s with nonnegative integer seconds. The process keeps running.")
+        # This provider spelling is observed on the wire, never part of the tool schema.
+        args = {**args, "soft_timeout_s": seconds}
+        del args["timeout_spec"]
     name = args.get("name")
-    if not isinstance(name, str) or default_process_action(args.get("action"), args.get("argv")) != "spawn":
+    if not isinstance(name, str):
         return args
     # A provider can quote the name and its JSON fields as a single string,
     # sometimes duplicating the delimiter before the first key.

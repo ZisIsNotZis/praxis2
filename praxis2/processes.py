@@ -247,9 +247,11 @@ class Processes:
                 raise
             self.engine.process_update(record, "started")
             self.monitor(record, process)
+        reminder = (f"\nIf it is still running after {deadline}s, you get a reminder and the process continues."
+                    if soft_timeout_s else "")
         return (f"Started process {name if name is not None else process.pid}. "
                 f"Output: {self.log_label(agent, output)} (project-relative)\n"
-                "The exit notification includes the result.")
+                "The exit notification includes the result." + reminder)
 
     @staticmethod
     def log_label(agent, output):
