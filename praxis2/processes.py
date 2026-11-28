@@ -563,9 +563,11 @@ class Processes:
                 self.watches.clear()
 
     @staticmethod
-    def notice_due(record, now, last):
-        if (not record.get("retained") and not record["warned"] and record["deadline"]
-                and now >= record["created"] + record["deadline"]):
+    def has_timeout_notice(record):
+        return bool(record.get("deadline") and not record.get("warned") and not record.get("retained"))
+
+    def notice_due(self, record, now, last):
+        if self.has_timeout_notice(record) and now >= record["created"] + record["deadline"]:
             return "timeout"
         if record["interval"] and now >= last + record["interval"]:
             return "progress"

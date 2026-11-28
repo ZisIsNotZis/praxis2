@@ -4447,7 +4447,8 @@ class RuntimeTest(unittest.TestCase):
         log.touch()
         with engine.changed:
             engine.processes.running[42424] = {"agent": root.path, "name": "buffered", "pid": 42424,
-                                               "output": str(log), "started_at": "2026-11-20T00:00:00+00:00"}
+                                               "output": str(log), "deadline": 3600,
+                                               "started_at": "2026-11-20T00:00:00+00:00"}
             engine.user_input("/", "Check the work.", track_task=True)
         self.wait_for(lambda: len(engine.model.messages) == 4 and not root.active)
         self.assertEqual((root.directory / "review.txt").read_text(encoding="utf-8"), "Checked")
@@ -4498,7 +4499,8 @@ class RuntimeTest(unittest.TestCase):
         log.write_text("same line\nsame line\n", encoding="utf-8")
         with engine.changed:
             engine.processes.running[42424] = {"agent": root.path, "name": "progress", "pid": 42424,
-                                               "output": str(log), "started_at": "2026-11-20T00:00:00+00:00"}
+                                               "output": str(log), "deadline": 3600,
+                                               "started_at": "2026-11-20T00:00:00+00:00"}
             engine.user_input("/", "Follow the process.", track_task=True)
         self.wait_for(lambda: len(engine.model.messages) == 4 and not root.active)
         self.assertIsNone(root.wake_at)
@@ -4509,6 +4511,27 @@ class RuntimeTest(unittest.TestCase):
         engine.user_input("/", "Check the process again.", track_task=True)
         self.wait_for(lambda: len(engine.model.messages) == 6 and not root.active)
         self.assertIsNone(root.wake_at)
+
+    def test_unchanged_preview_log_without_a_reminder_keeps_the_assignment_running(self):
+        log_file = ".praxis2/process/node/preview.txt"
+        reads = [{"role": "assistant", "content": "", "tool_calls": [call(str(i), "read", file=log_file)]}
+                 for i in range(2)]
+        next_step = {"role": "assistant", "content": "", "tool_calls": [
+            call("review", "write", file="review.txt", text="Continued from the screenshot.")
+        ]}
+        engine = self.harness(*reads, next_step, {"role": "assistant", "content": "The review continued."})
+        root = engine.agents["/"]
+        log = root.directory / log_file
+        log.parent.mkdir(parents=True)
+        log.write_text("Screenshot ready.\n", encoding="utf-8")
+        record = {"agent": root.path, "name": "preview", "pid": 42424, "output": str(log),
+                  "deadline": 0, "interval": 0, "started_at": "2026-11-20T00:00:00+00:00"}
+        with patch.dict(engine.processes.running, {record["pid"]: record}):
+            engine.user_input("/", "Continue the interactive review.")
+            self.wait_for(lambda: len(engine.model.messages) == 4 and not root.active)
+        self.assertIn("Continue the interaction", str(engine.model.messages[2]))
+        self.assertEqual((root.directory / "review.txt").read_text(encoding="utf-8"),
+                         "Continued from the screenshot.")
 
     def test_wait_confirmation_uses_the_managed_process_name(self):
         engine = self.harness()

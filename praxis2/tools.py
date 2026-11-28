@@ -241,6 +241,7 @@ class ToolResult:
     feedback: dict | None = None
     loaded_skill: str | None = None
     running_log: tuple[Path, int] | None = None
+    running_log_has_reminder: bool = False
 
 
 def integer(name, default):
@@ -612,14 +613,18 @@ class WorkspaceTools:
             with self.engine.changed:
                 running = next((p for p in self.engine.processes.running.values()
                                 if p["agent"] == self.agent.path and Path(p["output"]) == path), None)
-        if not lines:
-            if running is not None:
-                name = running.get("name") or running["pid"]
-                return ToolResult(f'Process "{name}" is still running and has no output yet. '
-                                  "Its exit event will include the available output.", running_log=(path, len(raw)))
+        if lines:
+            result = self.line_slice(lines, ranges, line_numbers, offset, limit, start, end)
+        elif running is None:
             return f"{file} is empty."
-        result = self.line_slice(lines, ranges, line_numbers, offset, limit, start, end)
-        return ToolResult(result, running_log=(path, len(raw))) if running is not None else result
+        else:
+            name = running.get("name") or running["pid"]
+            result = (f'Process "{name}" is still running and has no output yet. '
+                      "Its exit event will include the available output.")
+        if running is None:
+            return result
+        return ToolResult(result, running_log=(path, len(raw)),
+                          running_log_has_reminder=self.engine.processes.has_timeout_notice(running))
 
     @staticmethod
     def line_slice(lines, ranges, line_numbers, offset, limit, start, end):
@@ -1406,8 +1411,9 @@ class WorkspaceTools:
         For verification, run the check directly when possible and use output_chars to trim the preview.
         If a shell wrapper runs several required checks, return a failing exit status when any check fails.
         Read the log when the exit receipt omits a detail you need.
-        A first log read returns its current contents, even if empty. Two consecutive turns that only read
-        the same unchanged live log yield until an event. Use wait_for_event to wait explicitly.
+        A log read returns its current contents, even if empty. Two consecutive turns that only read the same
+        unchanged live log can yield while a soft timeout reminder is still due. Use wait_for_event to wait
+        explicitly for a finite command, or continue the interaction with a preview.
         Interrupt requests graceful cancellation. Kill forces it. After a signal exit, the Linux
         supervisor's exit receipt confirms descendant cleanup when available.
         Handoff takes a direct parent (default)

@@ -2389,9 +2389,14 @@ class Harness:
                 if len(calls) == 1 and response.running_log is not None:
                     selection = {key: value for key, value in args.items() if key not in {"file", "reason"}}
                     running_log_read = (response.running_log, selection, response.text)
-                    wait_on_log = not projected_user_rows and running_log_read == agent.last_running_log_read
-                    if wait_on_log:
-                        response.text += "\nThe log read is unchanged. Waiting for the next event."
+                    if not projected_user_rows and running_log_read == agent.last_running_log_read:
+                        wait_on_log = response.running_log_has_reminder
+                        if wait_on_log:
+                            response.text += "\nThe log read is unchanged. Waiting for the next event."
+                        else:
+                            response.text += ("\nThe log read is unchanged. Continue the interaction or use "
+                                              "process(action=\"status\", name=..., wait_for_event=true) "
+                                              "if the command can finish on its own.")
                 text = response.text
                 if response.image:
                     if ratio >= self.extreme:
