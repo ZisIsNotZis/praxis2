@@ -2279,14 +2279,18 @@ class RuntimeTest(unittest.TestCase):
             self.assertTrue(child.paused)
             engine.after_turn(root, {"content": "The old reader is the only dependency."}, [],
                               False, engine.work.sequence, False)
-            self.assertEqual(root.stop_confirmation, "wait")
+            self.assertEqual(root.stop_confirmation, "blocked")
+            self.assertIn("no runnable dependency", root.rows[-1]["content"])
+            self.assertFalse(engine.work.can_wait(root))
+            with self.assertRaisesRegex(ToolError, "All direct children with open work are paused"):
+                engine.dispatch_tasks(root, [], wait_for_event=True, structured=True)
             before = engine.wait_for_changes(None, 0, path="reader")
             outbox = engine.work.outbox.copy()
             withdrawal = {"path": "reader", "state": "withdraw", "reason": "New edition reviewed."}
             with patch.object(engine.work, "save", side_effect=OSError("journal write interrupted")):
                 with self.assertRaisesRegex(OSError, "journal write interrupted"):
                     engine.dispatch_tasks(root, [withdrawal], structured=True)
-            self.assertEqual(engine.work.dependencies(root), {"subagents": ["reader"]})
+            self.assertEqual(engine.work.dependencies(root), {"paused_subagents": ["reader"]})
             self.assertEqual(engine.work.outbox, outbox)
         body = {"path": ".", "tasks": [withdrawal]}
         with Server(("127.0.0.1", 0), engine) as server:
@@ -3499,6 +3503,28 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(len(reopened.model.messages), 2)
         self.assertTrue(any("no event to wait for" in str(item["content"]) for item in reopened.model.messages[0]))
         self.assertFalse(reopened.work.active("/"))
+
+    def test_checkpoint_with_only_a_paused_child_remains_runnable(self):
+        checkpoint = "The review is paused. Keep the evidence."
+        engine = self.harness({"role": "assistant", "content": "", "tool_calls": [
+            call("checkpoint", "compact", compact=checkpoint, wait_for_event=True),
+        ]}, hold=True)
+        root = engine.agents["/"]
+        (root.directory / "reader").mkdir()
+        with engine.changed:
+            engine.user_input(root.path, "Verify the current result.", track_task=True)
+            engine.dispatch_tasks(root, [{"path": "reader", "task": "Review the result."}],
+                                  compact="Get an independent review.", structured=True)
+            child = engine.agents["/reader"]
+            child.paused = True
+            root.due = root.grace_due = None
+            self.assertFalse(engine.work.can_wait(root))
+        self.assertTrue(engine.perform_turn(root, engine.messages(root), len(root.rows), cutoff=engine.work.sequence))
+        self.assertTrue(root.usage["compacted"])
+        self.assertTrue(root.usage["follow"])
+        self.assertIsNone(root.own_delivery_row)
+        self.assertTrue(engine.work.active(child.path))
+        self.assertIn("Paused children cannot wake you", root.rows[-1]["content"])
 
     def test_compact_can_wait_for_a_reminder_added_later_in_the_same_batch(self):
         engine = self.harness(

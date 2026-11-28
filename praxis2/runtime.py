@@ -1638,6 +1638,9 @@ class Harness:
                     if not children:
                         raise ToolError("No direct child has open work. Check status without wait_for_event, "
                                         "or continue your assignment.")
+                    if all(child.paused for child in children):
+                        raise ToolError("All direct children with open work are paused. Inspect their status and "
+                                        "resume, reassign, or withdraw work before waiting for a result.")
                 if not children:
                     return "No direct child Agents."
                 running, busy = self.live_state(time.time_ns() // 1_000_000, present)
@@ -2423,7 +2426,7 @@ class Harness:
             if checkpoint_wait and not (tool_failed or wait_for_event or wait_on_log):
                 state = self.work.states.get(agent.path)
                 wait_for_event = (not state or not state.tasks or agent.wake_at is not None
-                                  or bool(self.work.dependencies(agent)))
+                                  or self.work.can_wait(agent))
                 checkpoint_wait_unavailable = not wait_for_event
             follow = bool(calls) and (tool_failed or not (wait_for_event or wait_on_log))
             usage["follow"] = follow
@@ -2440,8 +2443,10 @@ class Harness:
                     entry["compact_version"] = agent.summary_version
             result.append(row("_meta", "", kind="usage", usage=usage, run_started_ms=agent.turn_started_ms))
             if checkpoint_wait_unavailable:
-                result.append(row("user", "Checkpoint saved. This assignment has no event to wait for. "
-                                  "Continue from the checkpoint, or schedule a reminder to check a concrete dependency.",
+                detail = "Continue from the checkpoint, or schedule a reminder to check a concrete dependency."
+                if self.work.dependencies(agent).get("paused_subagents"):
+                    detail += " Paused children cannot wake you on their own. Inspect, resume, reassign, or withdraw their work."
+                result.append(row("user", "Checkpoint saved. This assignment has no event to wait for. " + detail,
                                   kind="checkpoint_wait_unavailable", source="harness", priority=None))
             self.append(agent, result)
             agent.usage = usage
@@ -2489,7 +2494,7 @@ class Harness:
             state = self.work.states.get(agent.path)
             request = state.commands[0] if forced == "work_compact" else None
             follow = forced == "compact" or (forced == "work_compact" and
-                     (not request.get("requested") or (bool(state.tasks) and not self.work.dependencies(agent))))
+                     (not request.get("requested") or (bool(state.tasks) and not self.work.can_wait(agent))))
             usage.update(compacted=True, follow=follow, tool_calls=0,
                          work_ms=round((time.monotonic() - started) * 1000), checkpoint=forced)
             reasoning = {key: assistant[key] for key in ("reasoning_content", "reasoning_provider", REASONING_ROUTE)
@@ -2525,12 +2530,19 @@ class Harness:
             return follow
         dependencies = self.work.dependencies(agent)
         confirmation = "wait" if dependencies else "deliver"
+        if dependencies.keys() == {"paused_subagents"}:
+            confirmation = "blocked"
         if agent.stop_confirmation != confirmation:
             changed = agent.stop_confirmation is not None
             agent.stop_confirmation = confirmation
             if dependencies:
                 prompt = ("You are proposing to wait. Active dependencies: "
                           + json.dumps(dependencies, ensure_ascii=False) + ".")
+                if "paused_subagents" in dependencies:
+                    prompt += ("\nPaused children cannot wake you on their own. Inspect their status and "
+                               "decide whether to resume, reassign, or withdraw their work.")
+                if confirmation == "blocked":
+                    prompt += " There is no runnable dependency to wait for."
                 if dependencies.keys() == {"processes"} and self.owner_parent(agent) is not None:
                     prompt += ("\nYou can deliver once you have no active dependencies. If the work is ready and "
                                'these processes only keep a preview available, call process(action="handoff", '

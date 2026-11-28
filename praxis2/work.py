@@ -210,12 +210,17 @@ class Work:
 
     def dependencies(self, agent):
         state = self.states.get(agent.path)
-        children = [self.engine.relative_agent_path(agent, child.path)
-                    for child in self.children(agent) if self.active(child.path)]
+        children, paused = [], []
+        for child in self.children(agent):
+            if self.active(child.path):
+                (paused if child.paused else children).append(self.engine.relative_agent_path(agent, child.path))
         processes = [str(process.get("name") or process["pid"]) for process in self.processes(agent)]
         timers = [name for name, memory in state.memories.items() if memory["due"] is not None] if state else []
-        return {kind: values for kind, values in (("subagents", children), ("processes", processes), ("timers", timers))
-                if values}
+        return {kind: values for kind, values in (("subagents", children), ("paused_subagents", paused),
+                                                  ("processes", processes), ("timers", timers)) if values}
+
+    def can_wait(self, agent):
+        return bool(self.dependencies(agent).keys() - {"paused_subagents"})
 
     def note(self, agent, name):
         state = self.states.get(agent.path)
