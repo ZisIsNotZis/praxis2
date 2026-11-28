@@ -98,7 +98,7 @@ class ProviderConfigTest(TestCase):
             routes = provider_routes()
         self.assertEqual([r.priority for r in routes], list(range(5)))
         self.assertEqual([r.account for r in routes[1:-1]], ["volcengine", "volcengine2", "volcengine10"])
-        self.assertEqual(routes[0].model.effort, "high")
+        self.assertEqual([route.model.effort for route in routes], ["medium"] * len(routes))
         self.assertEqual(routes[0].reserve, 15)
         self.assertEqual(routes[1].model.url, VOLCENGINE_CODING_URL)
         self.assertEqual([r.model.window for r in routes[1:-1]], [1_000_000] * 3)

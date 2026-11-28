@@ -17,6 +17,7 @@ from .billing import FLASH, token_cost
 from .deepseek_tariff import next_off_peak
 
 CONNECTION_ERRORS = (TimeoutError, ConnectionError, IncompleteRead, SSLError, URLError)
+DEFAULT_REASONING_EFFORT = "medium"
 RESPONSES_REPLAY = "_responses_replay"
 ACCOUNT_BALANCE_CODES = {"insufficient_quota", "credit_balance_exhausted", "organization_usage_limit_exceeded"}
 RETRYABLE_HTTP_STATUSES = {408, 429, 500, 502, 503, 504}
@@ -243,7 +244,7 @@ class Model:
         if deepseek_compatible is None:
             deepseek_compatible = legacy_endpoint and self.model.startswith("deepseek")
         self.deepseek = self.official or deepseek_compatible
-        self.effort = effort if effort is not None else setting("MODEL_REASONING_EFFORT", "low" if self.deepseek else "")
+        self.effort = effort if effort is not None else setting("MODEL_REASONING_EFFORT", DEFAULT_REASONING_EFFORT)
         self.mode = (reasoning_replay if reasoning_replay is not None
                      else setting("REASONING_REPLAY", "strip" if self.deepseek else "keep"))
         if self.mode not in {"strip", "keep", "off"}:

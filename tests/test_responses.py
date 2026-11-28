@@ -73,7 +73,7 @@ class ResponsesTests(unittest.TestCase):
         self.assertEqual(sent.full_url, "https://api.openai.com/v1/responses")
         self.assertEqual(sent.get_header("Authorization"), f"Bearer {self.token}")
         self.assertEqual(body["model"], "gpt-6.2-sol")
-        self.assertEqual(body["reasoning"]["effort"], "low")
+        self.assertEqual(body["reasoning"]["effort"], "medium")
         self.assertTrue(body["stream"])
         self.assertFalse(body["store"])
         self.assertNotIn("max_output_tokens", body)

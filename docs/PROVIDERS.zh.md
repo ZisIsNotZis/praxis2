@@ -2,7 +2,7 @@
 
 Praxis2 在同一项目里可以换模型和账号。先选足以完成当前工作的模型，再用订阅额度、等待时间和已知成本决定怎么继续。工作目标、已完成的动作和可用证据随轨迹保留。
 
-项目选择、账号冷却、额度观测跨进程保留，跨协议从同一公开工具轨迹继续。ChatGPT 自动模式默认 `high`，单线路默认 `low`，两者默认原生重放。OpenAI 公开接口返回的请求速率计数与订阅余量分别记录。本地额度数据源和策略开关见运行手册。 [运行手册](OPERATIONS.zh.md)
+项目选择、账号冷却、额度观测跨进程保留，跨协议从同一公开工具轨迹继续。各线路默认请求 `medium`，显式档位可覆盖默认值。ChatGPT 默认原生重放。DeepSeek 官方和火山 DeepSeek V4.1 Flash Economy 都将 `medium` 映射为 `high`。 [DeepSeek 档位说明](https://api-docs.deepseek.com/guides/thinking_mode/) · [火山模型说明](https://console.volcengine.com/ark/region%3Acn-beijing/docs/deepseek-v4-1-flash)OpenAI 公开接口返回的请求速率计数与订阅余量分别记录。本地额度数据源和策略开关见运行手册。 [运行手册](OPERATIONS.zh.md)
 
 ## 服务与路由
 

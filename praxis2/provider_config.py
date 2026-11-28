@@ -7,7 +7,7 @@ import re
 from urllib.parse import urlsplit
 
 from .chatgpt_auth import ChatGPTAuth
-from .model import VOLCENGINE_CODING_URL, CredentialsUnavailable, Model, setting
+from .model import DEFAULT_REASONING_EFFORT, VOLCENGINE_CODING_URL, CredentialsUnavailable, Model, setting
 from .responses import ResponsesModel
 from .routing import Route
 
@@ -84,7 +84,7 @@ def coding_plan_route(path, entry, number, effort, *, automatic):
         raise ValueError("PRAXIS2_VOLCENGINE_MODEL_TIMEOUT_S must be positive and finite.")
     model = Model(
         base_url=VOLCENGINE_CODING_URL, model="deepseek-v4.1-flash-economy",
-        effort=effort if effort is not None else setting("VOLCENGINE_REASONING_EFFORT", "high"),
+        effort=effort if effort is not None else setting("VOLCENGINE_REASONING_EFFORT", DEFAULT_REASONING_EFFORT),
         deepseek_compatible=False, reasoning_replay="strip",
         credential_supplier=lambda: coding_plan_key(path, entry),
         timeout=timeout,
@@ -145,8 +145,7 @@ def provider_routes(provider="auto", *, pi_auth_entries=(), effort=None):
             raise ValueError("Volcengine mode requires one Pi auth entry.")
         return (coding_plan_route(path, pi_auth_entries[0], 1, effort, automatic=False),)
 
-    chatgpt_effort = effort if effort is not None else setting("CHATGPT_REASONING_EFFORT", "high")
-    routes = [chatgpt_route(chatgpt_effort, automatic=True)]
+    routes = [chatgpt_route(effort, automatic=True)]
     entries = pi_auth_entries or discover_coding_plan_entries(path)
     routes.extend(coding_plan_route(path, entry, number, effort, automatic=True)
                   for number, entry in enumerate(entries, start=1))

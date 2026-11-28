@@ -7,7 +7,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from .chatgpt_auth import ChatGPTAuthError, TokenError, chatgpt_opener
-from .model import (ACCOUNT_BALANCE_CODES, CONNECTION_ERRORS, RESPONSES_REPLAY, RETRYABLE_HTTP_STATUSES,
+from .model import (ACCOUNT_BALANCE_CODES, CONNECTION_ERRORS, DEFAULT_REASONING_EFFORT, RESPONSES_REPLAY, RETRYABLE_HTTP_STATUSES,
                     CredentialsUnavailable, InsufficientBalance, ModelError, ModelTransportError,
                     api_error, error_diagnostics, rate_limit_telemetry, setting, usage_record)
 
@@ -140,7 +140,7 @@ class ResponsesModel:
         self.auth = auth
         self.opener = chatgpt_opener()
         self.model = setting("CHATGPT_MODEL_ID", "gpt-6.2-sol")
-        self.effort = setting("CHATGPT_REASONING_EFFORT", "low") if effort is None else effort
+        self.effort = setting("CHATGPT_REASONING_EFFORT", DEFAULT_REASONING_EFFORT) if effort is None else effort
         self.window = setting("CONTEXT_WINDOW_TOKENS", 922_000, int)
         self.timeout = setting("MODEL_TIMEOUT_S", 300, float)
         self.route_scope = route_scope
