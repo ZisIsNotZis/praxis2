@@ -24,7 +24,7 @@ python -m praxis2 wait --seconds 30 --summary
 python -m praxis2 send --file input.md --path .
 ```
 
-通过 `POST /api/dispatch` 重新派工时，已有合适的上级检查点可传 `reuse_memory: true` 并省略 `compact`。只有仍能用原检查点时才复用。
+通过 `POST /api/dispatch` 派工时，把具体目标写入 `tasks[].task`。`compact` 会替换派工方的整个检查点，所填内容应覆盖派工方的全部在途工作。已有检查点仍适用时可传 `reuse_memory: true` 并省略 `compact`。
 
 路径相对工作区，`.` 对应根目录。工作台可以查轨迹、进程、用量和工具。轨迹及照应调试的请求材料属于本地工作区，可能包含私人输入或工具数据。按需查看，采样后脱敏再分享。
 
