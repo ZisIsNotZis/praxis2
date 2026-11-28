@@ -140,13 +140,16 @@ class Handler(BaseHTTPRequestHandler):
                 return
             if url.path == "/api/status":
                 previews = params.get("view") != "sidebar"
+                note_text = previews or params.get("notes") != "metadata"
                 storage_unavailable = not engine.work.storage_available()
                 present = engine.present_agent_paths()
                 with engine.changed:
                     # Directory changes can happen outside Praxis2's revision counter.
-                    tag = f'W/"{self.server.instance_id}-{engine.revision}-{int(previews)}-{hash(present)}-{int(storage_unavailable)}"'
+                    tag = (f'W/"{self.server.instance_id}-{engine.revision}-{int(previews)}-{int(note_text)}'
+                           f'-{hash(present)}-{int(storage_unavailable)}"')
                     status = (None if self.headers.get("If-None-Match") == tag
-                              else engine.workspace_overview(engine.overview(previews=previews, present=present)))
+                              else engine.workspace_overview(engine.overview(
+                                  previews=previews, present=present, note_text=note_text)))
                     if status is not None:
                         status["workspace_storage_unavailable"] = storage_unavailable
                         status["review"] = self.server.review
@@ -182,7 +185,7 @@ class Handler(BaseHTTPRequestHandler):
                 rows = [engine.trajectory_entry(agent, entry) for entry in records.range(start, end)]
                 self.send_json({"start": start, "end": end, "total": total, "rows": rows})
                 return
-            if url.path not in {"/api/chatml", "/api/stats", "/api/preview", "/api/instructions"}:
+            if url.path not in {"/api/chatml", "/api/stats", "/api/preview", "/api/memory", "/api/instructions"}:
                 self.send_json({"error": "Not found."}, 404)
                 return
             if url.path == "/api/stats" and "scope" in params:
@@ -206,6 +209,8 @@ class Handler(BaseHTTPRequestHandler):
                              "phase": "last request" if agent.last_request is not None else "next projection"}
                 elif url.path == "/api/preview":
                     value = {"summary": agent.summary, "reply": (agent.last_assistant or {}).get("content")}
+                elif url.path == "/api/memory":
+                    value = engine.work.note(agent, params.get("name", ""))
                 elif url.path == "/api/instructions":
                     value = {"system": engine.system_prompt(agent),
                              "tools": engine.tool_specs(agent, inspect=agent.inspect_assignment)}

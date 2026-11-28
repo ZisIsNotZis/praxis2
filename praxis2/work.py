@@ -217,9 +217,20 @@ class Work:
         return {kind: values for kind, values in (("subagents", children), ("processes", processes), ("timers", timers))
                 if values}
 
-    def view(self, agent, children=None, *, details=True):
+    def note(self, agent, name):
+        state = self.states.get(agent.path)
+        if not state or name not in state.memories:
+            raise ToolError("This note is no longer available.")
+        return state.memories[name].copy()
+
+    def view(self, agent, children=None, *, details=True, note_text=True):
         state = self.states.get(agent.path)
         memories = list(state.memories.values()) if state else []
+        if not note_text:
+            memories = [{"name": note["name"], "characters": len(note["content"]),
+                         "due": note["due"], "remaining": note["remaining"],
+                         "forever": note.get("forever", note["due"] is not None and note["remaining"] is None)}
+                        for note in memories]
         if not details:
             return {"memories": memories}
         if children is None:

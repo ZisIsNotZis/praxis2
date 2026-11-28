@@ -4728,6 +4728,7 @@ sys.exit(7)
                     changed = json.load(response)
                 self.assertEqual(changed["agents"][0]["rows"], initial["agents"][0]["rows"] + 1)
                 with urlopen(url + "?view=sidebar", timeout=3) as response:
+                    sidebar_tag = response.headers["ETag"]
                     shown = json.load(response)["agents"][0]
                     self.assertNotIn("summary", shown)
                     self.assertNotIn("tasks", shown["work"])
@@ -4736,6 +4737,19 @@ sys.exit(7)
                     self.assertEqual(shown["directory"], str(engine.root))
                     self.assertEqual(shown["label"], str(engine.root))
                     self.assertEqual(shown["path"], ".")
+                compact_view = url + "?view=sidebar&notes=metadata"
+                with urlopen(Request(compact_view, headers={"If-None-Match": sidebar_tag}), timeout=3) as response:
+                    self.assertNotEqual(response.headers["ETag"], sidebar_tag)
+                    note, = json.load(response)["agents"][0]["work"]["memories"]
+                self.assertEqual(note, {"name": "note", "characters": len("Visible in the sidebar"),
+                                        "due": None, "forever": False, "remaining": None})
+                memory_url = url.rsplit("/", 1)[0] + "/memory?path=.&name=note"
+                with urlopen(memory_url, timeout=3) as response:
+                    self.assertEqual(json.load(response), shown["work"]["memories"][0])
+                with self.assertRaises(HTTPError) as error:
+                    urlopen(memory_url + "-missing", timeout=3)
+                with error.exception as response:
+                    self.assertEqual(response.code, 400)
                 cursor = initial["agents"][0]["rows"]
                 tail = f"http://127.0.0.1:{server.server_port}/api/trajectory?after={cursor}"
                 with urlopen(tail, timeout=3) as response:

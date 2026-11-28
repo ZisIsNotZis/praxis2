@@ -153,13 +153,25 @@ function processRow(process, depth) {
   return row;
 }
 
-function memoryRow(memory, depth) {
+function memoryRow(agent, memory, depth) {
   const row = element("div", "card process-row");
   const name = element("div", "agent-name");
   name.style.setProperty("--depth", Math.min(depth, 16));
   const timed = memory.due != null;
   const label = element("span", "process-command", memory.name);
-  label.title = [memory.name + " · " + [...memory.content].length + " characters", memory.content, memory.reason].filter(Boolean).join("\n---\n");
+  const title = (note) => [note.name + " · " + (note.characters ?? [...note.content].length) + " characters",
+    note.content, note.reason].filter(Boolean).join("\n---\n");
+  label.title = title(memory);
+  if (memory.content == null) {
+    const params = new URLSearchParams({ path: agent.path, name: memory.name });
+    let request;
+    const load = () => {
+      request ??= api("memory?" + params).then((note) => {
+        label.title = title(note);
+      }, () => { request = undefined; });
+    };
+    label.addEventListener("pointerenter", load);
+  }
   name.append(element("span", "triangle-spacer", timed ? "◷" : "◇"), label);
   row.append(name);
   if (timed) {
@@ -261,7 +273,7 @@ function renderCards() {
     if (agent.path === focusedPath && focusedKind === "path") focused = path;
     if (open) {
       for (const process of running) fragment.append(processRow(process, depth + 1));
-      for (const memory of memories) fragment.append(memoryRow(memory, depth + 1));
+      for (const memory of memories) fragment.append(memoryRow(agent, memory, depth + 1));
       for (const child of branch || []) add(child, depth + 1);
     }
   }
@@ -455,7 +467,7 @@ async function refresh() {
   if (refreshing) return;
   refreshing = true;
   try {
-    const response = await fetch("/api/status?view=sidebar", { cache: "no-store",
+    const response = await fetch("/api/status?view=sidebar&notes=metadata", { cache: "no-store",
       headers: statusTag ? { "If-None-Match": statusTag } : {} });
     if (response.status !== 304) {
       if (!response.ok) throw new Error("Status request failed");

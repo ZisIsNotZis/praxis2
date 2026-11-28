@@ -2986,7 +2986,7 @@ class Harness:
         with self.changed:
             return {**self.overview(present=present), "idle": idle()}
 
-    def overview(self, *, previews=True, present=None):
+    def overview(self, *, previews=True, present=None, note_text=True):
         with self.changed:
             present = self.present_agent_paths() if present is None else present
             now = time.monotonic()
@@ -3015,7 +3015,8 @@ class Harness:
                                "label": posixpath.relpath(agent.path, parent) if parent else str(agent.directory),
                                "status": ("decommissioned" if self.work.retired(agent.path)
                                           else self.state_name(agent.path, running, busy)),
-                               "work": deepcopy(self.work.view(agent, children.get(agent.path, ()), details=previews)),
+                               "work": deepcopy(self.work.view(agent, children.get(agent.path, ()),
+                                                               details=previews, note_text=note_text)),
                                "pending": len(agent.pending), "paused": agent.paused,
                                "before_compact": before, "since_compact": after,
                                "timing": timing,
