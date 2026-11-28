@@ -199,6 +199,7 @@ const eventLabels = {
   input: "User", memory: "Working memory", ring: "Wake", process: "Process output", tool_image: "Image", agent_paused: "Pause notice",
   interrupted_tools: "Tool review", work_confirmation_invalid: "Completion confirmation canceled",
   task_assignment: "Assignment", task_delivery: "Delivery", agent_message: "Message", memory_timer: "Reminder", work_control: "Control",
+  task_withdrawn: "Withdrawal", work_withdrawn: "Withdrawal",
 };
 const hiddenKinds = new Set(["initial_context", "context_binding", "agent_status", "process_status"]);
 

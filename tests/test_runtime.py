@@ -2252,6 +2252,134 @@ class RuntimeTest(unittest.TestCase):
             finally:
                 reopened.close()
 
+    def test_withdraw_releases_paused_child_without_a_delivery_or_a_model_turn(self):
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        directory = root.directory / "reader"
+        directory.mkdir()
+        evidence = directory / "observations.txt"
+        evidence.write_text("Earlier review observations.\n", encoding="utf-8")
+        with engine.changed:
+            engine.draining = True
+            engine.user_input("/", "Finish the new review.", track_task=True)
+            engine.dispatch_tasks(root, [{"path": "reader", "task": "Review the old edition."}],
+                                  compact="Review the current edition.", structured=True)
+            child = engine.agents["/reader"]
+            task_id = engine.work.states[child.path].tasks[0]["id"]
+            engine.work.memory(child, "evidence", "Earlier observations are preserved.", 0, 0, "")
+            version = engine.compact(child, "Old work is available for reuse.", engine.snapshot(child))
+            child.due = child.grace_due = None
+            engine.append(child, [row("_meta", "Model request rejected.", kind="error", paused=True,
+                                      input_through=len(child.rows))])
+            engine.restore_wake(child)
+            self.assertTrue(child.paused)
+            engine.after_turn(root, {"content": "The old reader is the only dependency."}, [],
+                              False, engine.work.sequence, False)
+            self.assertEqual(root.stop_confirmation, "wait")
+            before = engine.wait_for_changes(None, 0, path="reader")
+            outbox = engine.work.outbox.copy()
+            withdrawal = {"path": "reader", "state": "withdraw", "reason": "New edition reviewed."}
+            with patch.object(engine.work, "save", side_effect=OSError("journal write interrupted")):
+                with self.assertRaisesRegex(OSError, "journal write interrupted"):
+                    engine.dispatch_tasks(root, [withdrawal], structured=True)
+            self.assertEqual(engine.work.dependencies(root), {"subagents": ["reader"]})
+            self.assertEqual(engine.work.outbox, outbox)
+        body = {"path": ".", "tasks": [withdrawal]}
+        with Server(("127.0.0.1", 0), engine) as server:
+            serving = threading.Thread(target=server.serve_forever, daemon=True)
+            serving.start()
+            try:
+                request = Request(f"http://127.0.0.1:{server.server_port}/api/dispatch",
+                                  data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
+                with patch.object(engine.work, "deliver"):
+                    with urlopen(request, timeout=3) as response:
+                        self.assertIn(f"Withdrew assignments #{task_id} from reader", json.load(response)["targets"])
+                    with urlopen(request, timeout=3) as response:
+                        self.assertIn("no open assignments", json.load(response)["targets"])
+            finally:
+                server.shutdown()
+                serving.join(timeout=3)
+        self.assertEqual(engine.work.dependencies(root), {})
+        current = engine.wait_for_changes(before["cursor"], 0, path="reader")
+        self.assertTrue(current["changed"])
+        self.assertEqual(current["projects"]["reader"]["tasks"], [])
+        self.assertEqual(current["projects"]["reader"]["delivery_row"], before["projects"]["reader"]["delivery_row"])
+        self.assertFalse(any(r.get("kind") == "task_withdrawn" for r in root.rows))
+        self.assertEqual(engine.model.messages, [])
+        engine.close()
+
+        for _ in range(2):
+            with closing(Harness(self.folder.name, ScriptedModel([]), hold=True)) as reopened:
+                root, child = reopened.agents["/"], reopened.agents["/reader"]
+                self.assertEqual(reopened.work.dependencies(root), {})
+                self.assertIsNone(root.stop_confirmation)
+                self.assertEqual(child.summary_version, version)
+                self.assertEqual(reopened.work.note(child, "evidence")["content"], "Earlier observations are preserved.")
+                self.assertEqual(evidence.read_text(encoding="utf-8"), "Earlier review observations.\n")
+                self.assertIn("New edition reviewed.", reopened.work.assignment_text(root, task_id))
+                self.assertIn("Review the old edition.", reopened.work.assignment_text(child, task_id))
+                self.assertEqual(sum(r.get("kind") == "task_withdrawn" for r in root.rows), 1)
+                self.assertEqual(sum(r.get("kind") == "work_withdrawn" for r in child.rows), 1)
+                self.assertIsNone(root.last_delivery_row)
+                self.assertIsNone(child.own_delivery_row)
+                self.assertEqual(reopened.model.messages, [])
+        model = ScriptedModel([{"role": "assistant", "content": "The current review is verified."},
+                               {"role": "assistant", "content": "The new edition has independent evidence."}])
+        with closing(Harness(self.folder.name, model)) as reopened:
+            root, child = reopened.agents["/"], reopened.agents["/reader"]
+            self.assertTrue(reopened.wait_for_idle(4)["idle"])
+            self.assertEqual(len(model.messages), 2)
+            self.assertIsNotNone(root.own_delivery_row)
+            self.assertIsNone(child.own_delivery_row)
+            self.assertTrue(child.paused)
+            self.assertIn("New edition reviewed.", str(model.messages[0]))
+            self.assertIn("There are no active dependencies.", str(model.messages[1]))
+        with closing(Harness(self.folder.name, ScriptedModel([]), hold=True)) as reopened:
+            root, child = reopened.agents["/"], reopened.agents["/reader"]
+            reopened.dispatch_tasks(root, [{"path": "reader", "task": "Review a new edition independently."}],
+                                    structured=True, reuse_memory=True)
+            self.assertFalse(child.paused)
+            assignments = reopened.work.states[child.path].tasks
+            self.assertEqual([task["task"] for task in assignments], ["Review a new edition independently."])
+
+    def test_withdraw_rejects_mixed_ownership_live_dependencies_and_interrupted_tools(self):
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        (root.directory / "reader" / "helper").mkdir(parents=True)
+        (root.directory / "second").mkdir()
+        withdraw = {"path": "reader", "state": "withdraw", "reason": "Superseded review."}
+        with engine.changed:
+            engine.draining = True
+            engine.dispatch_tasks(root, [{"path": name, "task": "Review the original."} for name in ("reader", "second")],
+                                  compact="Current plan.", structured=True)
+            child = engine.agents["/reader"]
+            with self.assertRaisesRegex(ToolError, "inside your directory"):
+                engine.dispatch_tasks(engine.agents["/second"], [{**withdraw, "path": "../reader"}], structured=True)
+            with self.assertRaisesRegex(ToolError, "separate batch"):
+                engine.dispatch_tasks(root, [withdraw, {"path": "second", "state": "compact"}], structured=True)
+            with self.assertRaisesRegex(ToolError, "scheduled turn"):
+                engine.dispatch_tasks(root, [withdraw], structured=True)
+            child.paused = True
+            with self.assertRaisesRegex(ToolError, "scheduled turn"):
+                engine.dispatch_tasks(root, [withdraw], structured=True)
+            child.due = child.grace_due = None
+            child.requires_tool_review = True
+            with self.assertRaisesRegex(ToolError, "unresolved tool effects"):
+                engine.dispatch_tasks(root, [withdraw], structured=True)
+            child.requires_tool_review = False
+            engine.dispatch_tasks(child, [{"path": "helper", "task": "Check the reference."}],
+                                  compact="Independent review.", structured=True)
+            with self.assertRaisesRegex(ToolError, "another Agent"):
+                engine.dispatch_tasks(root, [{**withdraw, "path": "reader/helper"}], structured=True)
+            with self.assertRaisesRegex(ToolError, "dependent work"):
+                engine.dispatch_tasks(root, [withdraw], structured=True)
+            engine.work.user_task(child, "Operator-owned research.", "operator")
+            with self.assertRaisesRegex(ToolError, "another issuer"):
+                engine.dispatch_tasks(root, [withdraw], structured=True)
+            self.assertEqual(len(engine.work.states[child.path].tasks), 2)
+            self.assertEqual(len(engine.work.states["/reader/helper"].tasks), 1)
+            self.assertFalse(any(row.get("kind") == "task_withdrawn" for row in root.rows))
+
     def test_work_events_wait_for_their_recipient_to_rejoin(self):
         controller = self.harness()
         with controller.changed:

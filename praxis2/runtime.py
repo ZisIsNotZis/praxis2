@@ -243,8 +243,9 @@ class Agent:
             self.task_rows[task_id] = index
             if kind == "input" and entry.get("source") == "supervisor":
                 self.supervisor_task_ids.add(task_id)
-        elif kind == "task_delivery":
-            self.last_delivery_row = index
+        elif kind in {"task_delivery", "task_withdrawn"}:
+            if kind == "task_delivery":
+                self.last_delivery_row = index
             for task_id in entry.get("task_ids", ()):
                 self.task_rows[task_id] = index
         if entry.get("delivery") and entry["role"] == "compact":
@@ -1676,8 +1677,10 @@ class Harness:
                                     "Identify the child by path. Assignment IDs are returned in receipts.")
                 path, task = item.get("path"), item.get("task")
                 operation = item.get("state", "run")
-                if operation not in ("run", "compact", "decommission"):
-                    raise ToolError('Task state must be "run", "compact", or "decommission".')
+                if operation not in ("run", "compact", "decommission", "withdraw"):
+                    raise ToolError('Task state must be "run", "compact", "decommission", or "withdraw".')
+                if operation == "withdraw" and not structured:
+                    raise ToolError('Use a structured task entry with state="withdraw".')
                 if operation == "run" and (not isinstance(task, str) or not task.strip()):
                     raise ToolError(f'Task entry {index} needs nonempty task text for state="run".')
                 if operation == "run" and len(task) > 16_000:
@@ -1706,6 +1709,14 @@ class Harness:
                                         "or set reuse_memory=true if your saved checkpoint still applies.")
                 locations[path] = location
                 prepared.append((path, task or None, self.check_reason(item.get("reason", reason)), operation))
+            if any(op == "withdraw" for _, _, _, op in prepared):
+                if any(op != "withdraw" for _, _, _, op in prepared):
+                    raise ToolError("Send withdrawals in a separate batch from other task changes.")
+                if compact is not None or reuse_memory or wait_for_event:
+                    raise ToolError("Omit compact, reuse_memory and wait_for_event when withdrawing assignments.")
+                if len(locations) != len(prepared):
+                    raise ToolError("Provide each child once in a withdrawal batch.")
+                return self.work.withdraw(agent, [(self.agents[path], why) for path, _, why, _ in prepared])
             if reuse_memory and not any(op == "run" for _, _, _, op in prepared):
                 raise ToolError("Use reuse_memory only when dispatching at least one assignment.")
             if structured and any(op == "decommission" and sum(p == path for p, *_ in prepared) > 1

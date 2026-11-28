@@ -361,6 +361,71 @@ class Work:
         self.emit(target.path, f"Task #{task['id']} from {label}:\n{task_text(task)}",
                   "task_assignment", task["issuer"], task_id=task["id"], source_relative=label)
 
+    def withdraw(self, parent, requests):
+        _, busy = self.engine.live_state(time.time_ns() // 1_000_000)
+        selected = []
+        receipts = []
+        for target, reason in requests:
+            label = self.engine.relative_agent_path(parent, target.path)
+            if not reason:
+                raise ToolError(f'Give a reason for withdrawing assignments from "{label}".')
+            state = self.states.get(target.path)
+            if state is None or not state.tasks:
+                receipts.append(f"{label} has no open assignments")
+                continue
+            if any(task["issuer"] != parent.path for task in state.tasks):
+                raise ToolError(f'"{label}" also has assignments from another issuer. Leave those open and '
+                                "coordinate with their issuer before withdrawing this child.")
+            if target.requires_tool_review:
+                raise ToolError(f'"{label}" has unresolved tool effects. Review those effects before withdrawal.')
+            if target.active or target.turn_started_ms is not None or target.wake_at is not None:
+                raise ToolError(f'"{label}" has a running or scheduled turn. Wait for it to settle before withdrawal.')
+            if state.commands or state.stop or target.forced:
+                raise ToolError(f'"{label}" has an open lifecycle command. Resolve it before withdrawal.')
+            if (self.processes(target) or any(note["due"] is not None for note in state.memories.values())
+                    or any(child.path in busy and child.directory.is_relative_to(target.directory)
+                           for child in self.engine.agents.values() if child is not target)):
+                raise ToolError(f'"{label}" has dependent work. Resolve its subagents, processes or timers first.')
+            task_ids = [task["id"] for task in state.tasks]
+            if (target.pending or any(self.interrupts_withdrawal(event, target, task_ids) for event in self.outbox)
+                    or any(event["kind"] == "memory_timer" and event["id"] not in target.work_receipts
+                           for event in self.reminders.get(target.path, ()))):
+                raise ToolError(f'"{label}" has pending input. Let it settle before withdrawal.')
+            ids = ", ".join(f"#{task_id}" for task_id in task_ids)
+            selected.append((target, reason, label, state.tasks, task_ids, ids))
+            receipts.append(f"Withdrew assignments {ids} from {label}")
+        if not selected:
+            return "; ".join(receipts) + "."
+
+        previous_outbox = self.outbox
+        invalidated = {(target.path, task_id) for target, _, _, _, task_ids, _ in selected for task_id in task_ids}
+        self.outbox = [event for event in previous_outbox if event["kind"] != "task_assignment"
+                       or (event["path"], event.get("task_id")) not in invalidated]
+        for target, reason, label, _, task_ids, ids in selected:
+            self.states[target.path].tasks = []
+            self.emit(parent.path, f"Withdrew assignments {ids} from {label}.\nReason: {reason}",
+                      "task_withdrawn", task_ids=task_ids)
+            parent_label = self.engine.relative_agent_path(target, parent.path)
+            self.emit(target.path, f"{parent_label} withdrew assignments {ids}.\nReason: {reason}",
+                      "work_withdrawn", parent.path, priority=None, source_relative=parent_label)
+        try:
+            self.save(target.path for target, *_ in selected)
+        except BaseException:
+            for target, _, _, tasks, _, _ in selected:
+                self.states[target.path].tasks = tasks
+            self.outbox = previous_outbox
+            raise
+        for target, *_ in selected:
+            target.stop_confirmation = None
+        self.deliver()
+        return "; ".join(receipts) + "."
+
+    @staticmethod
+    def interrupts_withdrawal(event, target, task_ids):
+        return (event["path"] == target.path and event["id"] not in target.work_receipts
+                and event["priority"] in {"high", "low"}
+                and not (event["kind"] == "task_assignment" and event.get("task_id") in task_ids))
+
     def user_task(self, agent, content, source):
         state = self.states.setdefault(agent.path, WorkState())
         identifier = self.next_id()

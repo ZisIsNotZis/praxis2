@@ -66,7 +66,7 @@ class Assignment(TypedDict):
     path: str
     task: NotRequired[str]
     reason: NotRequired[BriefReason]
-    state: NotRequired[Literal["run", "compact", "decommission"]]
+    state: NotRequired[Literal["run", "compact", "decommission", "withdraw"]]
 
 
 class GitOptions(TypedDict, total=False):
@@ -1405,9 +1405,11 @@ class WorkspaceTools:
         Cite an earlier task or file for detail. Keep routine sign-offs and evidence reviews at your level.
         The child owns the method and routine checks.
         Refresh compact when a decision changes how you will resume or coordinate work.
-        Omit compact for batches of only checkpoint or decommission
-        requests. Those requests take no task text. Request a checkpoint when visible memory is too old
-        for a decision. Decommission only an idle child.
+        Omit compact and task text for checkpoint and decommission requests. Request a checkpoint when visible
+        memory is too old for a decision. Decommission only an idle child.
+        If a direct child's assignments are superseded, use state="withdraw" with a reason. This closes your
+        assignments without requesting a reply or accepting a delivery. The child must have no live work
+        or unresolved tool effects. Send withdrawals in their own batch with no task text or compact.
         """
         return self.engine.dispatch_tasks(self.agent, tasks, compact, reason, wait_for_event,
                                           structured=True, reuse_memory=reuse_memory)
