@@ -178,6 +178,7 @@ class Agent:
     last_model_route: str | None = None
     last_delivery_row: int | None = None
     own_delivery_row: int | None = None
+    last_agent_message_row: int | None = None
     faults: int = 0
     transport_faults: int = 0
     transport_retry_at: float = 0.0
@@ -249,6 +250,8 @@ class Agent:
                 self.last_delivery_row = index
             for task_id in entry.get("task_ids", ()):
                 self.task_rows[task_id] = index
+        if kind == "agent_message":
+            self.last_agent_message_row = index
         if entry.get("delivery") and entry["role"] == "compact":
             self.last_delivery_row = index
             self.own_delivery_row = index
@@ -3001,13 +3004,15 @@ class Harness:
                         "resumed_at_row": agent.capacity_resumed,
                         "delivery_row": agent.last_delivery_row,
                         "own_delivery_row": agent.own_delivery_row,
+                        "agent_message_row": agent.last_agent_message_row,
                         "route": agent.last_model_route,
                     }
                 observed = projects
                 if branch is None:
-                    # The overview wakes for a project's own delivery. Its snapshot
-                    # still carries the latest delivery received from a child.
-                    observed = {name: {**project, "delivery_row": project["own_delivery_row"]}
+                    # Observe project deliveries and messages sent to the workspace root.
+                    # The snapshot can still include discussions internal to other projects.
+                    observed = {name: {**project, "delivery_row": project["own_delivery_row"],
+                                       "agent_message_row": project["agent_message_row"] if name == "." else None}
                                 for name, project in projects.items()}
                 current = sha256(json.dumps(observed, sort_keys=True).encode()).hexdigest()
                 return current, projects

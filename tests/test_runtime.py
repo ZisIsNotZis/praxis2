@@ -7595,6 +7595,12 @@ sys.exit(7)
             engine.dispatch_tasks(project, [{"path": "reviewer", "task": "Check the next artifact."}],
                                   reuse_memory=True, structured=True)
             reviewer = engine.agents["/project/reviewer"]
+            WorkspaceTools(engine, reviewer).message("The local preview is ready.")
+            internal = engine.wait_for_changes(result["cursor"], 0, path="project")
+            self.assertTrue(internal["changed"])
+            message_index = internal["projects"]["project"]["agent_message_row"]
+            self.assertEqual(project.rows[message_index]["source"], reviewer.path)
+            self.assertFalse(engine.wait_for_changes(overview["cursor"], 0)["changed"])
             engine.work.finish(reviewer, "delivered", engine.work.sequence,
                                "Checked the next artifact.", engine.snapshot(reviewer))
         reviewed = engine.wait_for_changes(result["cursor"], 0, path="project")
@@ -7607,10 +7613,17 @@ sys.exit(7)
         current = engine.wait_for_changes(None, 0)["projects"]["project"]
         self.assertEqual(current["delivery_row"], child_index)
         self.assertEqual(current["own_delivery_row"], index)
+        with engine.changed:
+            WorkspaceTools(engine, project).message("Please review the remaining scope.")
+        notified = engine.wait_for_changes(overview["cursor"], 0)
+        self.assertTrue(notified["changed"])
+        message_row = notified["projects"]["."]["agent_message_row"]
+        self.assertEqual(root.rows[message_row]["source"], project.path)
+        self.assertFalse(engine.wait_for_changes(notified["cursor"], 0)["changed"])
         engine.close()
-        reopened = self.harness(hold=True).wait_for_changes(None, 0, path="project")
-        self.assertEqual(reopened["projects"]["project"], reviewed["projects"]["project"])
-        self.assertEqual(reopened["cursor"], reviewed["cursor"])
+        reopened = self.harness(hold=True)
+        self.assertEqual(reopened.wait_for_changes(None, 0, path="project")["cursor"], reviewed["cursor"])
+        self.assertEqual(reopened.wait_for_changes(None, 0)["cursor"], notified["cursor"])
 
     def test_stats_billing_period_counts_start_boundary_tools_and_scheduled_scope(self):
         engine = self.harness(hold=True)
