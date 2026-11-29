@@ -7,7 +7,7 @@ import re
 from urllib.parse import urlsplit
 
 from .chatgpt_auth import ChatGPTAuth
-from .model import DEFAULT_REASONING_EFFORT, VOLCENGINE_CODING_URL, CredentialsUnavailable, Model, setting
+from .model import DIRECT_HTTP, DEFAULT_REASONING_EFFORT, VOLCENGINE_CODING_URL, CredentialsUnavailable, Model, setting
 from .responses import ResponsesModel
 from .routing import Route
 
@@ -115,7 +115,7 @@ def local_route(effort, priority):
             or address.username is not None or address.password is not None or address.query or address.fragment
             or port == 0):
         raise ValueError("PRAXIS2_AUTO_LOCAL requires a loopback PRAXIS2_LOCAL_BASE_URL and PRAXIS2_LOCAL_MODEL_ID.")
-    model = compatible_model(url, model_id, effort, allow_unauthenticated=True,
+    model = compatible_model(url, model_id, effort, allow_unauthenticated=True, opener=DIRECT_HTTP,
                              credential_supplier=lambda: setting("LOCAL_API_KEY", ""))
     return Route("Local", model, priority=priority, tier=2)
 

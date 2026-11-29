@@ -11,11 +11,12 @@ import re
 from ssl import SSLError
 import time
 from urllib.error import HTTPError, URLError
-from urllib.request import Request, urlopen
+from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
 from .billing import FLASH, token_cost
 from .deepseek_tariff import next_off_peak
 
+DIRECT_HTTP = build_opener(ProxyHandler({}))
 CONNECTION_ERRORS = (TimeoutError, ConnectionError, IncompleteRead, SSLError, URLError)
 DEFAULT_REASONING_EFFORT = "medium"
 RESPONSES_REPLAY = "_responses_replay"
@@ -229,7 +230,7 @@ def context_parts(messages, tools, categories=None):
 class Model:
     def __init__(self, *, base_url=None, model=None, effort=None, reasoning_replay=None,
                  credential_supplier=None, deepseek_compatible=None, allow_unauthenticated=False,
-                 timeout=None, off_peak_only=False, window=None):
+                 timeout=None, off_peak_only=False, window=None, opener=None):
         legacy_endpoint = base_url is None and model is None
         self.url = (base_url if base_url is not None
                     else setting("MODEL_BASE_URL", "https://api.deepseek.com")).rstrip("/")
@@ -237,6 +238,7 @@ class Model:
         self.official = self.url in {"https://api.deepseek.com", "https://api.deepseek.com/v1"}
         self.off_peak_only = off_peak_only and self.official
         self._credential_supplier = credential_supplier
+        self.opener = opener
         self._allow_unauthenticated = allow_unauthenticated and not self.official
         self._rejected_credential = None
         self._rejected_message = (CredentialsUnavailable.rejected_message if self.official else
@@ -346,7 +348,8 @@ class Model:
         wall_started = time.time_ns() // 1_000_000
         telemetry = {}
         try:
-            with urlopen(request, timeout=self.timeout) as response:
+            open_request = self.opener.open if self.opener is not None else urlopen
+            with open_request(request, timeout=self.timeout) as response:
                 telemetry = rate_limit_telemetry(getattr(response, "headers", None))
                 response_body = bytearray()
                 while True:

@@ -1,14 +1,16 @@
 from contextlib import redirect_stderr, redirect_stdout
 from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, HTTPServer
 from io import StringIO
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from threading import Thread
 import time
 from unittest import TestCase
 from unittest.mock import patch
 
-from praxis2.__main__ import main
+from praxis2.__main__ import client, main
 from praxis2.deepseek_tariff import BEIJING
 from praxis2.model import CredentialsUnavailable, RoutesWaiting
 from praxis2.provider_config import VOLCENGINE_CODING_URL, provider_routes
@@ -184,6 +186,44 @@ class ProviderConfigTest(TestCase):
                                        "PRAXIS2_LOCAL_BASE_URL": "https://remote.fixture"}, clear=True):
             with self.assertRaisesRegex(ValueError, "loopback"):
                 provider_routes()
+
+    def test_cli_and_local_fallback_bypass_the_environment_proxy(self):
+        requests = []
+
+        class Handler(BaseHTTPRequestHandler):
+            def reply(self, body):
+                requests.append(self.path)
+                encoded = json.dumps(body).encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                self.wfile.write(encoded)
+
+            def do_GET(self):
+                self.reply({"changed": False})
+
+            def do_POST(self):
+                self.rfile.read(int(self.headers["Content-Length"]))
+                self.reply({"choices": [{"finish_reason": "stop", "message": {"content": "ok"}}]})
+
+            def log_message(self, *args):
+                pass
+
+        server = self.enterContext(HTTPServer(("127.0.0.1", 0), Handler))
+        thread = Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        self.addCleanup(thread.join)
+        self.addCleanup(server.shutdown)
+        endpoint = f"http://127.0.0.1:{server.server_port}"
+        env = {**self.env, "http_proxy": endpoint, "PRAXIS2_AUTO_LOCAL": "1",
+               "PRAXIS2_LOCAL_BASE_URL": endpoint + "/v1", "PRAXIS2_LOCAL_MODEL_ID": "fixture-local"}
+        with patch.dict("os.environ", env, clear=True), patch("urllib.request._opener", None):
+            self.assertEqual(client(server.server_port, "watch", {"seconds": 0}), {"changed": False})
+            local = next(route.model for route in provider_routes() if route.label == "Local")
+            local.complete([{"role": "user", "content": "hello"}], [])
+        # A proxy request uses the full URL as its target, even though the
+        # fixture is also the server for the origin-form targets below.
+        self.assertEqual(requests, ["/api/watch?seconds=0", "/v1/chat/completions"])
 
     def test_manual_modes_select_single_route(self):
         with patch.dict("os.environ", self.env, clear=True):

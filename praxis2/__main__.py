@@ -12,9 +12,9 @@ import sys
 from time import sleep
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
-from urllib.request import Request, urlopen
+from urllib.request import Request
 
-from .model import setting
+from .model import DIRECT_HTTP, setting
 from .provider_config import PROVIDERS, provider_routes
 from .routed_model import RoutedModel
 from .routing import Router
@@ -50,7 +50,7 @@ def client(port, route, params=None, body=None, *, timeout=10):
     headers = {"Content-Type": "application/json"} if body is not None else {}
     request = Request(url, data=None if body is None else json.dumps(body).encode(), headers=headers)
     try:
-        with urlopen(request, timeout=timeout) as response:
+        with DIRECT_HTTP.open(request, timeout=timeout) as response:
             return json.load(response)
     except HTTPError as exc:
         raise HTTPResponseError(exc.code, exc.read().decode("utf-8", errors="replace")) from None

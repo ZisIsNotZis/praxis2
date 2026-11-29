@@ -64,7 +64,7 @@ PRAXIS2_MODEL_BASE_URL=https://example.net/v1 PRAXIS2_MODEL_ID=MODEL \
   python -m praxis2 serve --provider compatible --root /path/to/workspace
 ```
 
-本机后备可用 `PRAXIS2_AUTO_LOCAL=1` 加入自动模式，并设置 `PRAXIS2_LOCAL_BASE_URL`、`PRAXIS2_LOCAL_MODEL_ID` 和可选的 `PRAXIS2_LOCAL_API_KEY`。端点须为回环地址。路由状态默认保存在 `~/.local/state/praxis2/routing.json`，测试可用 `PRAXIS2_ROUTING_STATE` 隔离。
+本机后备可用 `PRAXIS2_AUTO_LOCAL=1` 加入自动模式，并设置 `PRAXIS2_LOCAL_BASE_URL`、`PRAXIS2_LOCAL_MODEL_ID` 和可选的 `PRAXIS2_LOCAL_API_KEY`。端点须为回环地址。该后备和工作台 CLI 直接连接本机，不经过环境变量配置的 HTTP 代理。路由状态默认保存在 `~/.local/state/praxis2/routing.json`，测试可用 `PRAXIS2_ROUTING_STATE` 隔离。
 
 后台直连 ChatGPT 不可达时，可用 `PRAXIS2_CHATGPT_HTTPS_PROXY` 指定现有且已获授权的回环 HTTP(S) 代理。它用于 ChatGPT 的令牌交换和 Responses 请求，其他供应商仍沿用自己的网络配置。Vibe 曾在直连遇到网络不可达，用该选项从同一宿主通过了最小订阅请求。
 
