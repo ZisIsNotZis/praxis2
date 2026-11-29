@@ -6,6 +6,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
+from contextlib import ExitStack, contextmanager
 from tempfile import NamedTemporaryFile
 from time import monotonic, sleep
 from uuid import uuid4
@@ -41,17 +42,67 @@ def launch(argv, *, cwd, stdin, output, stream, env):
 
 def read_result(record):
     if "exit_receipt" not in record:
-        return None, None
+        return None, None, None
     try:
         data = json.loads(Path(record["exit_receipt"]).read_bytes())
     except (OSError, ValueError):
-        return None, None
+        return None, None, None
     token = record.get("exit_token")
     if (isinstance(token, str) and isinstance(data, dict) and data.get("token") == token
             and data.get("pid") == record["pid"] and type(data.get("code")) is int):
         reaped = data.get("descendants_reaped")
-        return data["code"], reaped if type(reaped) is bool else None
-    return None, None
+        limit = data.get("task_limit_reached")
+        return (data["code"], reaped if type(reaped) is bool else None,
+                limit if type(limit) is int and limit >= 2 else None)
+    return None, None, None
+
+
+@contextmanager
+def bounded_tasks(token):
+    setting = os.environ.get("PRAXIS2_PROCESS_TASK_LIMIT", "0")
+    limit = int(setting)
+    if limit == 0:
+        yield None, limit
+        return
+    if limit < 2 or not sys.platform.startswith("linux"):
+        raise ValueError("PRAXIS2_PROCESS_TASK_LIMIT requires Linux and at least two tasks (including the supervisor).")
+
+    try:
+        membership = next(line[3:] for line in Path("/proc/self/cgroup").read_text().splitlines()
+                          if line.startswith("0::/"))
+        original = Path("/sys/fs/cgroup") / membership.lstrip("/")
+        if original == Path("/sys/fs/cgroup"):
+            raise ValueError("The service supervisor must run inside its delegated cgroup.")
+        group = original.parent / f"praxis2-process-{token}"
+        (original.parent / "cgroup.subtree_control").write_text("+pids")
+        group.mkdir()
+    except (OSError, StopIteration) as error:
+        raise ValueError("Process task limits need a cgroup v2 service with delegated pids and a supervisor subgroup.") from error
+
+    moved = False
+    try:
+        pid = str(os.getpid())
+        (group / "pids.max").write_text(str(limit))
+        (group / "cgroup.procs").write_text(pid)
+        moved = True
+        yield group, limit
+    finally:
+        try:
+            if moved:
+                (original / "cgroup.procs").write_text(str(os.getpid()))
+            group.rmdir()
+        except OSError:
+            print("Praxis2 could not remove the command's cgroup.", file=sys.stderr)
+
+
+def task_limit_reached(group):
+    if group is None:
+        return False
+    try:
+        return any(line.startswith("max ") and int(line.split()[1]) > 0
+                   for line in (group / "pids.events").read_text().splitlines())
+    except OSError:
+        return False
 
 
 def adopt_descendants():
@@ -118,28 +169,32 @@ def supervise(startup_fd, receipt, token, argv):
 
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, ignore_group_signal)
-    with os.fdopen(int(startup_fd), "w", encoding="utf-8") as startup:
-        try:
-            children = adopt_descendants()
-            worker = subprocess.Popen(argv)
-        except (OSError, ValueError) as error:
-            json.dump({"errno": getattr(error, "errno", None), "message": str(error)}, startup)
-            return
+    with ExitStack() as scope:
+        with os.fdopen(int(startup_fd), "w", encoding="utf-8") as startup:
+            try:
+                group, limit = scope.enter_context(bounded_tasks(token))
+                children = adopt_descendants()
+                worker = subprocess.Popen(argv)
+            except (OSError, ValueError) as error:
+                json.dump({"errno": getattr(error, "errno", None), "message": str(error)}, startup)
+                return
+            if children is not None:
+                signal.signal(STOP_TREE, stop_worker)
+            json.dump({"reaps_descendants": children is not None}, startup)
+        code = wait_for_worker(worker) if children is not None else worker.wait()
+        result = {"token": token, "pid": os.getpid(), "code": code}
         if children is not None:
-            signal.signal(STOP_TREE, stop_worker)
-        json.dump({"reaps_descendants": children is not None}, startup)
-    code = wait_for_worker(worker) if children is not None else worker.wait()
-    result = {"token": token, "pid": os.getpid(), "code": code}
-    if children is not None:
-        try:
-            reaped = reap_descendants(children)
-        except OSError as error:
-            print(f"Praxis2 could not finish cleaning up command descendants: {error}", file=sys.stderr)
-            reaped = False
-        # A signal exit is where the caller needs confirmation before attempting cleanup.
-        # Retain failures even on ordinary exits, including when the log preview is empty.
-        if code < 0 or not reaped:
-            result["descendants_reaped"] = reaped
+            try:
+                reaped = reap_descendants(children)
+            except OSError as error:
+                print(f"Praxis2 could not finish cleaning up command descendants: {error}", file=sys.stderr)
+                reaped = False
+            # A signal exit is where the caller needs confirmation before attempting cleanup.
+            # Retain failures even on ordinary exits, including when the log preview is empty.
+            if code < 0 or not reaped:
+                result["descendants_reaped"] = reaped
+        if task_limit_reached(group):
+            result["task_limit_reached"] = limit
     target = NamedTemporaryFile(mode="w", encoding="utf-8", dir=Path(receipt).parent,
                                 prefix=".process-exit-", delete=False)
     try:

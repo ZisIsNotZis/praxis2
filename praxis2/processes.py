@@ -135,10 +135,11 @@ class Processes:
                 owners.add(record.get("journal", owner.path))
                 self.monitor(record, None)
             else:
-                code, reaped = process_exit.read_result(record)
+                code, reaped, task_limit = process_exit.read_result(record)
                 status = (f"exited with code {code}" if code is not None else
                           "disappeared while Praxis2 was offline. Exit status unknown")
-                self.queue_exit(owner, record, status, self.read_pending_output(record), reaped=reaped)
+                self.queue_exit(owner, record, status, self.read_pending_output(record),
+                                reaped=reaped, task_limit=task_limit)
                 self.engine.process_update(record, "exited")
         # Older records move down the tree. Save their destinations before the source.
         for path in sorted(journals | owners, key=lambda name: (-len(PurePosixPath(name).parts), name)):
@@ -515,7 +516,7 @@ class Processes:
         except OSError as exc:
             return f"Unable to read process output: {exc}"
 
-    def queue_exit(self, owner, record, status, output, *, reaped=None):
+    def queue_exit(self, owner, record, status, output, *, reaped=None, task_limit=None):
         work = self.engine.work
         pid = record["pid"]
         event_id = f"process-exit:{pid}:{record['created']}"
@@ -527,6 +528,8 @@ class Processes:
             content += "\nThe supervisor confirmed the command's descendants exited."
         elif reaped is False:
             content += "\nThe supervisor could not confirm all command descendants exited."
+        if task_limit is not None:
+            content += f"\nThe command reached its limit of {task_limit} tasks (processes and threads)."
         if output:
             content += f"\n{output}"
         work.emit(owner.path, content + self.release(record), "process", "process", event_id=event_id,
@@ -582,9 +585,9 @@ class Processes:
         now = time.time()
         if not ended and self.notice_due(record, now, last) is None:
             return last
-        reaped = None
+        reaped = task_limit = None
         if ended and "exit_receipt" in record:
-            code, reaped = process_exit.read_result(record)
+            code, reaped, task_limit = process_exit.read_result(record)
         with self.engine.changed:
             if self.engine.stop_event.is_set() or self.running.get(pid) is not record:
                 return None
@@ -603,7 +606,7 @@ class Processes:
             journal = self.engine.agents[record.get("journal", owner.path)]
             if ended:
                 status = f"exited with code {code}" if code is not None else "exited; code unknown after recovery"
-                if self.queue_exit(owner, record, status, output, reaped=reaped):
+                if self.queue_exit(owner, record, status, output, reaped=reaped, task_limit=task_limit):
                     self.engine.process_update(record, "exited")
                 self.running.pop(pid, None)
                 try:
