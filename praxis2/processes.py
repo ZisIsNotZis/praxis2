@@ -3,6 +3,7 @@
 from codecs import getincrementaldecoder
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from datetime import datetime, timezone
+from hashlib import sha256
 import json
 import logging
 import os
@@ -32,12 +33,18 @@ def incomplete_utf8_bytes(data):
     return len(decoder.getstate()[0])
 
 
-def child_environment():
+def child_environment(directory):
     env = {key: value for key, value in os.environ.items()
            if not any(word in key.upper() for word in ("API_KEY", "PASSWORD", "SECRET", "TOKEN"))}
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
     env["GIT_TERMINAL_PROMPT"] = "0"
+    # Keep ordinary temporary-file creation in the caller's own directory.
+    # The physical workspace path keeps it stable on restart and reattachment.
+    identity = sha256(os.fsencode(os.path.normcase(directory))).hexdigest()[:16]
+    temporary = Path(tempfile.gettempdir()) / f"praxis2-{identity}"
+    temporary.mkdir(mode=0o700, exist_ok=True)
+    env.update(TMPDIR=str(temporary), TEMP=str(temporary), TMP=str(temporary))
     return env
 
 
@@ -209,7 +216,7 @@ class Processes:
                 input_stream.write(input_bytes)
                 input_stream.seek(0)
             try:
-                environment = child_environment()
+                environment = child_environment(agent.directory)
                 receipt = {}
                 stdout = stream if capture_output else subprocess.DEVNULL
                 if windows:

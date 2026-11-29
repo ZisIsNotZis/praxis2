@@ -4211,6 +4211,47 @@ class RuntimeTest(unittest.TestCase):
                 tools.process("preview", action="check", call_id="unknown-action")
             start.assert_not_called()
 
+    def test_process_temporary_directories_stay_with_their_agent_through_restart(self):
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        (root.directory / "review").mkdir()
+        engine.operator_dispatch("/", "Independent check.", [{"path": "/review"}])
+        child = engine.agents["/review"]
+        check = """
+import json, os, sys, tempfile
+from pathlib import Path
+temporary = Path(tempfile.gettempdir())
+marker = temporary / 'owned-marker'
+previous = marker.read_text() if marker.exists() else None
+marker.write_text(sys.argv[2])
+Path(sys.argv[1] + '.json').write_text(json.dumps({
+    'temporary': str(temporary),
+    'previous': previous,
+    'env': [os.environ[name] for name in ('TMPDIR', 'TEMP', 'TMP')],
+}))
+"""
+
+        def verify(agent, tag, value):
+            tools = WorkspaceTools(engine, agent)
+            tools.process(tag, argv=[sys.executable, "-c", check, tag, value], call_id=tag)
+            self.wait_for(lambda: any(r.get("process_exit_name") == tag for r in agent.rows))
+            return json.loads((agent.directory / (tag + ".json")).read_text())
+
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch("praxis2.processes.tempfile.gettempdir", return_value=temporary):
+                first = verify(root, "first", "parent")
+                peer = verify(child, "peer", "child")
+                self.assertNotEqual(first["temporary"], peer["temporary"])
+                for result in (first, peer):
+                    self.assertEqual(Path(result["temporary"]).parent, Path(temporary).resolve())
+                    self.assertEqual(result["env"], [result["temporary"]] * 3)
+                    self.assertIsNone(result["previous"])
+                engine.close()
+                engine = self.harness(hold=True)
+                recovered = verify(engine.agents["/"], "recovered", "parent again")
+                self.assertEqual(first["temporary"], recovered["temporary"])
+                self.assertEqual(recovered["previous"], "parent")
+
     def test_unnamed_process_returns_pid_and_exit_result(self):
         launch = {"role": "assistant", "content": "", "tool_calls": [
             call("spawn", "process", argv=[sys.executable, "-c", "print(input())"],

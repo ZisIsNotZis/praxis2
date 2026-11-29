@@ -1403,6 +1403,8 @@ class WorkspaceTools:
         At spawn, choose a short name or use the process ID returned in the receipt.
         Give that name or ID for report, interrupt, kill or handoff.
         Spawn takes argv without a shell and path as cwd (default .).
+        The default temporary directory belongs to this Agent and persists across commands. For a run,
+        create a uniquely named directory there and clean up only that directory.
         Start previews in the foreground. On Linux, the supervisor reaps adopted children during the run
         and cleans up remaining descendants on exit.
         Status updates default to 300s. A spawn with wait_for_event defaults to a 180s reminder.
