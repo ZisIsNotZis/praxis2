@@ -1402,8 +1402,8 @@ class WorkspaceTools:
         Periodic output uses the normal wake delay even with wait_for_event. A readiness check should
         exit when the service responds or its deadline expires. For checks that start browsers or other
         external processes, report the last completed step on failure and clean up the children.
-        A finite batch is easier to trust after one bounded case. Set soft_timeout_s near its expected finish
-        if a delay would change your plan. Periodic progress receipts only appear when there is new output.
+        Give finite checks a wall-clock limit in the program or launcher, such as timeout -k 5s 90s on Linux.
+        Use soft_timeout_s for a reminder before that limit. Periodic progress receipts require new output.
         For programs that produce a report or verbose diagnostics, print the decisive result and its path.
         Successful exits default to a short log excerpt. Set output_chars on spawn for a specific excerpt size.
         Use output_chars=0 if you only need the exit code and log path.
