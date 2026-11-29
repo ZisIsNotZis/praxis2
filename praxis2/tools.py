@@ -1456,7 +1456,8 @@ class WorkspaceTools:
         For a fresh independent review, use brief_only=true in the entry and put its starting material
         in task. This dispatch can omit own_memory. The reviewer and its descendants start without
         working memory from above the reviewer.
-        Workspace files remain readable; leave expected results out of the materials the reviewer reads.
+        The reviewer sees task and reason. Keep expected results out of both and out of review materials.
+        Workspace files remain readable.
         Put each child's specific outcome in its task. Give parallel writers distinct output directories,
         normally their own. Let one owner integrate their results into shared files.
         Identify children by path. Use IDs from dispatch receipts or live status with history(task_id=...).
