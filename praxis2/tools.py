@@ -364,7 +364,15 @@ class WorkspaceTools:
         self.base = agent.directory
 
     def resolve(self, name, *, existing=False, records=False, read_only=False):
+        name = os.fspath(name)
         path = Path(name)
+        if os.name == "posix" and re.match(r"^[A-Za-z]:[\\/]", name):
+            converter = shutil.which("wslpath")
+            if converter is None:
+                raise ToolError("Use a POSIX path or a path relative to your working directory.")
+            path = Path(command([converter, "-u", name], self.base, timeout=5).rstrip("\r\n"))
+            if not path.is_absolute():
+                raise ToolError("Use a POSIX path or a path relative to your working directory.")
         candidate = self.base / path
         resolved = candidate.resolve(strict=existing)
         self.engine.check_path(self.agent, resolved, records=records, read_only=read_only)

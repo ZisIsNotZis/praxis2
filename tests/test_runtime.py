@@ -6853,6 +6853,29 @@ sys.exit(7)
         self.assertIn("original lines: 2", result)
         self.assertEqual(path.read_bytes(), b"first\r\n\\1.\\new\r\nlast\r\n")
 
+    @unittest.skipUnless(os.name == "posix", "requires POSIX path handling")
+    def test_drive_absolute_file_paths_are_translated_before_workspace_checks(self):
+        engine = self.harness()
+        root = engine.agents["/"]
+        tools = WorkspaceTools(engine, root)
+        windows_path = r"D:\vibe\notes\report.md"
+        destination = root.directory / "report.md"
+        with patch("praxis2.tools.shutil.which", return_value=None):
+            with self.assertRaisesRegex(ToolError, "Use a POSIX path"):
+                tools.write(windows_path, text="wrong")
+        self.assertFalse((root.directory / windows_path).exists())
+
+        with patch("praxis2.tools.shutil.which", return_value="/usr/bin/wslpath"), \
+             patch("praxis2.tools.command", return_value=str(destination) + "\n") as convert:
+            tools.write(windows_path, text="review")
+            self.assertEqual(tools.read(windows_path), "review")
+            convert.assert_called_with(["/usr/bin/wslpath", "-u", windows_path], root.directory, timeout=5)
+            convert.return_value = str(root.directory.parent / "outside.md") + "\n"
+            with self.assertRaisesRegex(ToolError, "outside the Agent"):
+                tools.write(windows_path, text="outside")
+        self.assertEqual(destination.read_text(), "review")
+        self.assertFalse((root.directory / windows_path).exists())
+
     def test_write_conflict_leaves_existing_file_untouched(self):
         engine = self.harness()
         root = engine.agents["/"]
