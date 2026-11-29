@@ -62,13 +62,13 @@ def read_result(record):
 
 @contextmanager
 def bounded_tasks(token):
-    setting = os.environ.get("PRAXIS2_PROCESS_TASK_LIMIT", "0")
-    limit = int(setting)
-    if limit == 0:
+    limit = int(os.environ.get("PRAXIS2_PROCESS_TASK_LIMIT", "0"))
+    pool_limit = int(os.environ.get("PRAXIS2_PROCESS_TASK_POOL_LIMIT", "0"))
+    if not limit and not pool_limit:
         yield None, limit
         return
-    if limit < 2 or not sys.platform.startswith("linux"):
-        raise ValueError("PRAXIS2_PROCESS_TASK_LIMIT requires Linux and at least two tasks (including the supervisor).")
+    if not sys.platform.startswith("linux") or any(ceiling != 0 and ceiling < 2 for ceiling in (limit, pool_limit)):
+        raise ValueError("Managed command task limits require Linux and at least two tasks (including the supervisor).")
 
     try:
         membership = next(line[3:] for line in Path("/proc/self/cgroup").read_text().splitlines()
@@ -76,8 +76,16 @@ def bounded_tasks(token):
         original = Path("/sys/fs/cgroup") / membership.lstrip("/")
         if original == Path("/sys/fs/cgroup"):
             raise ValueError("The service supervisor must run inside its delegated cgroup.")
-        group = original.parent / f"praxis2-process-{token}"
         (original.parent / "cgroup.subtree_control").write_text("+pids")
+        parent = original.parent
+        if pool_limit:
+            # Leave space in the service for scheduling, monitoring and HTTP requests
+            # even when several individually bounded commands are busy together.
+            parent = original.parent / "praxis2-commands"
+            parent.mkdir(exist_ok=True)
+            (parent / "pids.max").write_text(str(pool_limit))
+            (parent / "cgroup.subtree_control").write_text("+pids")
+        group = parent / f"praxis2-process-{token}"
         group.mkdir()
     except (OSError, StopIteration) as error:
         raise ValueError("Process task limits need a cgroup v2 service with delegated pids and a supervisor subgroup.") from error
@@ -85,7 +93,8 @@ def bounded_tasks(token):
     moved = False
     try:
         pid = str(os.getpid())
-        (group / "pids.max").write_text(str(limit))
+        if limit:
+            (group / "pids.max").write_text(str(limit))
         (group / "cgroup.procs").write_text(pid)
         moved = True
         yield group, limit
