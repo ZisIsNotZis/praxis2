@@ -68,7 +68,7 @@ class Assignment(TypedDict):
     task: NotRequired[str]
     reason: NotRequired[BriefReason]
     state: NotRequired[Literal["run", "compact", "decommission", "withdraw"]]
-    brief_only: NotRequired[Annotated[bool, {"description": "For a fresh reviewer who should start with the task brief and without upstream working memory."}]]
+    brief_only: NotRequired[Annotated[bool, {"description": "Set true for a blind review in a fresh directory. Keeps upstream working memory out even when reuse_memory is set."}]]
 
 
 class GitOptions(TypedDict, total=False):
@@ -1461,6 +1461,7 @@ class WorkspaceTools:
         For a fresh independent review, use brief_only=true in the entry and put its starting material
         in task. This dispatch can omit own_memory. The reviewer and its descendants start without
         working memory from above the reviewer.
+        Check that the dispatch receipt says "brief only" before relying on an independent reading.
         The reviewer sees task and reason. Keep expected results out of both and out of review materials.
         Workspace files remain readable.
         Put each child's specific outcome in its task. Give parallel writers distinct output directories,

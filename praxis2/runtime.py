@@ -1780,7 +1780,8 @@ class Harness:
                         except RuntimeError as exc:
                             raise ToolError(str(exc)) from None
                         recommissioned.append(self.agents[path])
-                new_directories = [location for path, location in locations.items() if path not in self.agents]
+                new_paths = locations.keys() - self.agents.keys()
+                new_directories = [location for path, location in locations.items() if path in new_paths]
                 if new_directories:
                     for member in self.attach_subtrees(new_directories, agent):
                         # A new child can bind once the current batch has saved the parent checkpoint.
@@ -1824,7 +1825,10 @@ class Harness:
                     elif operation == "decommission":
                         results.append(f"Decommissioned idle Agent {label}")
                     else:
-                        results.append(f"{label} #{version} assignment pending delivery")
+                        context = ""
+                        if path in new_paths:
+                            context = " (brief only)" if path in brief_paths else " (upstream memory allowed)"
+                        results.append(f"{label} #{version} assignment pending delivery{context}")
                 return "Accepted: " + ", ".join(results) + "."
             receipt = ", ".join(f"{self.relative_agent_path(agent, path)} #{version} "
                                 f"{task if task in COMMANDS else 'assignment pending delivery'}"

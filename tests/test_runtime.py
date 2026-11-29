@@ -1247,10 +1247,12 @@ class RuntimeTest(unittest.TestCase):
             (parent.directory / name).mkdir()
         with engine.changed:
             first = engine.compact(parent, "Expected answer before assignment.", engine.snapshot(parent))
-            engine.dispatch_tasks(parent, [{"path": "review", "task": "Try the ordinary entry.", "brief_only": True}],
-                                  structured=True)
-            engine.dispatch_tasks(parent, [{"path": "collaborator", "task": "Work on the feature."}],
-                                  structured=True, reuse_memory=True)
+            receipt = engine.dispatch_tasks(parent, [
+                {"path": "review", "task": "Try the ordinary entry.", "brief_only": True},
+                {"path": "collaborator", "task": "Work on the feature."},
+            ], structured=True, reuse_memory=True)
+            self.assertRegex(receipt, r"review #\d+ assignment pending delivery \(brief only\)")
+            self.assertRegex(receipt, r"collaborator #\d+ assignment pending delivery \(upstream memory allowed\)")
             reviewer = engine.agents["/review"]
             ordinary = engine.agents["/collaborator"]
             self.assertIn("Try the ordinary entry.", str(engine.messages(reviewer)))
