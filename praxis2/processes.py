@@ -135,11 +135,11 @@ class Processes:
                 owners.add(record.get("journal", owner.path))
                 self.monitor(record, None)
             else:
-                code, reaped, task_limit = process_exit.read_result(record)
+                code, reaped, task_limit, timed_out = process_exit.read_result(record)
                 status = (f"exited with code {code}" if code is not None else
                           "disappeared while Praxis2 was offline. Exit status unknown")
                 self.queue_exit(owner, record, status, self.read_pending_output(record),
-                                reaped=reaped, task_limit=task_limit)
+                                reaped=reaped, task_limit=task_limit, timed_out=timed_out)
                 self.engine.process_update(record, "exited")
         # Older records move down the tree. Save their destinations before the source.
         for path in sorted(journals | owners, key=lambda name: (-len(PurePosixPath(name).parts), name)):
@@ -158,7 +158,8 @@ class Processes:
                 self.save(owner)
 
     def start(self, agent, call_id, tools, argv, cwd=".", report_interval_s=None, soft_timeout_s=None, read_only=False,
-              stdin=None, reason="", name=None, output_chars=None, capture_output=True, *, wait_for_event=False):
+              stdin=None, reason="", name=None, output_chars=None, capture_output=True, *,
+              wait_for_event=False, hard_timeout_s=0):
         if not isinstance(argv, list) or not argv or not all(isinstance(arg, str) for arg in argv):
             raise ToolError("Provide a nonempty argv array of strings.")
         if read_only:
@@ -180,6 +181,11 @@ class Processes:
         deadline = setting("PROCESS_SOFT_TIMEOUT_S", default_deadline, int) if soft_timeout_s is None else soft_timeout_s
         if interval < 0 or deadline < 0:
             raise ToolError("Process interval and timeout must be nonnegative.")
+        if (type(hard_timeout_s) is not int
+                or not 0 <= hard_timeout_s <= process_exit.MAX_HARD_TIMEOUT_S):
+            raise ToolError("Process hard_timeout_s must be an integer from 0 through 2147483647.")
+        if hard_timeout_s and os.name == "nt":
+            raise ToolError("A hard timeout requires Linux process-tree supervision.")
         if output_chars is not None and (type(output_chars) is not int or output_chars < 0):
             raise ToolError("Process output_chars must be a nonnegative integer.")
         if type(capture_output) is not bool:
@@ -214,7 +220,8 @@ class Processes:
                     )
                 else:
                     process, receipt = process_exit.launch(launch_argv, cwd=workdir, stdin=input_stream,
-                                                           output=output, stream=stdout, env=environment)
+                                                           output=output, stream=stdout, env=environment,
+                                                           hard_timeout_s=hard_timeout_s)
             except (OSError, ValueError) as exc:
                 with suppress(OSError):
                     stream.close()
@@ -232,6 +239,8 @@ class Processes:
                   "argv": argv, "cwd": str(workdir), "output": str(output), "call_id": call_id,
                   "interval": interval, "deadline": deadline, "cursor": 0, "warned": False, "reason": reason}
         record.update(receipt, spawn_path=cwd, stdin=stdin)
+        if hard_timeout_s:
+            record["hard_timeout_s"] = hard_timeout_s
         if name is not None:
             record.update(name=name, spawn_name=name)
         if output_chars is not None:
@@ -256,10 +265,11 @@ class Processes:
             self.monitor(record, process)
         reminder = (f"\nIf it is still running after {deadline}s, you get a reminder and the process continues."
                     if deadline and (wait_for_event or soft_timeout_s is not None) else "")
+        cutoff = f"\nThe supervisor stops the command after {hard_timeout_s}s." if hard_timeout_s else ""
         capture_notice = "Output capture is off. " if not capture_output else ""
         return (f"Started process {name if name is not None else process.pid}. {capture_notice}"
                 f"Output: {self.log_label(agent, output)} (project-relative)\n"
-                "The exit notification includes the result." + reminder)
+                "The exit notification includes the result." + reminder + cutoff)
 
     @staticmethod
     def log_label(agent, output):
@@ -281,6 +291,8 @@ class Processes:
                    "soft_timeout_s": record.get("deadline")}
         if record.get("stdin") is not None:
             options["stdin"] = record["stdin"]
+        if "hard_timeout_s" in record:
+            options["hard_timeout_s"] = record["hard_timeout_s"]
         if "output_chars" in record:
             options["output_chars"] = record["output_chars"]
         if "capture_output" in record:
@@ -295,6 +307,8 @@ class Processes:
         view["name"] = str(record.get("name", record["pid"]))
         view["output"] = self.log_label(agent, record["output"])
         view["report_interval_s"] = record.get("interval")
+        if "hard_timeout_s" in record:
+            view["hard_timeout_s"] = record["hard_timeout_s"]
         if "output_chars" in record:
             view["output_chars"] = record["output_chars"]
         if "capture_output" in record:
@@ -516,7 +530,7 @@ class Processes:
         except OSError as exc:
             return f"Unable to read process output: {exc}"
 
-    def queue_exit(self, owner, record, status, output, *, reaped=None, task_limit=None):
+    def queue_exit(self, owner, record, status, output, *, reaped=None, task_limit=None, timed_out=False):
         work = self.engine.work
         pid = record["pid"]
         event_id = f"process-exit:{pid}:{record['created']}"
@@ -528,6 +542,8 @@ class Processes:
             content += "\nThe supervisor confirmed the command's descendants exited."
         elif reaped is False:
             content += "\nThe supervisor could not confirm all command descendants exited."
+        if timed_out:
+            content += f"\nThe command reached its hard timeout of {record['hard_timeout_s']} seconds."
         if task_limit is not None:
             content += f"\nThe command reached its limit of {task_limit} tasks (processes and threads)."
         if output:
@@ -586,8 +602,9 @@ class Processes:
         if not ended and self.notice_due(record, now, last) is None:
             return last
         reaped = task_limit = None
+        timed_out = False
         if ended and "exit_receipt" in record:
-            code, reaped, task_limit = process_exit.read_result(record)
+            code, reaped, task_limit, timed_out = process_exit.read_result(record)
         with self.engine.changed:
             if self.engine.stop_event.is_set() or self.running.get(pid) is not record:
                 return None
@@ -606,7 +623,7 @@ class Processes:
             journal = self.engine.agents[record.get("journal", owner.path)]
             if ended:
                 status = f"exited with code {code}" if code is not None else "exited; code unknown after recovery"
-                if self.queue_exit(owner, record, status, output, reaped=reaped, task_limit=task_limit):
+                if self.queue_exit(owner, record, status, output, reaped=reaped, task_limit=task_limit, timed_out=timed_out):
                     self.engine.process_update(record, "exited")
                 self.running.pop(pid, None)
                 try:

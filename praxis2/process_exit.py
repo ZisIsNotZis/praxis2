@@ -14,15 +14,17 @@ from uuid import uuid4
 
 STOP_TREE = getattr(signal, "SIGUSR1", None)
 PR_SET_CHILD_SUBREAPER = 36
+MAX_HARD_TIMEOUT_S = 2**31 - 1
 
 
-def launch(argv, *, cwd, stdin, output, stream, env):
+def launch(argv, *, cwd, stdin, output, stream, env, hard_timeout_s=0):
     receipt = output.with_suffix(".exit.json")
     token = uuid4().hex
     reader, writer = os.pipe()
     try:
         process = subprocess.Popen(
-            [sys.executable, "-I", str(Path(__file__).resolve()), str(writer), str(receipt), token, *argv],
+            [sys.executable, "-I", str(Path(__file__).resolve()), str(writer), str(receipt), token,
+             str(hard_timeout_s), *argv],
             cwd=cwd, stdin=stdin, stdout=stream, stderr=subprocess.STDOUT, env=env,
             start_new_session=True, pass_fds=(writer,),
         )
@@ -42,19 +44,20 @@ def launch(argv, *, cwd, stdin, output, stream, env):
 
 def read_result(record):
     if "exit_receipt" not in record:
-        return None, None, None
+        return None, None, None, False
     try:
         data = json.loads(Path(record["exit_receipt"]).read_bytes())
     except (OSError, ValueError):
-        return None, None, None
+        return None, None, None, False
     token = record.get("exit_token")
     if (isinstance(token, str) and isinstance(data, dict) and data.get("token") == token
             and data.get("pid") == record["pid"] and type(data.get("code")) is int):
         reaped = data.get("descendants_reaped")
         limit = data.get("task_limit_reached")
         return (data["code"], reaped if type(reaped) is bool else None,
-                limit if type(limit) is int and limit >= 2 else None)
-    return None, None, None
+                limit if type(limit) is int and limit >= 2 else None,
+                data.get("timed_out") is True)
+    return None, None, None, False
 
 
 @contextmanager
@@ -154,7 +157,7 @@ def wait_for_worker(worker):
         os.waitpid(pid, 0)
 
 
-def supervise(startup_fd, receipt, token, argv):
+def supervise(startup_fd, receipt, token, hard_timeout_s, argv):
     # The worker inherits the process group, but exec restores default handlers.
     # Keep this supervisor alive long enough to observe an interrupted worker.
     def ignore_group_signal(_signum, _frame):
@@ -167,6 +170,19 @@ def supervise(startup_fd, receipt, token, argv):
         except ProcessLookupError:
             pass
 
+    timed_out = False
+
+    def expire(_signum, _frame):
+        nonlocal timed_out
+        # A worker that already exited retains its actual result.
+        try:
+            exited = os.waitid(os.P_PID, worker.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG)
+        except ChildProcessError:
+            return
+        if exited is None:
+            timed_out = True
+            stop_worker(None, None)
+
     for signum in (signal.SIGINT, signal.SIGTERM):
         signal.signal(signum, ignore_group_signal)
     with ExitStack() as scope:
@@ -174,6 +190,8 @@ def supervise(startup_fd, receipt, token, argv):
             try:
                 group, limit = scope.enter_context(bounded_tasks(token))
                 children = adopt_descendants()
+                if hard_timeout_s and children is None:
+                    raise ValueError("A hard timeout requires Linux process-tree supervision.")
                 worker = subprocess.Popen(argv)
             except (OSError, ValueError) as error:
                 json.dump({"errno": getattr(error, "errno", None), "message": str(error)}, startup)
@@ -181,8 +199,17 @@ def supervise(startup_fd, receipt, token, argv):
             if children is not None:
                 signal.signal(STOP_TREE, stop_worker)
             json.dump({"reaps_descendants": children is not None}, startup)
-        code = wait_for_worker(worker) if children is not None else worker.wait()
+        if hard_timeout_s:
+            signal.signal(signal.SIGALRM, expire)
+            signal.setitimer(signal.ITIMER_REAL, hard_timeout_s)
+        try:
+            code = wait_for_worker(worker) if children is not None else worker.wait()
+        finally:
+            if hard_timeout_s:
+                signal.setitimer(signal.ITIMER_REAL, 0)
         result = {"token": token, "pid": os.getpid(), "code": code}
+        if timed_out:
+            result["timed_out"] = True
         if children is not None:
             try:
                 reaped = reap_descendants(children)
@@ -209,4 +236,4 @@ def supervise(startup_fd, receipt, token, argv):
 
 
 if __name__ == "__main__":
-    sys.exit(supervise(*sys.argv[1:4], sys.argv[4:]))
+    sys.exit(supervise(*sys.argv[1:4], int(sys.argv[4]), sys.argv[5:]))

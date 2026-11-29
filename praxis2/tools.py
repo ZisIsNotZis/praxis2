@@ -105,6 +105,9 @@ class ProcessOptions(TypedDict, total=False):
                                                      "from the saved log. The exit status is still reported."}]
     soft_timeout_s: Annotated[int, {"minimum": 0,
                                    "description": "Send a reminder after this many seconds. The process keeps running."}]
+    hard_timeout_s: Annotated[int, {"minimum": 0, "maximum": 2147483647,
+                                    "description": "On Linux, stop the managed command and clean up its descendants "
+                                                   "after this many seconds. Zero leaves it unbounded."}]
 
 
 class FeedbackOptions(TypedDict, total=False):
@@ -1410,7 +1413,7 @@ class WorkspaceTools:
         Periodic output uses the normal wake delay even with wait_for_event. A readiness check should
         exit when the service responds or its deadline expires. For checks that start browsers or other
         external processes, report the last completed step on failure and clean up the children.
-        Give finite checks a wall-clock limit in the program or launcher, such as timeout -k 5s 90s on Linux.
+        Give finite checks a wall-clock limit. On Linux use hard_timeout_s; otherwise set a limit in the program.
         Use soft_timeout_s for a reminder before that limit. Periodic progress receipts require new output.
         For programs that produce a report or verbose diagnostics, print the decisive result and its path.
         Successful exits default to a short log excerpt. Set output_chars on spawn for a specific excerpt size.

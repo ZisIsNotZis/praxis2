@@ -4917,6 +4917,51 @@ class RuntimeTest(unittest.TestCase):
         self.assertFalse(any(r.get("pid") == pid for r in child.rows))
         self.assertIsNone(child.due)
 
+    @unittest.skipUnless(sys.platform.startswith("linux") and Path("/proc/thread-self/children").is_file(),
+                         "Linux process tree supervision")
+    def test_hard_timeout_stops_detached_descendants_and_survives_harness_shutdown(self):
+        first = self.harness(hold=True)
+        root = first.agents["/"]
+        tools = WorkspaceTools(first, root)
+        worker = """
+import subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"], start_new_session=True)
+Path("child-pid").write_text(str(child.pid))
+time.sleep(15)
+"""
+        handles = []
+        popen = subprocess.Popen
+
+        def run(*args, **kwargs):
+            process = popen(*args, **kwargs)
+            handles.append(process)
+            self.addCleanup(process.wait, timeout=10)
+            return process
+
+        with patch("praxis2.process_exit.subprocess.Popen", side_effect=run):
+            launch = tools.process("verification", argv=[sys.executable, "-c", worker],
+                                   call_id="start", hard_timeout_s=3, soft_timeout_s=0, wait_for_event=True)
+        self.assertIn("stops the command after 3s", launch)
+        self.assertIn('"hard_timeout_s": 3', tools.process("verification", call_id="status"))
+        [record] = first.processes.running.values()
+        pid = record["pid"]
+        marker = root.directory / "child-pid"
+        self.wait_for(lambda: marker.is_file() and marker.read_text().isdigit())
+        child = Path("/proc") / marker.read_text()
+        self.assertTrue(child.exists())
+        first.close()
+        self.assertEqual(handles[0].wait(timeout=8), 137)
+        self.assertFalse(child.exists())
+
+        recovered = self.harness({"role": "assistant", "content": "observed"})
+        self.assertNotIn(pid, recovered.processes.running)
+        [notice] = [r for r in recovered.agents["/"].rows if r.get("process_exit_name") == "verification"]
+        self.assertIn("exited with code -9", notice["content"])
+        self.assertIn("reached its hard timeout of 3 seconds", notice["content"])
+        self.assertIn("confirmed the command's descendants exited", notice["content"])
+        self.assertIn('"hard_timeout_s": 3', notice["content"])
+
     @unittest.skipUnless(sys.platform.startswith("linux") and Path("/proc/self/task").is_dir(),
                          "Linux process tree supervision")
     def test_process_exit_reaps_detached_descendants(self):
