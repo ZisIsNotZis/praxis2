@@ -146,6 +146,20 @@ Linux cgroup v2 服务可用 `PRAXIS2_PROCESS_TASK_LIMIT` 为每条新受管命�
 
 用 `PRAXIS2_PROCESS_TASK_POOL_LIMIT` 限制新受管命令的合计任务数，默认 `0`。两项上限可独立使用。把它设得低于服务的 `TasksMax`，差额可供 Harness 的调度、监控和工作台使用。例如服务上限 512、命令池上限 384，全部新命令同处一个子组，并行浏览器不能用掉剩下的 128 个名额。`process(action="resources")` 显示服务和共享命令池当前的进程及线程数、上限，以及各组自创建以来的本级派生拒绝次数。累计值属于整个组，不能归到单条命令。已运行的旧分组沿用启动时的位置，全部退出后差额才完全生效。
 
+在使用 `KillMode=process` 保留受管命令、且只委派 `pids` 的 systemd 单元中，可配置以下钩子。替换 Python 路径、端口、工作区和运行目录名称，并在 `ExecStart` 保留原启动参数。每个服务使用自己的运行目录。停止时先记录各命令的上限，再暂时关闭下发，确保 systemd 可以创建下一任主进程。新主进程进入其子组后恢复控制器和旧命令的上限，再启动 Praxis2。服务根上的 `TasksMax` 全程生效。 [systemd 启动实现](https://github.com/systemd/systemd/blob/v262/src/core/execute.c)
+
+```ini
+[Service]
+Delegate=pids
+DelegateSubgroup=supervisor
+KillMode=process
+RuntimeDirectory=praxis2-workspace
+RuntimeDirectoryPreserve=yes
+ExecStopPost=/path/to/python -m praxis2.systemd_tasks park %t/praxis2-workspace/pids.json
+ExecStart=
+ExecStart=/path/to/python -m praxis2.systemd_tasks start %t/praxis2-workspace/pids.json /path/to/python -m praxis2 --port 8787 serve --root /path/to/workspace
+```
+
 受管命令默认使用按所属目录分配的临时目录。同一目录重启后可继续访问，其他目录的默认路径各自独立；命令显式指定的临时路径优先。媒体和浏览器验收仍为每次运行分配独立的 `TMPDIR`，放在有空间的 Linux 磁盘上。成功后只留下可复验的产物，失败时保留对应日志与运行目录。HyperMaker 两批已退出的验收仅切换工作区夹具就占 384 MiB。2026-11-28 核对命令行、工作目录、打开的文件及映射均无引用后，将八份测试夹具迁至磁盘。迁移前后逐项核对 728 项路径、模式和内容，原路径继续可读，`/tmp` 可用空间由 342 MiB 增至约 1,051 MiB。
 
 验收依赖缓存可移到磁盘并沿用原入口。先检查当前进程和最近写入，校验路径、权限、时间戳和内容，再用链接原子替换。2026-11-28，FlashDB 的旧 Rust 构建缓存及一份本地模型复验环境以此方式迁移，核对 8,096 项，`/tmp` 可用空间从 210 MiB 增至 987 MiB。
