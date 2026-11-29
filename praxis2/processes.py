@@ -370,6 +370,11 @@ class Processes:
                         raise ToolError("No matching managed process to wait for. Look for its exit event. "
                                         "If the result is your next step, set wait_for_event=true on the spawn itself.")
                     return f'No managed process named "{name}".' if name is not None else "No managed processes."
+                if (wait_for_event and all(item.get("warned") and not item.get("hard_timeout_s") for item in records)
+                        and agent.wake_at is None and not self.engine.work.can_wait(agent)):
+                    raise ToolError("The process already sent its soft timeout reminder and has no hard deadline. "
+                                    "Check its output, choose whether it should continue, or schedule a reminder "
+                                    "before waiting again.")
                 return "Managed processes:\n" + "\n".join(self.describe(agent, item) for item in records)
             if action == "spawn":
                 if record is not None:

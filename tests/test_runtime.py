@@ -4178,6 +4178,22 @@ class RuntimeTest(unittest.TestCase):
         self.assertFalse(usages[0]["follow"])
         self.assertEqual(sum("PASSED" in message["content"] for message in engine.model.messages[1]), 1)
 
+    def test_process_status_wait_does_not_sleep_again_after_the_only_timeout_notice(self):
+        engine = self.harness()
+        root = engine.agents["/"]
+        tools = WorkspaceTools(engine, root)
+        record = {"agent": root.path, "name": "verify", "pid": 172, "argv": ["python", "verify.py"],
+                  "cwd": str(root.directory), "started_at": "2026-01-01T00:00:00+00:00",
+                  "output": str(root.log_file.parent / "process/python/run-verify.txt"),
+                  "deadline": 180, "warned": True}
+        with engine.changed, patch.dict(engine.processes.running, {172: record}):
+            with self.assertRaisesRegex(ToolError, "already sent its soft timeout reminder"):
+                tools.process("verify", action="status", wait_for_event=True, call_id="wait")
+            self.assertIn('"pid": 172', tools.process("verify", action="status", call_id="status"))
+            record["hard_timeout_s"] = 300
+            self.assertIn('"pid": 172', tools.process("verify", action="status",
+                                                     wait_for_event=True, call_id="bounded-wait"))
+
     def test_process_status_shows_only_owned_records_and_duplicate_spawn_returns_existing_record(self):
         engine = self.harness()
         root = engine.agents["/"]
