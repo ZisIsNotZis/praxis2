@@ -1398,8 +1398,9 @@ class WorkspaceTools:
         With action omitted, argv starts a process; without argv, the tool checks status.
         Check status before launching a duplicate or scanning the host. Give a name to check one process,
         or omit it to list yours.
-        Use action="resources" to sample RAM, CPU and free workspace and temporary disk space before heavy work.
-        It accepts only reason.
+        Use action="resources" to sample RAM, CPU, disk space and configured shared process capacity.
+        If a fork fails, check shared capacity before retrying. Rejections are group totals.
+        This action accepts only reason.
         At spawn, choose a short name or use the process ID returned in the receipt.
         Give that name or ID for report, interrupt, kill or handoff.
         Spawn takes argv without a shell and path as cwd (default .).

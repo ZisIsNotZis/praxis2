@@ -4406,6 +4406,28 @@ Path(sys.argv[1] + '.json').write_text(json.dumps({
         self.assertFalse(any(r.get("kind") == "tools_started" for r in root.rows))
         self.assertFalse(engine.processes.running)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux cgroup resource check")
+    def test_process_resources_distinguishes_service_and_pool_rejections(self):
+        engine = self.harness()
+        root = engine.agents["/"]
+        service = root.directory / "service"
+        supervisor = service / "supervisor"
+        pool = service / "praxis2-commands"
+        supervisor.mkdir(parents=True)
+        pool.mkdir()
+        for group, current, maximum, rejected in ((service, 13, 20, 1), (pool, 10, 12, 4)):
+            (group / "pids.current").write_text(str(current))
+            (group / "pids.max").write_text(str(maximum))
+            (group / "pids.events").write_text("max 100\n")
+            (group / "pids.events.local").write_text(f"max {rejected}\n")
+        with patch("praxis2.process_exit.cgroup_membership", return_value=supervisor), \
+                patch.dict(os.environ, {"PRAXIS2_PROCESS_TASK_POOL_LIMIT": "12"}):
+            result = WorkspaceTools(engine, root).process(call_id="capacity", action="resources")
+
+        self.assertIn("service 13 / 20, rejected forks since group creation 1", result)
+        self.assertIn("shared command pool 10 / 12, rejected forks since group creation 4", result)
+        self.assertNotIn("rejected forks since group creation 100", result)
+
     def test_process_report_preserves_live_log_and_exit_receipt(self):
         engine = self.harness()
         root = engine.agents["/"]

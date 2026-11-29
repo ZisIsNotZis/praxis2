@@ -343,8 +343,13 @@ class Processes:
                     with suppress(OSError):
                         available = f"{shutil.disk_usage(directory).free / 2**30:.2f} GiB"
                 space.append(f"{label} {available}")
+            capacity = []
+            for label, current, maximum, rejected in process_exit.task_capacity():
+                count = f", rejected forks since group creation {rejected}" if rejected is not None else ""
+                capacity.append(f"{label} {current} / {maximum}{count}")
+            limits = f" Linux processes and threads: {'; '.join(capacity)}." if capacity else ""
             return (f"Host resources: {memory.available / 2**30:.1f} / {memory.total / 2**30:.1f} GiB RAM available. "
-                    f"CPU {cpu:.0f}% over 100 ms. Disk free: {', '.join(space)}.")
+                    f"CPU {cpu:.0f}% over 100 ms. Disk free: {', '.join(space)}.{limits}")
         if name is not None or action not in {"status", "spawn"}:
             if not isinstance(name, str) or not name.strip() or len(name) > 160 or "\n" in name or "\r" in name:
                 raise ToolError("Provide a short process name.")

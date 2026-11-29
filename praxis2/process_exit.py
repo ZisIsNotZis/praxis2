@@ -6,7 +6,7 @@ from pathlib import Path
 import signal
 import subprocess
 import sys
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, suppress
 from tempfile import NamedTemporaryFile
 from time import monotonic, sleep
 from uuid import uuid4
@@ -15,6 +15,8 @@ from uuid import uuid4
 STOP_TREE = getattr(signal, "SIGUSR1", None)
 PR_SET_CHILD_SUBREAPER = 36
 MAX_HARD_TIMEOUT_S = 2**31 - 1
+COMMAND_POOL = "praxis2-commands"
+C_GROUP_ROOT = Path("/sys/fs/cgroup")
 
 
 def launch(argv, *, cwd, stdin, output, stream, env, hard_timeout_s=0):
@@ -60,6 +62,44 @@ def read_result(record):
     return None, None, None, False
 
 
+def cgroup_membership():
+    for line in Path("/proc/self/cgroup").read_text().splitlines():
+        if line.startswith("0::/"):
+            return C_GROUP_ROOT / line[4:]
+    raise ValueError("No cgroup v2 membership.")
+
+
+def task_capacity():
+    if not sys.platform.startswith("linux") or not any(
+        os.environ.get(name, "0") != "0"
+        for name in ("PRAXIS2_PROCESS_TASK_LIMIT", "PRAXIS2_PROCESS_TASK_POOL_LIMIT")
+    ):
+        return []
+    with suppress(OSError, ValueError):
+        original = cgroup_membership()
+        if original != C_GROUP_ROOT:
+            service = original.parent
+            return [
+                (label, *usage)
+                for label, group in (("service", service), ("shared command pool", service / COMMAND_POOL))
+                if (usage := cgroup_task_usage(group)) is not None
+            ]
+    return []
+
+
+def cgroup_task_usage(group):
+    try:
+        current = int((group / "pids.current").read_text())
+        maximum = (group / "pids.max").read_text().strip()
+    except (OSError, ValueError):
+        return None
+    rejected = None
+    with suppress(OSError, ValueError):
+        events = dict(line.split() for line in (group / "pids.events.local").read_text().splitlines())
+        rejected = int(events["max"]) if "max" in events else None
+    return current, "unlimited" if maximum == "max" else maximum, rejected
+
+
 @contextmanager
 def bounded_tasks(token):
     limit = int(os.environ.get("PRAXIS2_PROCESS_TASK_LIMIT", "0"))
@@ -71,23 +111,21 @@ def bounded_tasks(token):
         raise ValueError("Managed command task limits require Linux and at least two tasks (including the supervisor).")
 
     try:
-        membership = next(line[3:] for line in Path("/proc/self/cgroup").read_text().splitlines()
-                          if line.startswith("0::/"))
-        original = Path("/sys/fs/cgroup") / membership.lstrip("/")
-        if original == Path("/sys/fs/cgroup"):
+        original = cgroup_membership()
+        if original == C_GROUP_ROOT:
             raise ValueError("The service supervisor must run inside its delegated cgroup.")
         (original.parent / "cgroup.subtree_control").write_text("+pids")
         parent = original.parent
         if pool_limit:
             # Leave space in the service for scheduling, monitoring and HTTP requests
             # even when several individually bounded commands are busy together.
-            parent = original.parent / "praxis2-commands"
+            parent = original.parent / COMMAND_POOL
             parent.mkdir(exist_ok=True)
             (parent / "pids.max").write_text(str(pool_limit))
             (parent / "cgroup.subtree_control").write_text("+pids")
         group = parent / f"praxis2-process-{token}"
         group.mkdir()
-    except (OSError, StopIteration) as error:
+    except (OSError, ValueError) as error:
         raise ValueError("Process task limits need a cgroup v2 service with delegated pids and a supervisor subgroup.") from error
 
     moved = False
