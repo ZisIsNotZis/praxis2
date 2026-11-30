@@ -1118,7 +1118,8 @@ class WorkspaceTools:
               append: Annotated[str | None, {"description": "The actual text to append. Supply it without text, ranges or overwrite."}] = None,
               *, text: str | None = None):
         r"""Create UTF-8 text or modify UTF-8 and BOM-marked UTF-16 text in its existing encoding.
-        Use text for the whole file and ranges for selected lines.
+        Use text for the whole file and ranges for selected lines. If existing text uniquely identifies
+        a partial change, use edit with literal=true to avoid recalculating line bounds.
         Replace displayed line 4 in an existing file with overwrite=true and
         ranges=[{"start":3,"end":4,"text":"new line\n"}]. Bounds are zero-based Python slices in the original file.
         Use start=-1, end=null for the last line. Equal bounds insert.
