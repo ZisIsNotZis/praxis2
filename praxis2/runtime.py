@@ -181,6 +181,7 @@ class Agent:
     last_delivery_row: int | None = None
     own_delivery_row: int | None = None
     work_outcome: str | None = None
+    orphan_wake: tuple[int, float, int] | None = None
     last_agent_message_row: int | None = None
     faults: int = 0
     transport_faults: int = 0
@@ -247,6 +248,7 @@ class Agent:
         if kind in {"input", "task_assignment"} and type(task_id := entry.get("task_id")) is int:
             self.task_rows[task_id] = index
             self.work_outcome = "open"
+            self.orphan_wake = None
             if kind == "input" and entry.get("source") == "supervisor":
                 self.supervisor_task_ids.add(task_id)
         elif kind in {"task_delivery", "task_withdrawn"}:
@@ -256,6 +258,8 @@ class Agent:
                 self.task_rows[task_id] = index
         if kind == "agent_message":
             self.last_agent_message_row = index
+        if kind == "work_resume":
+            self.orphan_wake = (index, entry["retry_at"], entry["attempt"])
         if kind == "work_withdrawn":
             self.work_outcome = "withdrawn"
         elif kind == "work_release" and self.work_outcome != "delivered":
@@ -1452,6 +1456,10 @@ class Harness:
             self.schedule(agent, 0 if provider_error or agent.transport_faults else self.retry_delay)
         start = entry.get("input_through", usage.get("input_through", len(agent.rows) - len(after)))
         pending = after if interrupted else agent.rows[start:]
+        if agent.orphan_wake is not None:
+            index, retry_at, _ = agent.orphan_wake
+            if index >= start and self.work.active(agent.path):
+                self.schedule(agent, max(0, retry_at - time.time()))
         confirmation = next((event for event in reversed(pending)
                              if event["role"] == "user" and event.get("kind") not in REPLY_RETRY_EVENTS), None)
         if (confirmation is None and kind == "error" and not requires_tool_review
@@ -2705,7 +2713,7 @@ class Harness:
                     earlier = ", ".join(f"#{task['id']}" for task in updates[:-1])
                     grounding.append(f"- Other open assignments: {earlier}. Read with history(task_id=...).")
                 prompt = (f"There are no active dependencies. A second reply without tools closes every open "
-                          f"assignment ({assignment_ids}) and puts you in idle.\nYour own open assignments:\n"
+                          f"assignment ({assignment_ids}) and marks them done.\nYour own open assignments:\n"
                           + "\n".join(grounding) + "\n"
                           "A child's report is evidence for your work. Before you close your own assignment, "
                           "check what a person can now do or see because of the work and what remains open. "
@@ -2778,7 +2786,53 @@ class Harness:
                     free = 1
                 started, next_due = self.schedule_ready_turns(now, free)
                 if not started:
-                    self.changed.wait(None if next_due is None else max(0, next_due - now))
+                    recovery_due = self.schedule_unsourced_work()
+                    if recovery_due is not None:
+                        next_due = min(next_due, recovery_due) if next_due is not None else recovery_due
+                    self.changed.wait(None if next_due is None else max(0, next_due - time.monotonic()))
+
+    def schedule_unsourced_work(self):
+        """Restore a wake only for open assignments with no live event source."""
+        candidates = [agent for agent in self.agents.values()
+                      if (not agent.active and not agent.paused and agent.wake_at is None
+                          and self.in_scheduling_scope(agent.path) and not self.turn_draining(agent.path)
+                          and (state := self.work.states.get(agent.path)) is not None and state.tasks
+                          and not (state.stop or state.commands or state.directory_missing))]
+        if not candidates:
+            return None
+        states = self.agent_states()
+        pending = {target.path for event in self.work.outbox
+                   if event["priority"] in {"high", "low"} and (target := self.agents.get(event["path"])) is not None
+                   and event["id"] not in target.work_receipts}
+        ancestors = set()
+        due = None
+        now = time.monotonic()
+        for agent in reversed(candidates):
+            if agent.path in ancestors or states[agent.path]["status_reason"] != "unscheduled":
+                continue
+            ancestors.update(parent.path for parent in self.ancestors(agent))
+            if agent.path in pending:
+                continue
+            if agent.storage_retry_at > now:
+                due = min(due, agent.storage_retry_at) if due is not None else agent.storage_retry_at
+                continue
+            previous = agent.orphan_wake[2] if agent.orphan_wake is not None else 0
+            # Give the first recovery a turn immediately. Repeated non-progress
+            # backs off independently of provider retry and survives a restart.
+            delay = min(1800, 60 * 2 ** min(previous - 1, 5)) if previous else 0
+            try:
+                self.receive(agent, "Your assignment is still open and nothing is scheduled to wake it. "
+                             "Reassess the next step. Continue independently, resolve the dependency, "
+                             "or set a concrete reminder that changes what you can do.",
+                             None, "harness", kind="work_resume", retry_at=time.time() + delay, attempt=previous + 1)
+            except OSError:
+                LOG.debug("Could not record a recovery wake for %s; will retry.", agent.path, exc_info=True)
+                agent.storage_retry_at = wake = now + DIRECTORY_CHECK_S
+            else:
+                self.schedule(agent, delay)
+                wake = agent.wake_at
+            due = min(due, wake) if due is not None else wake
+        return due
 
     @staticmethod
     def project_selected(path, projects):

@@ -2534,9 +2534,6 @@ class RuntimeTest(unittest.TestCase):
             with self.assertRaisesRegex(ToolError, "scheduled turn"):
                 engine.dispatch_tasks(root, [withdraw], structured=True)
             child.paused = True
-            with self.assertRaisesRegex(ToolError, "scheduled turn"):
-                engine.dispatch_tasks(root, [withdraw], structured=True)
-            child.due = child.grace_due = None
             child.requires_tool_review = True
             with self.assertRaisesRegex(ToolError, "unresolved tool effects"):
                 engine.dispatch_tasks(root, [withdraw], structured=True)
@@ -6340,6 +6337,90 @@ sys.exit(7)
         engine.close()
         restored = self.harness()
         self.assertIsNone(restored.agents[child.path].wake_at)
+
+    def test_scheduler_resumes_open_work_that_has_no_event_source(self):
+        model = ScriptedModel([{"role": "assistant", "content": "Checked the outcome."},
+                               {"role": "assistant", "content": "Verified and delivered."}])
+        with closing(Harness(self.folder.name, model, hold=True)) as engine:
+            root = engine.agents["/"]
+            with engine.changed:
+                engine.user_input("/", "Verify the deliverable.", track_task=True)
+                root.due = root.grace_due = None
+                engine.hold = False
+                engine.changed.notify_all()
+            self.assertTrue(engine.wait_for_idle(5)["idle"])
+            recovery, = [entry for entry in root.rows if entry.get("kind") == "work_resume"]
+            self.assertEqual(recovery["attempt"], 1)
+            self.assertIn("nothing is scheduled to wake it", str(model.messages[0]))
+            self.assertEqual(engine.status(root), "done")
+
+    def test_paused_child_cannot_leave_parent_asleep_without_a_wake(self):
+        model = ScriptedModel([
+            {"role": "assistant", "content": "Wait for the review."},
+            {"role": "assistant", "content": "Review still pending."},
+            {"role": "assistant", "content": "", "tool_calls": [call(
+                "withdraw", "tasks", tasks=[{"path": "review", "state": "withdraw",
+                                              "reason": "I can verify the artifact directly."}])]},
+            {"role": "assistant", "content": "Verified the artifact directly."},
+            {"role": "assistant", "content": "Verified and delivered."},
+        ])
+        with closing(Harness(self.folder.name, model, hold=True)) as engine:
+            root = engine.agents["/"]
+            (root.directory / "review").mkdir()
+            with engine.changed:
+                engine.user_input("/", "Verify the artifact.", track_task=True)
+                engine.dispatch_tasks(root, [{"path": "review", "task": "Review the artifact."}],
+                                      compact="Use the review to verify.")
+                child = engine.agents["/review"]
+                child.paused = True
+                child.due = child.grace_due = None
+                engine.hold = False
+                engine.changed.notify_all()
+            self.assertTrue(engine.wait_for_idle(5)["idle"],
+                            [(r.get("kind"), r.get("content")) for r in root.rows[-16:]])
+            self.assertEqual(engine.status(root), "done")
+            self.assertEqual(sum(entry.get("kind") == "work_resume" for entry in root.rows), 1)
+            self.assertFalse(engine.work.active(child.path))
+
+    def test_unsourced_work_backoff_survives_restart_without_duplicate_wakes(self):
+        folder = self.folder.name
+        with closing(Harness(folder, ScriptedModel([]), hold=True)) as engine:
+            root = engine.agents["/"]
+            with engine.changed:
+                engine.user_input("/", "Keep working until the result is verified.", track_task=True)
+                engine.hold = False
+                for attempt in (1, 2):
+                    root.due = root.grace_due = None
+                    engine.append(root, [row("_meta", "", kind="usage", usage={"input_through": len(root.rows)})])
+                    self.assertIsNotNone(engine.schedule_unsourced_work())
+                    self.assertEqual(root.orphan_wake[2], attempt)
+                    self.assertIsNone(engine.schedule_unsourced_work())
+                self.assertGreater(root.wake_at - time.monotonic(), 55)
+                engine.hold = True
+
+        with closing(Harness(folder, ScriptedModel([]), hold=True)) as restored:
+            root = restored.agents["/"]
+            self.assertGreater(root.wake_at - time.monotonic(), 55)
+            self.assertEqual(root.orphan_wake[2], 2)
+            self.assertEqual(sum(entry.get("kind") == "work_resume" for entry in root.rows), 2)
+
+    def test_recovery_wakes_a_child_once_without_waking_its_waiting_parent(self):
+        with closing(Harness(self.folder.name, ScriptedModel([]), hold=True)) as engine:
+            root = engine.agents["/"]
+            (root.directory / "review").mkdir()
+            with engine.changed:
+                engine.user_input("/", "Finish the project.", track_task=True)
+                engine.dispatch_tasks(root, [{"path": "review", "task": "Verify acceptance."}],
+                                      compact="Use the result to finish.")
+                child = engine.agents["/review"]
+                root.due = root.grace_due = child.due = child.grace_due = None
+                engine.hold = False
+                self.assertIsNotNone(engine.schedule_unsourced_work())
+                self.assertIsNone(root.wake_at)
+                self.assertEqual(engine.agent_states()[root.path]["waiting_for"], [{"kind": "agent", "path": child.path}])
+                self.assertEqual(child.orphan_wake[2], 1)
+                self.assertIsNone(engine.schedule_unsourced_work())
+                engine.hold = True
 
     def test_scheduler_assigns_available_slots_in_due_order_without_disk_checks(self):
         engine = MagicMock()

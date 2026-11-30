@@ -409,7 +409,8 @@ class Work:
                                 "coordinate with their issuer before withdrawing this child.")
             if target.requires_tool_review:
                 raise ToolError(f'"{label}" has unresolved tool effects. Review those effects before withdrawal.')
-            if target.active or target.turn_started_ms is not None or target.wake_at is not None:
+            scheduled = target.wake_at is not None and not target.paused
+            if target.active or target.turn_started_ms is not None or scheduled:
                 raise ToolError(f'"{label}" has a running or scheduled turn. Wait for it to settle before withdrawal.')
             if state.commands or state.stop or target.forced:
                 raise ToolError(f'"{label}" has an open lifecycle command. Resolve it before withdrawal.')
@@ -448,6 +449,8 @@ class Work:
             raise
         for target, *_ in selected:
             target.stop_confirmation = None
+            target.due = target.grace_due = None
+            target.queued_started_ms = target.grace_started_ms = None
         self.deliver()
         return "; ".join(receipts) + "."
 
