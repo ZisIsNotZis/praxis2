@@ -6048,6 +6048,50 @@ sys.exit(7)
         self.assertTrue(any(r.get("content") == "First project inspected." for r in first.rows))
         self.assertFalse(engine.stop_event.is_set())
 
+    def test_root_input_can_supersede_recorded_work_without_closing_child_assignments(self):
+        folder = Path(self.folder.name)
+        (folder / "project").mkdir()
+        with closing(Harness(folder, ScriptedModel([]), hold=True)) as engine:
+            root = engine.agents["/"]
+            engine.user_input("/", "Old portfolio direction.", track_task=True)
+            engine.user_input("/", "Independent obligation.", track_task=True)
+            older, independent = [task["id"] for task in engine.work.states[root.path].tasks]
+            engine.dispatch_tasks(root, [{"path": "project", "task": "Verify the handoff."}], compact="Project work.")
+            child = engine.agents["/project"]
+            assignment = engine.work.states[child.path].tasks[0]["id"]
+            with self.assertRaisesRegex(ToolError, "recorded, open root"):
+                engine.user_input("/", "Reject unrelated IDs.", track_task=True, supersedes=[older, assignment])
+            with patch.object(engine.work.store, "save", side_effect=OSError("write failed")):
+                with self.assertRaisesRegex(OSError, "write failed"):
+                    engine.user_input("/", "Do not retain a partial update.", track_task=True, supersedes=[older])
+            self.assertEqual([task["id"] for task in engine.work.states[root.path].tasks], [older, independent])
+
+            with Server(("127.0.0.1", 0), engine) as server:
+                serving = threading.Thread(target=server.serve_forever, daemon=True)
+                serving.start()
+                try:
+                    body = {"path": ".", "content": "New portfolio direction.", "supersedes": [older]}
+                    request = Request(f"http://127.0.0.1:{server.server_port}/api/input",
+                                      data=json.dumps(body).encode(),
+                                      headers={"Content-Type": "application/json"})
+                    with urlopen(request, timeout=3) as response:
+                        self.assertEqual(json.load(response)["status"], "recorded")
+                finally:
+                    server.shutdown()
+                    serving.join(3)
+
+            remaining = engine.work.states[root.path].tasks
+            replacement = remaining[-1]["id"]
+            self.assertEqual([task["id"] for task in remaining], [independent, replacement])
+            self.assertEqual([task["id"] for task in engine.work.states[child.path].tasks], [assignment])
+            event, = [entry for entry in root.rows if entry.get("kind") == "work_superseded"]
+            self.assertEqual((event["task_ids"], event["replacement_id"]), ([older], replacement))
+            self.assertIn("Old portfolio direction.", WorkspaceTools(engine, root).history(task_id=older))
+
+        with closing(Harness(folder, ScriptedModel([]), hold=True)) as restored:
+            self.assertEqual([task["id"] for task in restored.work.states["/"].tasks], [independent, replacement])
+            self.assertIsNotNone(restored.agents["/"].wake_at)
+
     def test_root_schedule_tool_uses_cost_and_keeps_root_active_across_restart(self):
         workspace = Path(self.folder.name)
         for name in ("first", "second"):

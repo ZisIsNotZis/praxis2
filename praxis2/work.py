@@ -460,15 +460,35 @@ class Work:
                 and event["priority"] in {"high", "low"}
                 and not (event["kind"] == "task_assignment" and event.get("task_id") in task_ids))
 
-    def user_task(self, agent, content, source):
+    def user_task(self, agent, content, source, supersedes=None):
         state = self.states.setdefault(agent.path, WorkState())
+        if supersedes is not None:
+            if (not isinstance(supersedes, list) or not supersedes
+                    or any(type(identifier) is not int for identifier in supersedes)
+                    or len(supersedes) != len(set(supersedes))):
+                raise ToolError("Provide distinct open root assignment IDs to supersede.")
+            owned = {task["id"] for task in state.tasks if task["issuer"] is None
+                     and task["id"] in agent.task_rows}
+            if not set(supersedes) <= owned:
+                raise ToolError("Supersede only recorded, open root assignments.")
+        previous = state.tasks, state.directory_missing, self.sequence, len(self.outbox)
         identifier = self.next_id()
+        remaining = state.tasks if supersedes is None else [task for task in state.tasks if task["id"] not in supersedes]
         if not state.tasks:
             state.directory_missing = False
-        state.tasks.append({"id": identifier, "task": content, "issuer": None, "source": source,
-                            "time": time.time(), "reason": ""})
+        state.tasks = [*remaining, {"id": identifier, "task": content, "issuer": None, "source": source,
+                                   "time": time.time(), "reason": ""}]
+        if supersedes is not None:
+            ids = ", ".join(f"#{item}" for item in supersedes)
+            self.emit(agent.path, f"Assignment #{identifier} superseded open root assignments {ids}.",
+                      "work_superseded", source, priority=None, task_ids=supersedes, replacement_id=identifier)
         self.emit(agent.path, content, "input", source, task_id=identifier, task_time=state.tasks[-1]["time"])
-        self.save((agent.path,))
+        try:
+            self.save((agent.path,))
+        except BaseException:
+            state.tasks, state.directory_missing, self.sequence, outbox_size = previous
+            del self.outbox[outbox_size:]
+            raise
         self.deliver()
 
     def memory(self, agent, name, content, timer_period_s, timer_count, reason):

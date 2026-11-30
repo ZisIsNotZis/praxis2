@@ -1546,13 +1546,22 @@ class Harness:
         self.receive(parent, f"Agent {label} is paused. {detail}",
                      "high", agent.path, kind="agent_paused")
 
-    def user_input(self, path, content, source="operator", *, inspect=False, track_task=False, note=False):
+    def user_input(self, path, content, source="operator", *, inspect=False, track_task=False, note=False,
+                   supersedes=None):
         if not isinstance(content, str) or not content.strip() or len(content) > 96_000:
             raise ToolError("Enter a nonempty message of at most 96,000 characters.")
         with self.changed:
             agent = self.lookup(path)
             if self.work.retired(path) or (path in self.work.states and path != "/" and not self.work.active(path)):
                 raise ToolError("Append an assignment from the parent to engage this Agent.")
+            if supersedes is not None:
+                state = self.work.states.get(path)
+                if (path != "/" or inspect or note or not track_task or agent.active or agent.requires_tool_review
+                        or (state and (state.stop or state.commands))):
+                    raise ToolError("Superseding work requires a tracked root input at a turn boundary.")
+                self.work.user_task(agent, content, source, supersedes=supersedes)
+                agent.resume()
+                return "recorded"
             if note:
                 state = self.work.states.get(path)
                 if source != "supervisor" or inspect or not state or not state.tasks or state.stop or agent.paused:

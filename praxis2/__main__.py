@@ -147,6 +147,8 @@ def main():
                               help="Send a supervisor observation for an active assignment without adding a task.")
             mode.add_argument("--inspect", action="store_true",
                               help="Use read-only tools for this input and its follow-ups.")
+            mode.add_argument("--supersede", type=int, action="append", metavar="TASK_ID",
+                              help="Replace these recorded root assignments with this input. Repeat for each ID.")
     sub.add_parser("status")
     routes = sub.add_parser("routes", help="Inspect account availability or pin a project's route.")
     routes.add_argument("--path", default=".")
@@ -272,6 +274,8 @@ def main():
             body["note"] = True
         if is_send and args.inspect:
             body["inspect"] = True
+        if is_send and args.supersede:
+            body["supersedes"] = args.supersede
         reply = client(args.port, "input" if is_send else "recover",
                        body=body)
     elif args.command == "routes":

@@ -313,7 +313,8 @@ class Handler(BaseHTTPRequestHandler):
                         result["status"] = engine.user_input(agent.path, body.get("content"), source=source,
                                                              inspect=inspect,
                                                              track_task=not root_input or self.server.track_root_tasks,
-                                                             note=body.get("note") is True)
+                                                             note=body.get("note") is True,
+                                                             supersedes=body.get("supersedes"))
             try:
                 self.send_json(result)
             finally:
