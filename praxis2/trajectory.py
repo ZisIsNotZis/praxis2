@@ -25,6 +25,7 @@ class Trajectory:
         self.path = path
         self.offsets = array("Q")
         self.latest_through_page = array("d")
+        self.last_time = None
         self.hot = (0, [])
         self.hot_sizes = deque()
         self.hot_bytes = 0
@@ -88,7 +89,9 @@ class Trajectory:
     def remember(self, offset, entry, size, *, cache=True):
         # Event times can arrive out of order. A running maximum lets history skip only impossible pages.
         index = len(self.offsets)
-        when = datetime.fromisoformat(entry["time"]).timestamp()
+        last_time = entry["time"]
+        when = datetime.fromisoformat(last_time).timestamp()
+        self.last_time = last_time
         latest = max(self.latest_through_page[-1], when) if self.latest_through_page else when
         if index % self.PAGE_SIZE:
             self.latest_through_page[-1] = latest

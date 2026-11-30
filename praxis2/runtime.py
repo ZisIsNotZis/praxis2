@@ -3147,12 +3147,11 @@ class Harness:
                                "model_retry_at": (wall / 1000 + agent.transport_retry_at - now
                                                   if agent.transport_retry_at > now else None),
                                "capacity_available_at": agent.capacity_wait[1] if agent.capacity_wait else None,
-                               "latest": agent.rows[-1]["time"] if agent.rows else None,
+                               "latest": agent.rows.last_time,
                                "usage": agent.usage, "rows": len(agent.rows)}
                 if previews:
                     reply = agent.last_assistant
-                    compact_time = agent.rows[agent.summary_version - 1]["time"] if agent.summary_version else None
-                    state.update(summary=agent.summary, summary_time=compact_time,
+                    state.update(summary=agent.summary, summary_time=agent.summary_time,
                                  last_assistant={"time": reply["time"], "content": reply["content"][:1600]} if reply else None,
                                  visible_paths=[*(member.path for member in self.ancestors(agent)),
                                                 agent.path, *(member.path for member in children.get(agent.path, ()))])

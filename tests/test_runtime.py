@@ -966,10 +966,16 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual({key: value for key, value in sidebar.items() if key != "work"},
                          {key: value for key, value in preview.items() if key not in omitted})
         self.assertEqual(sidebar["work"], {"memories": preview["work"]["memories"]})
+        self.assertEqual(preview["latest"], agent.rows[-1]["time"])
+        agent.rows.cache_recent(False)
+        with patch.object(agent.rows, "range", side_effect=AssertionError("Overview read a cold row")):
+            self.assertEqual(engine.overview()["agents"][0]["summary_time"], preview["summary_time"])
+            self.assertEqual(engine.overview(previews=False)["agents"][0]["latest"], preview["latest"])
         engine.close()
         replayed = self.harness().overview()["agents"][0]
         self.assertEqual(replayed["last_assistant"], preview["last_assistant"])
         self.assertEqual(replayed["summary_time"], preview["summary_time"])
+        self.assertEqual(replayed["latest"], preview["latest"])
 
     def test_uncompacted_trajectory_bounds_decoded_cache_and_retains_all_rows(self):
         path = Path(self.folder.name) / "bounded.jsonl"
