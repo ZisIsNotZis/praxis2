@@ -4504,6 +4504,16 @@ Path(sys.argv[1] + '.json').write_text(json.dumps({
             self.assertEqual([env[key] for key in ("TMPDIR", "TEMP", "TMP")], [str(scratch)] * 3)
             self.assertEqual((inside / ".gitignore").read_text(), "*\n")
 
+    def test_managed_temporary_paths_cross_from_wsl_to_windows(self):
+        scratch = Path(self.folder.name)
+        existing = "OTHER/l:TMPDIR/p:Temp/u:TMP"
+        with patch.dict(os.environ, {"WSLENV": existing}), patch("praxis2.processes.WSL_HOST", True):
+            env = child_environment(scratch)
+        self.assertEqual(env["WSLENV"], "OTHER/l:TMPDIR/pw:TEMP/pw:TMP/pw")
+        self.assertEqual([env[key] for key in ("TMPDIR", "TEMP", "TMP")], [str(scratch)] * 3)
+        with patch.dict(os.environ, {"WSLENV": existing}), patch("praxis2.processes.WSL_HOST", False):
+            self.assertEqual(child_environment(scratch)["WSLENV"], existing)
+
     def test_unnamed_process_returns_pid_and_exit_result(self):
         launch = {"role": "assistant", "content": "", "tool_calls": [
             call("spawn", "process", argv=[sys.executable, "-c", "print(input())"],

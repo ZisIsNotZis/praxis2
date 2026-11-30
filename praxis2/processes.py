@@ -26,6 +26,7 @@ UTF8Decoder = getincrementaldecoder("utf-8")
 LOG = logging.getLogger(__name__)
 WAIT_NOTICE_S = 180
 BACKGROUND_NOTICE_S = 3600
+WSL_HOST = os.name == "posix" and "microsoft" in os.uname().release.casefold()
 
 
 def incomplete_utf8_bytes(data):
@@ -55,8 +56,12 @@ def child_environment(scratch):
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
     env["GIT_TERMINAL_PROMPT"] = "0"
-    location = str(scratch)
-    env.update(TMPDIR=location, TEMP=location, TMP=location)
+    temp_names = ("TMPDIR", "TEMP", "TMP")
+    env.update(dict.fromkeys(temp_names, str(scratch)))
+    if WSL_HOST:
+        entries = [entry for entry in env.get("WSLENV", "").split(":")
+                   if entry and entry.partition("/")[0].upper() not in temp_names]
+        env["WSLENV"] = ":".join([*entries, *(f"{name}/pw" for name in temp_names)])
     return env
 
 
