@@ -4206,6 +4206,42 @@ class RuntimeTest(unittest.TestCase):
         self.assertFalse(usages[0]["follow"])
         self.assertEqual(sum("PASSED" in message["content"] for message in engine.model.messages[1]), 1)
 
+    def test_named_process_wait_brings_forward_the_default_reminder(self):
+        settled = {"role": "assistant", "content": "Probe settled."}
+        engine = self.harness(settled, settled)
+        root = engine.agents["/"]
+        tools = WorkspaceTools(engine, root)
+
+        def release_probes():
+            (root.directory / "release").touch()
+            self.wait_for(lambda: not engine.processes.running)
+
+        self.addCleanup(release_probes)
+        script = ("from pathlib import Path\nimport time\n"
+                  "while not Path('release').exists(): time.sleep(.05)")
+        with patch.dict(os.environ):
+            os.environ.pop("PRAXIS2_PROCESS_SOFT_TIMEOUT_S", None)
+            tools.process("probe", [sys.executable, "-c", script], call_id="start")
+            tools.process("explicit", [sys.executable, "-c", script],
+                          soft_timeout_s=900, call_id="explicit-start")
+        with engine.changed:
+            probe = engine.processes.named(root, "probe")
+            explicit = engine.processes.named(root, "explicit")
+            self.assertEqual(probe["deadline"], 3600)
+            tools.process("probe", action="status", call_id="inspect")
+            self.assertEqual(probe["deadline"], 3600)
+            requested = time.time()
+            tools.process("probe", action="status", wait_for_event=True, call_id="wait")
+            self.assertLessEqual(probe["created"] + probe["deadline"], requested + 182)
+            self.assertIsNone(engine.processes.notice_due(probe, requested + 175, requested))
+            self.assertEqual(engine.processes.notice_due(probe, requested + 182, requested), "timeout")
+            journal = json.loads((root.log_file.parent / "processes.json").read_text(encoding="utf-8"))
+            saved = next(record for record in journal if record["name"] == "probe")
+            self.assertEqual(saved["deadline"], probe["deadline"])
+            tools.process("explicit", action="status", wait_for_event=True, call_id="explicit-wait")
+            self.assertEqual(explicit["deadline"], 900)
+            self.assertEqual(saved["spawn_deadline"], 3600)
+
     def test_process_status_wait_does_not_sleep_again_after_the_only_timeout_notice(self):
         engine = self.harness()
         root = engine.agents["/"]

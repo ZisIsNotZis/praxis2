@@ -24,6 +24,8 @@ from .tools import ToolError, process_text, write_atomic
 
 UTF8Decoder = getincrementaldecoder("utf-8")
 LOG = logging.getLogger(__name__)
+WAIT_NOTICE_S = 180
+BACKGROUND_NOTICE_S = 3600
 
 
 def incomplete_utf8_bytes(data):
@@ -190,7 +192,7 @@ class Processes:
         if not program.is_absolute() and ("/" in argv[0] or "\\" in argv[0]):
             launch_argv = [str(tools.resolve(str(workdir / program), existing=True)), *argv[1:]]
         interval = setting("PROCESS_REPORT_INTERVAL_S", 300, int) if report_interval_s is None else report_interval_s
-        default_deadline = 180 if wait_for_event else 3600
+        default_deadline = WAIT_NOTICE_S if wait_for_event else BACKGROUND_NOTICE_S
         deadline = setting("PROCESS_SOFT_TIMEOUT_S", default_deadline, int) if soft_timeout_s is None else soft_timeout_s
         if interval < 0 or deadline < 0:
             raise ToolError("Process interval and timeout must be nonnegative.")
@@ -252,6 +254,8 @@ class Processes:
                   "argv": argv, "cwd": str(workdir), "output": str(output), "call_id": call_id,
                   "interval": interval, "deadline": deadline, "cursor": 0, "warned": False, "reason": reason}
         record.update(receipt, spawn_path=cwd, stdin=stdin)
+        if soft_timeout_s is None and "PRAXIS2_PROCESS_SOFT_TIMEOUT_S" not in os.environ:
+            record["uses_default_deadline"] = True
         if hard_timeout_s:
             record["hard_timeout_s"] = hard_timeout_s
         if name is not None:
@@ -301,7 +305,7 @@ class Processes:
         options = {"name": record.get("spawn_name", record.get("name", str(record["pid"]))),
                    "argv": record.get("argv"), "path": record.get("spawn_path", record.get("cwd")),
                    "report_interval_s": record.get("spawn_interval", record.get("interval")),
-                   "soft_timeout_s": record.get("deadline")}
+                   "soft_timeout_s": record.get("spawn_deadline", record.get("deadline"))}
         if record.get("stdin") is not None:
             options["stdin"] = record["stdin"]
         if "hard_timeout_s" in record:
@@ -320,6 +324,8 @@ class Processes:
         view["name"] = str(record.get("name", record["pid"]))
         view["output"] = self.log_label(agent, record["output"])
         view["report_interval_s"] = record.get("interval")
+        if "spawn_deadline" in record:
+            view["soft_timeout_s"] = record["deadline"]
         if "hard_timeout_s" in record:
             view["hard_timeout_s"] = record["hard_timeout_s"]
         if "output_chars" in record:
@@ -380,6 +386,8 @@ class Processes:
                     raise ToolError("The process already sent its soft timeout reminder and has no hard deadline. "
                                     "Check its output, choose whether it should continue, or schedule a reminder "
                                     "before waiting again.")
+                if wait_for_event and record is not None:
+                    self.shorten_default_wait(record)
                 return "Managed processes:\n" + "\n".join(self.describe(agent, item) for item in records)
             if action == "spawn":
                 if record is not None:
@@ -406,6 +414,23 @@ class Processes:
                 os.killpg(record["pid"], signal.SIGINT)
                 return f'Interrupt requested for "{name}". Its exit will be reported separately.'
             return self.handoff(agent, record, path)
+
+    def shorten_default_wait(self, record):
+        if ("spawn_deadline" in record or not record.get("uses_default_deadline")
+                or not self.has_timeout_notice(record)):
+            return
+        deadline = int(max(0, time.time() - record["created"])) + WAIT_NOTICE_S
+        if deadline >= record["deadline"]:
+            return
+        previous = record["deadline"]
+        record["spawn_deadline"] = previous
+        record["deadline"] = deadline
+        try:
+            self.save(self.engine.agents[record.get("journal", record["agent"])])
+        except OSError:
+            record["deadline"] = previous
+            del record["spawn_deadline"]
+            raise
 
     def set_report_interval(self, agent, record, interval):
         previous = record["interval"]
