@@ -664,6 +664,9 @@ class Harness:
                     raise ToolError(f"Cannot save project scope: {exc}") from None
             if self.scheduling_projects != selected:
                 self.scheduling_projects = selected
+                for path, agent in self.agents.items():
+                    if path != "/":
+                        agent.rows.cache_recent(self.in_scheduling_scope(path))
                 self.revision += 1
                 self.changed.notify_all()
             return paths
@@ -702,6 +705,8 @@ class Harness:
 
     def prepare_agent(self, path, directory, parent, *, entry_skill=None, entry_skill_root=False):
         agent = Agent(path, directory, parent)
+        if path != "/":
+            agent.rows.cache_recent(self.in_scheduling_scope(path))
         resources = self.instruction_resources(directory)
         for resource in resources:
             if resource not in self.resources:

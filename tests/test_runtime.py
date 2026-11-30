@@ -5773,12 +5773,31 @@ sys.exit(7)
         self.assertFalse(second.active)
         self.assertEqual(engine.status(second), "wait")
         self.assertNotIn(second.path, {agent.path for agent, _ in engine.scheduled_wakes()})
+        self.assertGreater(first.rows.hot_bytes, 0)
+        self.assertEqual(second.rows.hot_bytes, 0)
         with self.assertRaises(ToolError):
             engine.set_scheduling_projects(str(workspace), [".."], seconds=2)
         self.assertEqual(engine.scheduling_projects, frozenset({first.path}))
         self.assertEqual(engine.set_scheduling_projects(str(workspace), ["second"], seconds=2), ["second"])
         self.wait_for(lambda: any(r.get("content") == "Second project inspected." for r in second.rows))
+        self.assertEqual(first.rows.hot_bytes, 0)
+        self.assertGreater(second.rows.hot_bytes, 0)
+        self.assertTrue(any(r.get("content") == "First project inspected." for r in first.rows))
         self.assertFalse(engine.stop_event.is_set())
+
+    def test_scope_recovery_keeps_unscheduled_history_readable_without_caching_payloads(self):
+        workspace = Path(self.folder.name)
+        for name in ("first", "second"):
+            (workspace / name).mkdir()
+        with closing(Harness(workspace, ScriptedModel(()), hold=True)) as engine:
+            engine.operator_dispatch("/", "Keep this instruction.", [{"path": "/first"}, {"path": "/second"}])
+            old_rows = list(engine.agents["/second"].rows)
+            self.assertTrue(old_rows)
+        with closing(Harness(workspace, ScriptedModel(()), hold=True, projects=("first",))) as engine:
+            agent = engine.agents["/second"]
+            self.assertEqual(agent.rows.hot_bytes, 0)
+            self.assertEqual(agent.rows[:len(old_rows)], old_rows)
+            self.assertGreater(engine.agents["/first"].rows.hot_bytes, 0)
 
     def test_project_scope_can_resume_after_a_restart(self):
         workspace = Path(self.folder.name)

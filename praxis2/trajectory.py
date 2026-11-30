@@ -29,6 +29,14 @@ class Trajectory:
         self.hot_sizes = deque()
         self.hot_bytes = 0
         self.compact_index = 0
+        self.cache_enabled = True
+
+    def cache_recent(self, enabled):
+        self.cache_enabled = enabled
+        if not enabled:
+            self.hot = (len(self), [])
+            self.hot_sizes.clear()
+            self.hot_bytes = 0
 
     def __len__(self):
         return len(self.offsets)
@@ -89,7 +97,7 @@ class Trajectory:
         if entry["role"] == "compact":
             self.compact_index = index
         start, hot = self.hot
-        if not cache:
+        if not self.cache_enabled or not cache:
             self.hot = (index + 1, hot)
             self.offsets.append(offset)
             return
