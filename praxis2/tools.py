@@ -1072,11 +1072,13 @@ class WorkspaceTools:
             args.extend(["--end-of-options", ref])
         return self.git_scoped(args, path, limit)
 
-    def git_log(self, limit=50, path=None, author=None, since=None, until=None):
+    def git_log(self, limit=50, path=None, author=None, since=None, until=None, ref=None):
         args = ["log", "--format=%h %as %an %s", f"--max-count={limit}"]
         for flag_name, value in (("author", author), ("since", since), ("until", until)):
             if value:
                 args.append(f"--{flag_name}={value}")
+        if ref:
+            args.extend(["--end-of-options", ref])
         return self.git_scoped(args, path, limit)
 
     def git_show(self, ref="HEAD", path=None, stat=False, limit=500):
@@ -1099,11 +1101,11 @@ class WorkspaceTools:
         Options by action:
         status: path
         diff: path, staged, ref, context, stat
-        log: path, author, since, until
+        log: path, ref, author, since, until
         show: path, ref (e.g. HEAD), stat
         blame: path (required), start, end
         branch: all
-        Use ref for a revision in diff or show. commit is an alias for ref.
+        Use ref for a revision in diff, log, or show. commit is an alias for ref.
         Limit bounds returned lines. An explicit path can select a project anywhere in the Harness workspace.
         Without a path, file listings cover your own scope. Branch lists the repository at your directory.
         """
@@ -1111,7 +1113,7 @@ class WorkspaceTools:
                    "show": self.git_show, "blame": self.git_blame, "branch": self.git_branch}
         if action not in actions:
             raise ToolError(f'Unknown Git action "{action}".')
-        if action in {"diff", "show"}:
+        if action in {"diff", "log", "show"}:
             ref, commit = args.pop("ref", None), args.pop("commit", None)
             if ref is not None and commit is not None and ref != commit:
                 raise ToolError("ref and commit select different revisions. Use ref alone.")

@@ -8256,13 +8256,20 @@ sys.exit(7)
         self.assertIn("+Changed.", tools.git("diff", path=str(document)))
         self.assertIn("Baseline", tools.git("log", path="child"))
         self.assertIn("+Original.", tools.git("show", path="child/result.txt"))
-        for action in ("diff", "show"):
+        for action in ("diff", "log", "show"):
             expected = tools.git(action, path="child/result.txt", ref="HEAD")
             self.assertEqual(tools.git(action, path="child/result.txt", commit="HEAD"), expected)
             self.assertEqual(tools.git(action, path="child/result.txt", ref="HEAD", commit="HEAD"), expected)
             with self.assertRaisesRegex(ToolError, "ref and commit select different revisions"):
                 tools.git(action, path="child/result.txt", ref="HEAD", commit="HEAD~1")
         self.assertIn("Original.", tools.git("blame", path=str(document), start=1, end=1))
+        subprocess.run(["git", "branch", "published"], cwd=directory, check=True)
+        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+                        "commit", "-qam", "Local change"], cwd=directory, check=True)
+        self.assertIn("Local change", tools.git("log", path="child"))
+        published = tools.git("log", path="child", ref="published")
+        self.assertIn("Baseline", published)
+        self.assertNotIn("Local change", published)
         with self.assertRaisesRegex(ToolError, "outside the Harness workspace"):
             tools.git("status", path="..")
         with self.assertRaisesRegex(ToolError, "internal records"):
