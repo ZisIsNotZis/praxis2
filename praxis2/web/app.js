@@ -680,7 +680,7 @@ async function refreshBalance() {
         }
         const heldForReserve = route.reserve_held ?? (!data.manual && route.automatic && route.reserve > 0
           && route.remaining_percent != null && route.remaining_percent <= route.reserve);
-        const waitLabel = route.off_peak_at ? "Peak"
+        const waitLabel = route.spending_hold_until ? "Spend limit" : route.off_peak_at ? "Peak"
           : heldForReserve && !route.cooldown_until && !exhausted.length ? "Reserved" : "Waiting";
         const retryLabel = knownRetry != null ? "Known retry: " : "Next check: ";
         item.textContent = route.label + " · " + remaining

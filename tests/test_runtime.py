@@ -298,6 +298,55 @@ class RuntimeTest(unittest.TestCase):
                 self.assertEqual(sum("Continue the pending work." in (m.get("content") or "")
                                      for m in provider.messages[1]), 1)
 
+    def test_paid_hour_limit_holds_metered_routes_and_resumes_from_history(self):
+        from decimal import Decimal
+
+        from praxis2.routed_model import RoutedModel
+        from praxis2.routing import Route, Router
+
+        folder = Path(self.folder.name)
+        now = time.time_ns() // 1_000_000
+        expiry = (now + 60_000) / 1000
+        paid = ScriptedModel([{"role": "assistant", "content": "Metered route recovered."}])
+        paid.official = True
+        subscription = ScriptedModel([{"role": "assistant", "content": "Subscription still works."}])
+        routes = [Route("subscription", subscription, tier=0), Route("metered", paid, tier=1)]
+
+        def model():
+            return RoutedModel(Router(folder / "routes.json", routes, clock=lambda: now / 1000))
+
+        with patch("praxis2.runtime.time.time_ns", side_effect=lambda: now * 1_000_000):
+            first = model()
+            with closing(Harness(folder, first, hold=True, paid_hour_cny=Decimal("1"))) as engine:
+                root = engine.agents["/"]
+                with engine.changed:
+                    for earlier, cost in ((3_540_000, 450_000_000), (1_800_000, 650_000_000)):
+                        when = datetime.fromtimestamp((now - earlier) / 1000, timezone.utc).isoformat()
+                        engine.append(root, [row("tool", "", time=when, billing_nano={"search": cost})])
+                state = first.status()
+                self.assertEqual(state["next_route"], "subscription")
+                limit = next(route for route in state["routes"] if route["label"] == "metered")
+                self.assertEqual(limit["spending_hold_until"], expiry)
+                self.assertFalse(limit["eligible"])
+                result, _ = first.complete([], [])
+                self.assertEqual(result["content"], "Subscription still works.")
+                first.router.set_manual("/", "metered")
+                self.assertIsNone(first.status()["next_route"])
+                self.assertEqual(first.recheck_wait("/").available_at, expiry)
+                with self.assertRaises(RoutesWaiting):
+                    first.complete([], [])
+                self.assertEqual(paid.messages, [])
+
+            recovered = model()
+            with closing(Harness(folder, recovered, hold=True, paid_hour_cny=Decimal("1"))):
+                self.assertEqual(recovered.recheck_wait("/").available_at, expiry)
+                now += 60_001
+                self.assertEqual(recovered.status()["next_route"], "metered")
+                self.assertIsNone(recovered.recheck_wait("/"))
+                result, _ = recovered.complete([], [])
+                self.assertEqual(result["content"], "Metered route recovered.")
+                self.assertEqual(len(paid.messages), 1)
+
     def test_watch_ignores_quota_polls_until_provider_availability_changes(self):
         from praxis2.routed_model import RoutedModel
         from praxis2.routing import QuotaWindow, Route, Router

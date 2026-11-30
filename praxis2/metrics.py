@@ -272,6 +272,19 @@ class UsageIndex:
             self.samples[start:] = merge(self.samples[start:], batch, key=sample_time)
         del self.prefix[(start + 1) * TOTAL_WIDTH:]
 
+    def spending_retry_ms(self, now, window, limit):
+        """Find the first charge expiry that makes the latest recorded cost eligible."""
+        start = bisect_right(self.samples, now - window, key=sample_time)
+        end = bisect_right(self.samples, now, key=sample_time)
+        spent = 0
+        for index in range(end - 1, start - 1, -1):
+            sample = self.samples[index]
+            if sample.charges:
+                spent += sum(sample.charges.values())
+                if spent >= limit:
+                    return sample.time + window
+        return None
+
     @staticmethod
     def view(totals):
         prompt, hit, requests, priced, *items = totals

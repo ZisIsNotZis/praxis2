@@ -29,6 +29,13 @@ class RoutedModel:
         self.quota_file = quota_file
         self.quota_revision = None
         self.quota_lock = threading.Lock()
+        self.paid_retry_at = None
+
+    def spending_holds(self):
+        if self.paid_retry_at is None or (retry_at := self.paid_retry_at()) is None:
+            return {}
+        return {route.label: retry_at for route in self.router.routes.values()
+                if getattr(route.model, "official", False)}
 
     def refresh_quota(self):
         """Read optional subscription observations from an authorized local collector."""
@@ -93,7 +100,7 @@ class RoutedModel:
 
     def status(self, path="/"):
         self.refresh_quota()
-        return self.router.status(self.workspace + self.project(path))
+        return self.router.status(self.workspace + self.project(path), holds=self.spending_holds())
 
     def choose(self, path, label):
         self.router.set_manual(self.workspace + self.project(path), label)
@@ -136,7 +143,8 @@ class RoutedModel:
         """Refresh a pending route wait without preparing input or claiming a probe."""
         try:
             self.refresh_quota()
-            selection = self.router.select(self.workspace + self.project(project), preview=True)
+            selection = self.router.select(self.workspace + self.project(project), preview=True,
+                                           holds=self.spending_holds())
         except (OSError, ValueError):
             # The normal request path reports routing-state failures.
             return None
@@ -149,7 +157,8 @@ class RoutedModel:
         while True:
             if can_attempt is not None and not can_attempt():
                 raise RoutesWaiting(time.time(), attempts, draining=True)
-            selection = self.router.select(self.workspace + self.project(project), exclude=excluded, probe_seconds=900)
+            selection = self.router.select(self.workspace + self.project(project), exclude=excluded, probe_seconds=900,
+                                           holds=self.spending_holds())
             route = selection.route
             if route is None:
                 raise self.waiting(selection, attempts)

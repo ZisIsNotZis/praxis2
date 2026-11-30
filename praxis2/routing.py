@@ -134,8 +134,8 @@ class Router:
         reset = window["reset_at"]
         return reset if reset is not None else window["observed_at"] + self._quota_max_age
 
-    def _readiness(self, route, account, now, manual):
-        blocked_until = max(now, account.get("retry_at", now))
+    def _readiness(self, route, account, now, manual, held_until=None):
+        blocked_until = max(now, account.get("retry_at", now), held_until if held_until is not None else now)
         recheck_at = now
         if account.get("probe_until", 0) > now:
             recheck_at = min(account["probe_until"], now + 30)
@@ -172,7 +172,7 @@ class Router:
             return sorted(self._ordered, key=lambda route: (route.tier, route.label != active))
         return self._ordered
 
-    def select(self, project, *, manual=None, exclude=(), probe_seconds=None, preview=False):
+    def select(self, project, *, manual=None, exclude=(), probe_seconds=None, preview=False, holds=None):
         """Return the sticky eligible route, or the earliest probe deadline.
 
         Exclusions apply to this call only. The caller owns the single timer and
@@ -180,6 +180,7 @@ class Router:
         """
         project = str(project)
         excluded = set(exclude)
+        holds = holds or {}
         with self._locked_state() as state:
             now = self._clock()
             if manual is None:
@@ -189,7 +190,7 @@ class Router:
             wait = available_at = None
             for route in self._candidates(state["projects"].get(project), manual):
                 account = state["accounts"].get(route.account_key, {})
-                deadline, known = self._readiness(route, account, now, manual is not None)
+                deadline, known = self._readiness(route, account, now, manual is not None, holds.get(route.label))
                 if route.label in excluded and deadline <= now:
                     continue
                 if deadline <= now:
@@ -237,9 +238,10 @@ class Router:
                 manual[project] = label
             self._write(state)
 
-    def status(self, project):
+    def status(self, project, *, holds=None):
         """Describe configured routes and last observed account state."""
         project = str(project)
+        holds = holds or {}
         with self._locked_state() as state:
             now = self._clock()
             pinned = state["manual"].get(project)
@@ -257,7 +259,8 @@ class Router:
                 ]
                 current = [window["remaining_percent"] for window in windows
                            if window["exhausted"] or (window["fresh"] and window["remaining_percent"] is not None)]
-                deadline, available_at = self._readiness(route, account, now, manual == route.label)
+                hold = holds.get(route.label)
+                deadline, available_at = self._readiness(route, account, now, manual == route.label, hold)
                 off_peak_at = next_off_peak(now) if route.off_peak_only else now
                 cooldown = account.get("retry_at", now)
                 expected = self._quota_window_names.get(route.account_key, ())
@@ -284,6 +287,7 @@ class Router:
                     "expected_windows": sorted(expected),
                     "checked_at": account.get("observed_at"),
                     "cooldown_until": cooldown if cooldown > now else None,
+                    **({"spending_hold_until": hold} if hold is not None and hold > now else {}),
                     "off_peak_at": off_peak_at if off_peak_at > now else None,
                     "retry_at": deadline if deadline > now else None,
                     "available_at": available_at,

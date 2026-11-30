@@ -23,13 +23,13 @@ from .runtime import Harness
 from .server import MAX_WAIT_SECONDS, Server, bounded_wait_seconds
 from .tools import ToolError
 
-def reserve_amount(value):
+def positive_cny(value):
     try:
         amount = Decimal(value)
     except InvalidOperation:
         amount = None
     if amount is None or not amount.is_finite() or amount <= 0:
-        raise argparse.ArgumentTypeError("Enter a positive balance reserve in CNY.")
+        raise argparse.ArgumentTypeError("Enter a positive amount in CNY.")
     return amount
 
 
@@ -124,7 +124,9 @@ def main():
     input_mode.add_argument("--inspect", action="store_true", help="Treat root inputs as read-only turns.")
     input_mode.add_argument("--turns", action="store_true", help="Accept root turns with tools and without new assignments.")
     serve.add_argument("--hold", action="store_true", help="Serve the workspace without starting model requests.")
-    serve.add_argument("--reserve-cny", type=reserve_amount, help="Hold DeepSeek requests at or below this account balance.")
+    serve.add_argument("--reserve-cny", type=positive_cny, help="Hold DeepSeek requests at or below this account balance.")
+    serve.add_argument("--paid-hour-cny", type=positive_cny,
+                       help="Defer new metered requests when known workspace cost reaches this CNY amount in one hour.")
     serve.add_argument("--verbose", action="store_true")
     sign_in = sub.add_parser("chatgpt-login", help="Sign in to use your ChatGPT plan in Praxis2.")
     sign_in.add_argument("--client-id", help="Reuse an issued Praxis OAuth client ID.")
@@ -239,7 +241,7 @@ def main():
             try:
                 engine = Harness(args.root, model=model, entry_skill=args.entry_skill,
                                  entry_skill_root=args.entry_skill_root, hold=args.hold,
-                                 reserve_cny=args.reserve_cny, projects=args.project,
+                                 reserve_cny=args.reserve_cny, paid_hour_cny=args.paid_hour_cny, projects=args.project,
                                  resume_project_scope=args.resume_project_scope, quota_status=quota_status)
             except ToolError as exc:
                 raise SystemExit(str(exc)) from None

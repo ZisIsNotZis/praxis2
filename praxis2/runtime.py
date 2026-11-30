@@ -376,7 +376,7 @@ class Agent:
 
 class Harness:
     def __init__(self, root, model=None, *, entry_skill=None, entry_skill_root=False, hold=False,
-                 reserve_cny=None, projects=(), resume_project_scope=False, quota_status=None):
+                 reserve_cny=None, paid_hour_cny=None, projects=(), resume_project_scope=False, quota_status=None):
         if entry_skill_root and not entry_skill:
             raise ValueError("entry_skill_root requires an entry_skill name.")
         self.root = Path(root).resolve(strict=True)
@@ -391,6 +391,11 @@ class Harness:
         if reserve_cny is not None and not getattr(self.model, "official", False):
             raise ToolError("A balance reserve requires the official DeepSeek endpoint.")
         self.reserve_cny = reserve_cny
+        self.paid_hour_nano = int(paid_hour_cny * 1_000_000_000) if paid_hour_cny is not None else None
+        if self.paid_hour_nano is not None:
+            if not isinstance(self.model, RoutedModel) or self.paid_hour_nano <= 0:
+                raise ToolError("A paid hourly threshold needs automatic routing and a positive CNY amount.")
+            self.model.paid_retry_at = self.paid_spending_retry
         self.balance = {}
         self.balance_due = 0
         self.balance_lock = threading.Lock()
@@ -482,6 +487,12 @@ class Harness:
         if self.hold:
             return "manual"
         return "credentials_unavailable" if self.credentials_hold else self.balance_hold
+
+    def paid_spending_retry(self):
+        with self.changed:
+            retry_ms = self.agents["/"].usage_index.spending_retry_ms(
+                time.time_ns() // 1_000_000, 3_600_000, self.paid_hour_nano)
+        return retry_ms / 1000 if retry_ms is not None else None
 
     @property
     def hold_reason(self):
