@@ -287,6 +287,7 @@ class Router:
                     "expected_windows": sorted(expected),
                     "checked_at": account.get("observed_at"),
                     "cooldown_until": cooldown if cooldown > now else None,
+                    "cooldown_reason": account.get("cooldown_reason") if cooldown > now else None,
                     **({"spending_hold_until": hold} if hold is not None and hold > now else {}),
                     "off_peak_at": off_peak_at if off_peak_at > now else None,
                     "retry_at": deadline if deadline > now else None,
@@ -335,7 +336,7 @@ class Router:
                 account["observed_at"] = observed_at
                 self._write(state)
 
-    def cooldown(self, label, retry_at=None, *, quota=False):
+    def cooldown(self, label, retry_at=None, *, quota=False, reason=None):
         """Hold the shared account, extending fallback delays between failures."""
         if retry_at is not None and not isfinite(retry_at):
             raise ValueError("Retry deadline must be finite.")
@@ -349,7 +350,12 @@ class Router:
             delay = min(cap, max(start, 2 * previous_delay))
             fallback = delay if quota else self._jitter(delay / 2, delay)
             next_retry = retry_at if retry_at is not None and retry_at > now else now + fallback
-            account["retry_at"] = max(account.get("retry_at", now), next_retry)
+            if next_retry >= account.get("retry_at", now):
+                account["retry_at"] = next_retry
+                if reason:
+                    account["cooldown_reason"] = reason
+                else:
+                    account.pop("cooldown_reason", None)
             if not quota or retry_at is None or retry_at <= now:
                 account[delay_key] = delay
             self._write(state)
@@ -363,6 +369,7 @@ class Router:
             now = self._clock()
             if account and 0 < account.get("retry_at", 0) <= now:
                 account.pop("retry_at", None)
+                account.pop("cooldown_reason", None)
                 account.pop("backoff_delay", None)
                 account.pop("quota_backoff_delay", None)
                 self._write(state)

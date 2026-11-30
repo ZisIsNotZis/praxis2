@@ -186,7 +186,7 @@ class RoutedModel:
                                                    or exc.code in TRANSIENT_RESPONSES_SERVICE_CODES)))):
                         self.router.cooldown(
                             route.label, time.time() + retry_after if retry_after is not None else None,
-                            quota=isinstance(exc, InsufficientBalance),
+                            quota=isinstance(exc, InsufficientBalance), reason=exc.code,
                         )
                         continue
                     exc.usage = {**(exc.usage or {}), "route": route.label, "route_attempts": attempts}

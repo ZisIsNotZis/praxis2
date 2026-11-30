@@ -23,7 +23,8 @@ class RoutedModelTests(TestCase):
         self.state = Path(temporary) / "routes.json"
 
     def test_cross_provider_tool_history_and_sticky_restart(self):
-        primary = model(InsufficientBalance("limit", retry_after=30), native=True)
+        code = "subscription_sharing_usage_limit_exceeded"
+        primary = model(InsufficientBalance("limit", retry_after=30, code=code), native=True)
         fallback = model(({"role": "assistant", "content": "verified"}, {}))
         routes = [Route("primary", primary), Route("fallback", fallback, priority=1)]
         switcher = RoutedModel(Router(self.state, routes))
@@ -44,7 +45,12 @@ class RoutedModelTests(TestCase):
         self.assertEqual(sent[1], messages[1])
         self.assertNotIn(RESPONSES_REPLAY, sent[0])
         self.assertNotIn("reasoning_content", sent[0])
-        self.assertEqual(RoutedModel(Router(self.state, routes)).status("/project")["active"], "fallback")
+        restored = RoutedModel(Router(self.state, routes)).status("/project")
+        self.assertEqual(restored["active"], "fallback")
+        limited = restored["routes"][0]
+        self.assertEqual(limited["cooldown_reason"], code)
+        self.assertIsNone(limited["remaining_percent"])
+        self.assertGreater(limited["cooldown_until"], time.time())
 
     def test_wait_uses_persisted_earliest_deadline(self):
         routes = [

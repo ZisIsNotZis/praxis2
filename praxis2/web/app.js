@@ -667,6 +667,9 @@ async function refreshBalance() {
           if (route.label === "ChatGPT") remaining += " · Verified weekly reading unavailable";
           if (route.label.startsWith("Volcengine (")) remaining += " · Account quota reading unavailable";
         }
+        if (route.cooldown_reason === "subscription_sharing_usage_limit_exceeded") {
+          remaining += " · Shared app limit reached";
+        }
         const knownRetry = route.available_at ?? route.cooldown_until;
         const retryAt = knownRetry ?? route.retry_at;
         const missingRequiredReading = route.remaining_percent == null || expected.some(name => {
