@@ -1958,6 +1958,13 @@ class RuntimeTest(unittest.TestCase):
             git(project, "add", "COMPLETION.md")
             git(project, "commit", "-qm", "Record the completed project")
             commit = git(project, "rev-parse", "HEAD")
+            with self.assertRaisesRegex(ToolError, "remote-tracking branch"):
+                receiver.compact("The complete result.", completed_task_ids=[goal], completion_commit=commit)
+            self.assertEqual(engine.wait_for_changes(None, 0)["projects"]["project"]["goal_task_id"], goal)
+            remote = root.directory / "published.git"
+            git(root.directory, "init", "--bare", "-q", str(remote))
+            git(project, "remote", "add", "origin", str(remote))
+            git(project, "push", "-q", "origin", "HEAD:refs/heads/main")
             engine.model.expected = iter([{"role": "assistant", "content": "", "tool_calls": [
                 call("complete", "compact", compact="Published the project and checked its normal entry point.",
                      completed_task_ids=[goal], completion_commit=commit),

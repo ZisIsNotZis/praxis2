@@ -558,10 +558,14 @@ class Work:
             if resolved.strip() != commit:
                 raise ToolError("The ID must identify a commit object.")
             marker = command(["git", "ls-tree", commit, "--", "COMPLETION.md"], agent.directory, **options)
+            if not marker.startswith(("100644 blob ", "100755 blob ")):
+                raise ToolError("The cited project commit needs a regular COMPLETION.md file at its root.")
+            published = command(["git", "for-each-ref", "--count=1", "--format=%(refname)",
+                                 f"--contains={commit}", "refs/remotes/"], agent.directory, **options)
         except ToolError as exc:
             raise ToolError(f"Could not verify the project completion commit. {exc}") from exc
-        if not marker.startswith(("100644 blob ", "100755 blob ")):
-            raise ToolError("The cited project commit needs a regular COMPLETION.md file at its root.")
+        if not published.strip():
+            raise ToolError("Publish the completion commit and confirm it is reachable from a local remote-tracking branch.")
 
     def finish_selected(self, agent, task_ids, cutoff, summary, snapshot, reason, *, single_call,
                         completion_commit=None):
