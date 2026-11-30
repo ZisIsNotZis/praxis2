@@ -1913,6 +1913,61 @@ class RuntimeTest(unittest.TestCase):
         final = self.harness(hold=True)
         self.assertEqual(final.status(final.agents["/project"]), "done")
 
+    def test_portfolio_goal_requires_a_completion_marker_in_the_cited_project_commit(self):
+        def git(directory, *args):
+            return subprocess.check_output(["git", "-C", str(directory), "-c", "user.name=Test",
+                                            "-c", "user.email=test@example.com", *args], text=True).strip()
+
+        project = Path(self.folder.name) / "project"
+        project.mkdir()
+        with patch.dict(os.environ, {"PRAXIS2_REQUIRE_PROJECT_COMPLETION_MARKER": "1"}):
+            engine = Harness(self.folder.name, ScriptedModel(()), hold=True, projects=(".", "project"),
+                             resume_project_scope=True)
+        self.addCleanup(engine.close)
+        root = engine.agents["/"]
+        git(root.directory, "init", "-q")
+        (root.directory / "COMPLETION.md").write_text("Portfolio marker\n")
+        git(root.directory, "add", "COMPLETION.md")
+        git(root.directory, "commit", "-qm", "Record the portfolio")
+        portfolio_commit = git(root.directory, "rev-parse", "HEAD")
+        with engine.changed:
+            WorkspaceTools(engine, root).tasks([
+                {"path": "project", "task": "Release the complete project.", "goal": True},
+                {"path": "project", "task": "Review the first slice."},
+            ], own_memory="Review the candidate release.")
+            child = engine.agents["/project"]
+            goal, partial = [task["id"] for task in engine.work.states[child.path].tasks]
+            receiver = WorkspaceTools(engine, child)
+            specs = {agent.path: next(spec["function"] for spec in engine.tool_specs(agent)
+                                      if spec["function"]["name"] == "compact") for agent in (root, child)}
+            self.assertIn("completion_commit", specs[child.path]["parameters"]["properties"])
+            self.assertNotIn("completion_commit", specs[root.path]["parameters"]["properties"])
+            receiver.compact("The first slice is verified.", completed_task_ids=[partial])
+            with self.assertRaisesRegex(ToolError, "full Git commit ID"):
+                receiver.compact("The complete result.", completed_task_ids=[goal])
+            with self.assertRaisesRegex(ToolError, "own Git repository"):
+                receiver.compact("The complete result.", completed_task_ids=[goal], completion_commit=portfolio_commit)
+            git(project, "init", "-q")
+            git(project, "commit", "-qm", "Create the project", "--allow-empty")
+            old_commit = git(project, "rev-parse", "HEAD")
+            (project / "COMPLETION.md").write_text("Project marker\n")
+            with self.assertRaisesRegex(ToolError, "regular COMPLETION.md"):
+                receiver.compact("The complete result.", completed_task_ids=[goal], completion_commit=old_commit)
+            self.assertEqual(engine.wait_for_changes(None, 0)["projects"]["project"]["goal_task_id"], goal)
+            self.assertNotEqual(engine.status(child), "done")
+            git(project, "add", "COMPLETION.md")
+            git(project, "commit", "-qm", "Record the completed project")
+            commit = git(project, "rev-parse", "HEAD")
+            engine.model.expected = iter([{"role": "assistant", "content": "", "tool_calls": [
+                call("complete", "compact", compact="Published the project and checked its normal entry point.",
+                     completed_task_ids=[goal], completion_commit=commit),
+            ]}])
+            child.grace_due = child.due = None
+            self.assertFalse(engine.perform_turn(child, engine.messages(child), len(child.rows), cutoff=partial))
+            self.assertEqual(engine.status(child), "done")
+            self.assertTrue(any(r.get("delivery", {}).get("completion_commit") == commit for r in child.rows))
+            self.assertTrue(any(r.get("kind") == "task_delivery" and commit in r["content"] for r in root.rows))
+
     def test_only_first_project_goal_is_protected_and_old_duplicate_stays_an_assignment(self):
         engine = self.harness(hold=True)
         root = engine.agents["/"]

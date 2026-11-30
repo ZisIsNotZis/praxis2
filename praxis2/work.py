@@ -6,13 +6,14 @@ import json
 import logging
 import os
 from pathlib import Path
+import re
 import sqlite3
 from stat import S_ISDIR
 import threading
 import time
 from uuid import uuid4
 
-from .tools import ToolError, write_atomic
+from .tools import ToolError, command, write_atomic
 from .work_store import WorkStore
 
 
@@ -545,7 +546,25 @@ class Work:
             self.kill_attempts = {attempt for attempt in self.kill_attempts if attempt[0] != stop["id"]}
             self.save((agent.path,))
 
-    def finish_selected(self, agent, task_ids, cutoff, summary, snapshot, reason, *, single_call):
+    def verify_project_completion(self, agent, commit):
+        if not isinstance(commit, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit):
+            raise ToolError("Provide completion_commit as the full Git commit ID containing COMPLETION.md.")
+        options = {"timeout": 3, "env": {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1"}}
+        try:
+            root = command(["git", "rev-parse", "--show-toplevel"], agent.directory, **options).rstrip("\n")
+            if Path(root).resolve() != agent.directory:
+                raise ToolError("The project needs its own Git repository.")
+            resolved = command(["git", "rev-parse", "--verify", f"{commit}^{{commit}}"], agent.directory, **options)
+            if resolved.strip() != commit:
+                raise ToolError("The ID must identify a commit object.")
+            marker = command(["git", "ls-tree", commit, "--", "COMPLETION.md"], agent.directory, **options)
+        except ToolError as exc:
+            raise ToolError(f"Could not verify the project completion commit. {exc}") from exc
+        if not marker.startswith(("100644 blob ", "100755 blob ")):
+            raise ToolError("The cited project commit needs a regular COMPLETION.md file at its root.")
+
+    def finish_selected(self, agent, task_ids, cutoff, summary, snapshot, reason, *, single_call,
+                        completion_commit=None):
         if not isinstance(task_ids, list) or not task_ids or any(type(task_id) is not int for task_id in task_ids):
             raise ToolError("Provide distinct active assignment IDs to complete.")
         selected = set(task_ids)
@@ -561,15 +580,23 @@ class Work:
             if (not single_call or state.commands or self.dependencies(agent)
                     or any(entry.get("priority") == "high" for entry in agent.pending)):
                 raise ToolError("Deliver the full goal on its own after all dependencies and incoming work have settled.")
+            if self.engine.requires_project_completion(agent):
+                self.verify_project_completion(agent, completion_commit)
+            elif completion_commit is not None:
+                raise ToolError("completion_commit is only used for portfolio goals with a required completion marker.")
             snapshot["work"]["tasks"] = []
-            self.finish(agent, "delivered", cutoff, summary, snapshot, reason=reason)
+            self.finish(agent, "delivered", cutoff, summary, snapshot, reason=reason,
+                        completion_commit=completion_commit)
             return True
+        if completion_commit is not None:
+            raise ToolError("Omit completion_commit when delivering a slice.")
         if all_finished:
             raise ToolError("Use normal delivery when every assignment is complete.")
         snapshot["work"]["tasks"] = [task for task in snapshot["work"]["tasks"] if task["id"] not in selected]
         self.finish(agent, "delivered", cutoff, summary, snapshot, selected=selected, reason=reason)
 
-    def finish(self, agent, status, cutoff, summary, snapshot, *, commit=True, selected=None, reason=""):
+    def finish(self, agent, status, cutoff, summary, snapshot, *, commit=True, selected=None, reason="",
+               completion_commit=None):
         state = self.states[agent.path]
         tasks = [task for task in state.tasks if task["id"] <= cutoff
                  and (selected is None or task["id"] in selected)]
@@ -580,6 +607,8 @@ class Work:
         delivery = {"id": uuid4().hex, "tasks": [task["id"] for task in tasks]} if status == "delivered" else None
         if selected is not None:
             delivery["partial"] = True
+        if completion_commit is not None:
+            delivery["completion_commit"] = completion_commit
         self.engine.compact(agent, summary, snapshot, reason=reason, delivered_to=issuers, released_memories=released,
                             delivery=delivery, wait_started_ms=(round(tasks[0]["time"] * 1000)
                                                                 if tasks and selected is None else None))
@@ -625,6 +654,8 @@ class Work:
             label = Path(os.path.relpath(agent.directory, recipient_dir)).as_posix()
             partial = bool(delivery and delivery.get("partial"))
             headline = f"Agent {label} {status} selected assignments." if partial else f"Agent {label} {status}."
+            if delivery and delivery.get("completion_commit"):
+                headline += f" Completion commit: {delivery['completion_commit']}."
             memory = "working memory" if partial else "final working memory"
             prefix = (f"{headline} Your original assignments:\n{descriptions}\n\n"
                       f"{label}'s {memory}:\n")

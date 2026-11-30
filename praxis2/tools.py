@@ -1587,7 +1587,7 @@ class WorkspaceTools:
         return f"Memory {name.strip()} {action}." + released
 
     def compact(self, compact: str, reason: BriefReason = "", *, wait_for_event: bool = False,
-                completed_task_ids: list[int] | None = None):
+                completed_task_ids: list[int] | None = None, completion_commit: str | None = None):
         """Leave your next self a fresh starting point and replace your previous checkpoint.
         Use this when a phase changes or the thread obscures your next decision. Carry the goal,
         live constraints, decisions and why, evidence pointers, and the next question worth testing.
@@ -1609,11 +1609,14 @@ class WorkspaceTools:
         with self.engine.changed:
             snapshot = self.engine.snapshot(self.agent)
             if completed_task_ids is None:
+                if completion_commit is not None:
+                    raise ToolError("Provide completed_task_ids with completion_commit.")
                 self.engine.compact(self.agent, summary, snapshot, reason=reason)
             else:
                 cutoff = self.engine.work.sequence if self.task_cutoff is None else self.task_cutoff
                 return self.engine.work.finish_selected(self.agent, completed_task_ids, cutoff, summary, snapshot,
-                                                        reason, single_call=self.single_call)
+                                                        reason, single_call=self.single_call,
+                                                        completion_commit=completion_commit)
 
     def feedback(self, name: Annotated[str, {"maxLength": FEEDBACK_NAME_LIMIT}],
                  content: Annotated[str, {"maxLength": FEEDBACK_LIMIT}], reason: BriefReason = "",

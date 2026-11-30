@@ -392,6 +392,7 @@ class Harness:
         self.root = Path(root).resolve(strict=True)
         self.internal = self.root / ".praxis2"
         self.project_scope_state = self.internal / "project-scope.json" if resume_project_scope else None
+        self.require_project_completion_marker = bool(setting("REQUIRE_PROJECT_COMPLETION_MARKER", 0, int))
         self.locks = {}
         self.model = model or Model()
         self.quota_status = quota_status
@@ -2129,6 +2130,10 @@ class Harness:
             sections.append("Use the skill explicitly selected by the user in the first user message.")
         return "\n\n".join(sections)
 
+    def requires_project_completion(self, agent):
+        return (self.require_project_completion_marker and self.project_scope_state is not None
+                and agent.path.count("/") == 1 and agent.parent == "/")
+
     def tool_specs(self, agent, *, inspect=False):
         specs = INSPECTION_SPECS if inspect else SPECS
         result = []
@@ -2140,6 +2145,16 @@ class Harness:
                 continue
             if function["name"] == "schedule_projects" and (agent.path != "/" or self.project_scope_state is None):
                 continue
+            if function["name"] == "compact":
+                parameters = function["parameters"]
+                if self.requires_project_completion(agent):
+                    description = (function["description"] + "\nFor the full portfolio goal, set completion_commit "
+                                   "to the full Git commit ID of the published result containing COMPLETION.md.")
+                    tool = {**tool, "function": {**function, "description": description}}
+                else:
+                    properties = {key: value for key, value in parameters["properties"].items()
+                                  if key != "completion_commit"}
+                    tool = {**tool, "function": {**function, "parameters": {**parameters, "properties": properties}}}
             if function["name"] == "skill":
                 tool = {**tool, "function": {**function, "description": function["description"] +
                                             "\nAvailable skills:\n" + (agent.skill_descriptions or "(none)")}}
