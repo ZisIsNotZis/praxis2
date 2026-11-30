@@ -7709,12 +7709,14 @@ sys.exit(7)
         self.assertEqual(path.read_bytes(), b"one\r\nsecond\r\nlast\r\n")
         tools.write("report.txt", [{"start": -1, "end": -1, "text": "inserted\r\n"}], overwrite=True)
         self.assertEqual(path.read_bytes(), b"one\r\nsecond\r\ninserted\r\nlast\r\n")
-        tools.write("report.txt", [{"start": -1, "end": None, "text": "replacement\r\n"}], overwrite=True)
+        receipt = tools.write("report.txt", [{"start": -1, "end": None, "text": "replacement\r\n"}], overwrite=True)
+        self.assertIn("original zero-based ranges [3:4]", receipt)
         self.assertEqual(path.read_bytes(), b"one\r\nsecond\r\ninserted\r\nreplacement\r\n")
         for bounds in ({}, {"start": None, "end": None}, {"start": 0, "end": None}):
             tools.write("report.txt", [{**bounds, "text": "first\r\nlast\r\n"}], overwrite=True)
             self.assertEqual(path.read_bytes(), b"first\r\nlast\r\n")
-        tools.write("report.txt", [{"start": 99, "end": -99, "text": "clipped\r\n"}], overwrite=True)
+        receipt = tools.write("report.txt", [{"start": 99, "end": -99, "text": "clipped\r\n"}], overwrite=True)
+        self.assertIn("original zero-based ranges [2:2]", receipt)
         self.assertEqual(path.read_bytes(), b"first\r\nlast\r\nclipped\r\n")
 
     def test_write_expected_text_rejects_stale_bounds_atomically(self):

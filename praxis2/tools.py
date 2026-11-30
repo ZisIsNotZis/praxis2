@@ -1123,7 +1123,8 @@ class WorkspaceTools:
         ranges=[{"start":3,"end":4,"text":"new line\n"}]. Bounds are zero-based Python slices in the original file.
         Use start=-1, end=null for the last line. Equal bounds insert.
         For a partial edit give a concrete bound. An unbounded range replaces the whole file.
-        Use expected with the current text of a range to catch stale or incorrect bounds.
+        Use expected with the current text to catch stale or incorrect bounds. The receipt shows the
+        normalized ranges applied to the original file.
         Include any trailing line break. LF and CRLF compare equally. A mismatch leaves the file untouched.
         Use append by itself to add at the end. Include a leading newline if the file does not end with one.
         End replacement text with a newline to keep the following line separate.
@@ -1171,7 +1172,13 @@ class WorkspaceTools:
             changes.append((start, end, change["text"]))
         data = bom + self.splice(original, changes).encode(encoding)
         write_atomic(path, data, before=before, compare=True)
-        return f"wrote {file} ({len(data)} bytes)"
+        receipt = f"wrote {file} ({len(data)} bytes)"
+        if any(change.keys() & {"start", "end", "offset", "limit"} for change in ranges):
+            summary = ", ".join(f"[{start}:{end}]" for start, end, _ in changes[:5])
+            if len(changes) > 5:
+                summary += f", plus {len(changes) - 5} more"
+            receipt += f". Applied original zero-based ranges {summary}."
+        return receipt
 
     @staticmethod
     def splice(original, changes):
