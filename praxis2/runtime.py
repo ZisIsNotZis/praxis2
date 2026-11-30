@@ -1802,7 +1802,7 @@ class Harness:
                     if not children:
                         raise ToolError("No direct child has open work. Check status without wait_for_event, "
                                         "or continue your assignment.")
-                    if all(child.paused for child in children):
+                    if all(self.work.child_is_paused(child) for child in children):
                         raise ToolError("All direct children with open work are paused. Inspect their status and "
                                         "resume, reassign, or withdraw work before waiting for a result.")
                 if not children:
@@ -1971,7 +1971,10 @@ class Harness:
                         if path in new_paths:
                             context = " (brief only)" if path in brief_paths else " (upstream memory allowed)"
                         results.append(f"{label} #{version} assignment pending delivery{context}")
-                return "Accepted: " + ", ".join(results) + "."
+                result = "Accepted: " + ", ".join(results) + "."
+                if wait_for_event and not self.work.dependencies(agent).get("subagents"):
+                    result += " No direct child can currently wake you. Continue your assignment."
+                return result
             receipt = ", ".join(f"{self.relative_agent_path(agent, path)} #{version} "
                                 f"{task if task in COMMANDS else 'assignment pending delivery'}"
                                 for path, task, version in accepted)
@@ -2536,6 +2539,7 @@ class Harness:
         loaded_in_batch = set()
         images = []
         wait_for_event = False
+        child_wait = False
         checkpoint_wait = False
         tool_failed = False
         spawned = 0
@@ -2558,7 +2562,8 @@ class Harness:
                 if name == "compact":
                     checkpoint_wait |= args.get("wait_for_event") is True
                     continue
-                wait_for_event |= ((name in {"tasks", "process"} and args.get("wait_for_event") is True) or
+                child_wait |= name == "tasks" and args.get("wait_for_event") is True
+                wait_for_event |= ((name == "process" and args.get("wait_for_event") is True) or
                                    (name == "start_process" and args.get("wait_for_exit") is True))
                 if name == "process" and args.get("action", "spawn") == "spawn":
                     spawned += 1
@@ -2623,6 +2628,8 @@ class Harness:
                 return False
             if not calls and self.discard_superseded_turn(agent, assistant, usage, started):
                 return False
+            if child_wait:
+                wait_for_event |= bool(self.work.dependencies(agent).get("subagents"))
             checkpoint_wait_unavailable = False
             if checkpoint_wait and not (tool_failed or wait_for_event or wait_on_log):
                 state = self.work.states.get(agent.path)

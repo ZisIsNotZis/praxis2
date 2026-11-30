@@ -6062,6 +6062,50 @@ sys.exit(7)
         self.assertEqual(rows, len(agent.rows))
         self.assertFalse(engine.stop_event.is_set())
 
+    def test_scope_paused_child_is_not_a_wake_source(self):
+        workspace = Path(self.folder.name)
+        (workspace / "project").mkdir()
+        with closing(Harness(workspace, ScriptedModel([]), projects=(".",), hold=True)) as engine:
+            root = engine.agents["/"]
+            tools = WorkspaceTools(engine, root)
+            engine.user_input("/", "Finish the project.", track_task=True)
+            tools.tasks([{"path": "project", "task": "Verify the outcome."}],
+                        own_memory="Review the result when it arrives.")
+            child = engine.agents["/project"]
+            self.assertIsNotNone(child.wake_at)
+            self.assertEqual(engine.status(child), "pause")
+            self.assertEqual(engine.work.dependencies(root), {"paused_subagents": ["project"]})
+            self.assertFalse(engine.work.can_wait(root))
+            with self.assertRaisesRegex(ToolError, "All direct children with open work are paused"):
+                tools.tasks([], wait_for_event=True)
+            self.assertIn("project: pause (scope", tools.tasks([]))
+
+            engine.set_scheduling_projects(str(workspace), [".", "project"])
+            self.assertEqual(engine.work.dependencies(root), {"subagents": ["project"]})
+            self.assertTrue(engine.work.can_wait(root))
+            self.assertIn("assignment #", tools.tasks([], wait_for_event=True))
+
+    def test_dispatch_to_scope_paused_child_keeps_parent_turn_moving(self):
+        workspace = Path(self.folder.name)
+        (workspace / "project").mkdir()
+        assignment = call("delegate", "tasks", tasks=[{"path": "project", "task": "Check the old result."}],
+                          own_memory="Review when the project can run.", wait_for_event=True)
+        model = ScriptedModel([
+            {"role": "assistant", "content": "", "tool_calls": [assignment]},
+            {"role": "assistant", "content": "There is independent work I can do now."},
+        ])
+        with closing(Harness(workspace, model, projects=(".",), hold=True)) as engine:
+            engine.user_input("/", "Keep the portfolio moving.")
+            with engine.changed:
+                engine.hold = False
+                engine.changed.notify_all()
+            root = engine.agents["/"]
+            self.wait_for(lambda: len(model.messages) == 2 and not root.active)
+            self.assertIn("No direct child can currently wake you", str(model.messages[1]))
+            child = engine.agents["/project"]
+            self.assertEqual(engine.status(child), "pause")
+            self.assertTrue(engine.work.active(child.path))
+
     def test_project_scope_leaves_other_assignments_queued(self):
         workspace = Path(self.folder.name)
         for name in ("first", "second"):

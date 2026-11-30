@@ -211,12 +211,17 @@ class Work:
     def processes(self, agent):
         return [process for process in self.engine.processes.running.values() if process["agent"] == agent.path]
 
+    def child_is_paused(self, child):
+        return (child.paused or self.assignment_directory_unavailable(child.path)
+                or not self.engine.in_scheduling_scope(child.path))
+
     def dependencies(self, agent):
         state = self.states.get(agent.path)
         children, paused = [], []
         for child in self.children(agent):
             if self.active(child.path):
-                (paused if child.paused else children).append(self.engine.relative_agent_path(agent, child.path))
+                group = paused if self.child_is_paused(child) else children
+                group.append(self.engine.relative_agent_path(agent, child.path))
         processes = [str(process.get("name") or process["pid"]) for process in self.processes(agent)
                      if not process.get("background")]
         timers = [name for name, memory in state.memories.items() if memory["due"] is not None] if state else []

@@ -1477,7 +1477,8 @@ class WorkspaceTools:
         Wait means a named child or process can wake this work. A dispatch receipt confirms the assignment was recorded.
         When children can proceed and your next decision needs their results, set wait_for_event=true on
         the dispatch or use tasks: [], wait_for_event: true to wait on open children.
-        The successful batch yields until an event, such as a delivery or new input.
+        A batch with a runnable child yields until an event, such as delivery or new input.
+        A child outside the scheduling scope keeps its assignment and cannot wake you while paused.
         For any assignment with a still-applicable saved checkpoint, set reuse_memory=true. This also
         works for open assignments and covers a child delivering before your dispatch arrives. For a
         new or idle child without an applicable checkpoint, save your own work in own_memory.
