@@ -1552,7 +1552,8 @@ class WorkspaceTools:
         live constraints, decisions and why, evidence pointers, and the next question worth testing.
         Your next self can revisit those judgments. Keep routine receipts and long evidence where
         you can reopen them. Repeated input costs attention and tokens even with a cache.
-        The harness carries active tasks, notes, timers and processes.
+        The harness carries active tasks, notes, timers and processes. Peers can read the saved
+        checkpoint. Use a message or task update when a peer needs to act on a change.
         Use completed_task_ids to deliver a verified subset with its acceptance evidence while
         keeping at least one assignment open. If a dependency owns your next move, set
         wait_for_event=true. An open assignment continues from the saved checkpoint when there is

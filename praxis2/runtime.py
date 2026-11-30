@@ -52,6 +52,11 @@ RECOVERY_VALUE.maxstring = 160
 RECOVERY_VALUE.maxlist = 4
 
 
+def is_confirmation_event(entry):
+    return (entry["role"] == "user" and entry.get("kind") not in REPLY_RETRY_EVENTS
+            and not (entry.get("kind") == "memory" and entry.get("priority") is None))
+
+
 def tool_changes_workspace(name, args):
     name = LEGACY_TOOL_NAMES.get(name, name)
     if not isinstance(args, dict) or name not in METHODS:
@@ -1398,7 +1403,7 @@ class Harness:
             events = [event]
             kind = meta.get("kind")
             invalidates_confirmation = (agent.stop_confirmation and kind != "work_confirm"
-                                        and kind not in REPLY_RETRY_EVENTS)
+                                        and is_confirmation_event(event))
             if invalidates_confirmation:
                 events.append(row("user", "New information invalidated the pending wait or delivery confirmation. "
                                   "Handle this as an ordinary turn; the canceled confirmation no longer asks "
@@ -1504,8 +1509,7 @@ class Harness:
             index, retry_at, _ = agent.orphan_wake
             if index >= start and self.work.active(agent.path):
                 self.schedule(agent, max(0, retry_at - time.time()))
-        confirmation = next((event for event in reversed(pending)
-                             if event["role"] == "user" and event.get("kind") not in REPLY_RETRY_EVENTS), None)
+        confirmation = next((event for event in reversed(pending) if is_confirmation_event(event)), None)
         if (confirmation is None and kind == "error" and not requires_tool_review
                 and agent.confirmation_row is not None):
             # The rejected request may already have included this prompt. Only a completed reply consumes it.
@@ -1668,8 +1672,7 @@ class Harness:
                     and agent not in self.memory_ancestors(target)):
                 continue
             label = self.relative_agent_path(target, agent.path)
-            priority = "low" if self.work.active(target.path) else None
-            self.receive(target, describe(label), priority, agent.path, kind=kind, source_relative=label, **meta)
+            self.receive(target, describe(label), None, agent.path, kind=kind, source_relative=label, **meta)
 
     def compact(self, agent, summary, snapshot, *, source=None, reason="", delivered_to=(),
                 released_memories=(), delivery=None, wait_started_ms=None):

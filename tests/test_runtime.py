@@ -4990,6 +4990,37 @@ Path(sys.argv[1] + '.json').write_text(json.dumps({
                                                engine.work.sequence, False))
             self.assertFalse(engine.work.active(root.path))
 
+    def test_unsolicited_checkpoint_preserves_confirmation_and_does_not_wake(self):
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        (root.directory / "child").mkdir()
+        with engine.changed:
+            engine.attach_subtrees([root.directory / "child"], root)
+            child = engine.agents["/child"]
+            engine.bind_context(root)
+            engine.user_input("/", "Check the project.", track_task=True)
+            root.grace_due = None
+            engine.compact(child, "Routine checkpoint.", engine.snapshot(child))
+            self.assertIsNone(root.wake_at)
+            self.assertTrue(engine.after_turn(root, {"content": "Ready."}, [], False,
+                                              engine.work.sequence, False))
+            wake = root.wake_at
+            engine.compact(child, "Latest routine checkpoint.", engine.snapshot(child))
+            self.assertEqual(root.stop_confirmation, "deliver")
+            self.assertEqual(root.wake_at, wake)
+            self.assertIn("Latest routine checkpoint.", str(engine.messages(root)))
+            self.assertFalse(any(entry.get("kind") == "work_confirmation_invalid" for entry in root.rows))
+        engine.close()
+
+        restored = self.harness(hold=True)
+        root = restored.agents["/"]
+        child = restored.agents["/child"]
+        with restored.changed:
+            self.assertEqual(root.stop_confirmation, "deliver")
+            WorkspaceTools(restored, child).message_parent("A result changed the acceptance decision.")
+            self.assertIsNone(root.stop_confirmation)
+            self.assertEqual(root.rows[-1]["kind"], "work_confirmation_invalid")
+
     def test_incoming_event_invalidates_delivery_confirmation(self):
         engine = self.harness()
         root = engine.agents["/"]
@@ -6482,7 +6513,9 @@ sys.exit(7)
             self.assertTrue(confirming.wait(5))
             with engine.changed:
                 child = engine.agents["/child"]
-                engine.compact(root, "Unrelated higher-level observation.", engine.snapshot(root))
+                engine.compact(root, "Latest shared checkpoint.", engine.snapshot(root))
+                self.assertIsNone(child.grace_due)
+                engine.ring(root, child.path, note="Acceptance evidence changed. Recheck it.")
                 self.assertIsNotNone(child.grace_due)
         finally:
             release.set()
@@ -6492,7 +6525,7 @@ sys.exit(7)
         self.assertEqual(child.summary, "Final child memory")
         self.assertFalse((child.directory / "stale.txt").exists())
         self.assertTrue(any(r.get("kind") == "work_confirmation_invalid" for r in child.rows))
-        self.assertTrue(any("Unrelated higher-level observation." in (r["content"] or "") for r in child.rows))
+        self.assertTrue(any("Acceptance evidence changed." in (r["content"] or "") for r in child.rows))
         engine.close()
         restored = self.harness()
         self.assertIsNone(restored.agents[child.path].wake_at)
