@@ -7986,13 +7986,19 @@ sys.exit(7)
         addition = "\n后续结论\n"
         advertised = next(tool["function"] for tool in engine.tool_specs(root) if tool["function"]["name"] == "write")
         self.assertIn("append", advertised["parameters"]["properties"])
-        self.assertIn("appended", engine.invoke(root, tools, "add", "write", {"file": "report.md", "append": addition}))
+        receipt = engine.invoke(root, tools, "add", "write", {"file": "report.md", "append": addition})
+        self.assertIn("appended", receipt)
+        self.assertNotIn("no line breaks", receipt)
         expected = original + addition.encode("utf-8")
         self.assertEqual(path.read_bytes(), expected)
         for options in ({"overwrite": True}, {"ranges": [{"text": "replace"}]}):
             with self.assertRaisesRegex(ToolError, "without ranges or overwrite"):
                 tools.write("report.md", append="another", **options)
         self.assertEqual(path.read_bytes(), expected)
+        literal = r"\nFollow-up evidence\n"
+        receipt = engine.invoke(root, tools, "literal", "write", {"file": "report.md", "append": literal})
+        self.assertIn("literal backslash-n and contained no line breaks", receipt)
+        self.assertEqual(path.read_bytes(), expected + literal.encode("utf-8"))
 
     def test_text_tools_keep_existing_bom_and_encoding(self):
         engine = self.harness()

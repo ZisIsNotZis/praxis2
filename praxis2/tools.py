@@ -1167,7 +1167,10 @@ class WorkspaceTools:
         if append is not None:
             suffix = append.encode(encoding)
             write_atomic(path, (before or b"") + suffix, before=before, compare=True)
-            return f"appended {len(suffix)} bytes to {file}"
+            receipt = f"appended {len(suffix)} bytes to {file}"
+            if append.startswith(r"\n") and "\n" not in append and "\r" not in append:
+                receipt += "\nThe supplied text started with a literal backslash-n and contained no line breaks."
+            return receipt
         original = original_text.splitlines(keepends=True)
         changes = []
         for index, change in enumerate(ranges, 1):
