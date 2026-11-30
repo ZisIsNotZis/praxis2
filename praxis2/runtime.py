@@ -2817,8 +2817,9 @@ class Harness:
                           "with its owner and take the next independent step. Use a timer if a concrete external "
                           "condition needs rechecking.\n"
                           "If ready to deliver, use no tools. Write the checkpoint as your own working memory "
-                          "for a future return to this directory. Keep consequential evidence, decisions, "
-                          "and hard-to-recover lessons. Your assignments and all Harness-held notes will be "
+                          "for a future return to this directory. This is also the handoff to whoever assigned "
+                          "the work. Give the verdict, the evidence link and any consequential limits or lessons. "
+                          "Your assignments and all Harness-held notes will be "
                           "released on delivery. Carry forward any information from them you would need again.")
             if changed:
                 prompt = "The active dependencies changed. The previous confirmation is invalid.\n" + prompt

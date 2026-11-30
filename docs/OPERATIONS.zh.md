@@ -70,6 +70,6 @@ GitHub 连接超时先从受管命令验证。同机交互终端的代理未必�
 
 过滤拉取后如果要实际检出，用 `GIT_NO_LAZY_FETCH=1 git rev-list --objects --missing=print SHA` 列出以 `?` 开头的缺失对象。GitHub 可用同一条 HTTPS `git -c http.version=HTTP/1.1 fetch --no-tags --no-write-fetch-head URL OID...` 一批取回已确认的对象 ID，避免逐文件触发网络请求。取回后重查缺失对象，确认归零再使用该快照。若 Git 传输不稳定，可从 GitHub 的公开 Git Blob API 按 OID 取回内容，在临时仓用 `git hash-object -w --stdin` 核对每个对象，再用 `git pack-objects --stdout` 和目标仓的 `git index-pack --stdin --strict` 导入已核对的 blob。这个恢复只增补对象，原分支和工作树仍由项目负责人接续。
 
-在进行中的子模块更新公开验收版本时，核对索引里的检出版本与 Gitlink 指向同一个可从远端取回的提交。
+子模块更新公开验收版本时，在同一提交更新 `PROJECTS.md` 和 Gitlink，推送前用 `git show HEAD:PROJECTS.md`、`git ls-tree HEAD -- PROJECT` 确认两者指向同一个可从远端取回的提交。索引行写可取用的版本与成果、仍待范围和下一步。复验细节留在项目证据，索引给出引用。
 
 完成标记写清交付范围、验收入口、证据、结案理由及依赖。操作者通过交付检查后，核对远端真实提交和可恢复证据，再更新索引和移除 gitlink。确认本地没有独有内容、未归档证据和运行中的使用者后清理项目副本。远端无法读回或证据只在本地时保留副本。历史记录入口见 [归档索引](archive/INDEX.zh.md)。
