@@ -7767,6 +7767,19 @@ sys.exit(7)
         self.assertEqual(destination.read_text(), "review")
         self.assertFalse((root.directory / windows_path).exists())
 
+    def test_file_tool_rejects_serialized_parameter_instead_of_creating_a_directory(self):
+        engine = self.harness()
+        root = engine.agents["/"]
+        workspace = WorkspaceTools(engine, root)
+        malformed = 'file" string="true">.scratch/3264/manifest-keys-control.py'
+        for path in (malformed, '<parameter name="' + malformed):
+            with self.assertRaisesRegex(ToolError, "path starts with a tool parameter marker"):
+                engine.invoke(root, workspace, "malformed", "write", {"file": path, "text": "fixture"})
+            self.assertFalse((root.directory / path.split("/")[0]).exists())
+        result = engine.invoke(root, workspace, "corrected", "write",
+                               {"file": ".scratch/3264/manifest-keys-control.py", "text": "fixture"})
+        self.assertIn("wrote .scratch/3264/manifest-keys-control.py", result)
+
     def test_write_conflict_leaves_existing_file_untouched(self):
         engine = self.harness()
         root = engine.agents["/"]

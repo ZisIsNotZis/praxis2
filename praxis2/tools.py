@@ -29,6 +29,7 @@ from .model import setting
 from . import web_tools
 
 PROCESS_OUTPUT_FALLBACK = "oem" if os.name == "nt" else None
+TOOL_PARAMETER_MARKUP = re.compile(r'^(?:<parameter\s+name=")?[A-Za-z_][A-Za-z0-9_]*"\s+string="(?:true|false)">')
 # Windows WSL launcher diagnostics are UTF-16LE, even when the child writes UTF-8.
 WSL_DIAGNOSTIC = re.compile(rb"(?:\A|(?<=\n)|(?<=\n\x00))(?:\xff\xfe)?"
                             rb"(w\x00s\x00l\x00:\x00(?:(?!\n\x00)..)*+(?:\n\x00|\Z))", re.DOTALL)
@@ -368,6 +369,8 @@ class WorkspaceTools:
 
     def resolve(self, name, *, existing=False, records=False, read_only=False):
         name = os.fspath(name)
+        if TOOL_PARAMETER_MARKUP.match(name):
+            raise ToolError("The path starts with a tool parameter marker. Pass the path itself in the argument.")
         path = Path(name)
         if os.name == "posix" and re.match(r"^[A-Za-z]:[\\/]", name):
             converter = shutil.which("wslpath")
