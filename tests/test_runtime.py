@@ -6261,13 +6261,27 @@ sys.exit(7)
                 with patch.object(root, "active", True):
                     result = engine.invoke(root, tool, "scope", "schedule_projects",
                                            {"projects": ["second"], "reason": "First has enough work for this window."})
-                self.assertEqual(json.loads(result)["scheduled"], [".", "second"])
+                self.assertEqual(json.loads(result), {"scheduled": [".", "second"],
+                                                     "reason": "First has enough work for this window."})
                 self.assertTrue(engine.in_scheduling_scope(root.path))
                 self.assertFalse(engine.in_scheduling_scope(first.path))
                 self.assertTrue(engine.in_scheduling_scope(second.path))
                 self.assertEqual(engine.work.states[second.path].tasks[0]["id"], original)
                 with self.assertRaisesRegex(ToolError, "registered top-level"):
                     tool.schedule_projects(["second/subdirectory"], reason="Invalid.")
+                second.grace_due = second.grace_started_ms = None
+                engine.work.finish(second, "delivered", original, "Slice published.", engine.snapshot(second))
+                self.assertEqual(engine.status(second), "done")
+                result = json.loads(tool.schedule_projects(["first", "second"], reason="Resume portfolio work."))
+                self.assertEqual(result["scheduled"], [".", "first", "second"])
+                self.assertEqual(result["no_open_assignments"], ["second"])
+                self.assertIn("assign the remaining outcome", result["next_step"])
+                self.assertEqual(engine.status(second), "done")
+                engine.dispatch_tasks(root, [{"path": "second", "task": "Finish the remaining outcome."}],
+                                      compact="Continue after the published slice.")
+                original = engine.work.states[second.path].tasks[0]["id"]
+                result = json.loads(tool.schedule_projects(["second"], reason="Work on the next outcome."))
+                self.assertNotIn("no_open_assignments", result)
 
         with closing(Harness(workspace, ScriptedModel([]), hold=True,
                              resume_project_scope=True)) as restored:

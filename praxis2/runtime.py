@@ -722,7 +722,18 @@ class Harness:
                 if not reason:
                     raise ToolError("Give the reason for changing project scope.")
                 selected = self.set_scheduling_projects(str(self.root), [".", *projects], seconds=30)
-                return {"scheduled": selected, "reason": reason}
+                result = {"scheduled": selected, "reason": reason}
+                without_assignments = []
+                for name in selected:
+                    if name == ".":
+                        continue
+                    state = self.work.states.get("/" + name)
+                    if state is None or not state.tasks:
+                        without_assignments.append(name)
+                if without_assignments:
+                    result["no_open_assignments"] = without_assignments
+                    result["next_step"] = "For unfinished projects in no_open_assignments, assign the remaining outcome. Scheduling only changes where existing work may run."
+                return result
 
             states = self.agent_states()
             cutoff = time.time_ns() // 1_000_000 - 1_800_000
