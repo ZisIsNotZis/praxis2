@@ -397,6 +397,7 @@ class Harness:
         self.soft = setting("COMPACT_FOCUSED_RATIO", .38, float)
         self.focused_tokens = setting("COMPACT_FOCUSED_TOKENS", 64_000, int)
         self.economic = setting("COMPACT_ECONOMIC_RATIO", .50, float)
+        self.economic_tokens = setting("COMPACT_ECONOMIC_TOKENS", 192_000, int)
         self.hard = setting("COMPACT_DEGRADE_RATIO", .80, float)
         self.extreme = setting("COMPACT_EXTREME_RATIO", .95, float)
         self.up_depth = setting("MEMORY_UP_DEPTH", 1, int)
@@ -2527,13 +2528,14 @@ class Harness:
             follow = self.after_turn(agent, assistant, calls, inspect, cutoff, follow)
             current_tokens = usage.get("prompt_tokens")
             focused = ratio >= self.soft or 0 < self.focused_tokens <= (current_tokens or 0)
+            economic = ratio >= self.economic or 0 < self.economic_tokens <= (current_tokens or 0)
             if ratio >= self.extreme and not inspect and agent.summary_version == starting_version and not usage["compacted"]:
                 agent.forced = "compact" if follow else "pressure"
                 self.receive(agent, "[EXTREME] The context is nearly full.",
                              "high", "harness", kind="context_extreme")
                 follow = True
-            elif focused and not usage["compacted"] and calls:
-                band = "degrade" if ratio >= self.hard else "economic" if ratio >= self.economic else "focused"
+            elif (focused or economic) and not usage["compacted"] and calls:
+                band = "degrade" if ratio >= self.hard else "economic" if economic else "focused"
                 next_step = {
                     "focused": "Consider saving memory at a natural checkpoint.",
                     "economic": "Cached input can still be billed each round. Save memory when you finish a phase "
@@ -2543,7 +2545,7 @@ class Harness:
                 }[band]
                 if inspect:
                     next_step = "Finish your read-only answer from the evidence you have."
-                elif ratio >= self.economic and (state := self.work.states.get(agent.path)):
+                elif economic and (state := self.work.states.get(agent.path)):
                     note_chars = sum(len(note["content"]) for note in state.memories.values() if not note["period"])
                     if note_chars >= PRIVATE_NOTE_INLINE_CHARS:
                         next_step += (f" Your private notes hold {note_chars:,} characters."

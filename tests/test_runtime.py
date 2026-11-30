@@ -99,6 +99,29 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(sum(row.get("kind") == "context_focused" for row in rows), 1)
         self.assertFalse(any(row.get("kind") in {"context_economic", "context_degrade"} for row in rows))
 
+    def test_large_window_gets_one_economic_notice_after_the_focused_notice(self):
+        calls = [{"role": "assistant", "content": "", "tool_calls": [call(str(i), "tree")]}
+                 for i in range(3)]
+        tokens = iter([90_000, 192_000, 218_000, 218_000])
+        engine = self.harness(*calls, {"role": "assistant", "content": "Done."})
+        engine.model.window = 922_000
+        engine.focused_tokens = 64_000
+        engine.economic_tokens = 192_000
+        original_complete = engine.model.complete
+
+        def complete(*args, **kwargs):
+            reply, usage = original_complete(*args, **kwargs)
+            return reply, {**usage, "prompt_tokens": next(tokens)}
+
+        with patch.object(engine.model, "complete", side_effect=complete):
+            engine.user_input("/", "Inspect the workspace.")
+            self.assertTrue(engine.wait_for_idle(8)["idle"])
+        rows = engine.agents["/"].rows
+        notice_kinds = {"context_focused", "context_economic", "context_degrade", "context_extreme"}
+        self.assertEqual([row["kind"] for row in rows if row.get("kind") in notice_kinds],
+                         ["context_focused", "context_economic"])
+        self.assertFalse(any(row.get("usage", {}).get("compacted") for row in rows))
+
     def test_economic_context_notice_identifies_large_notes_without_repeating_them(self):
         engine = self.harness(
             {"role": "assistant", "content": "", "tool_calls": [call("first", "tree")]},
