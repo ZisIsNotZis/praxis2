@@ -5722,6 +5722,15 @@ sys.exit(7)
             self.assertFalse(state.directory_missing)
             self.assertEqual([task["id"] for task in state.tasks], [task_id])
             self.assertIsNotNone(restored.agents["/project"].wake_at)
+            with restored.changed:
+                child = restored.agents["/project"]
+                child.grace_due = None
+                restored.work.finish(child, "delivered", restored.work.sequence, "Verified.", restored.snapshot(child))
+                state.directory_missing = True
+                self.assertEqual(restored.status(child), "done")
+                restored.dispatch_tasks(restored.agents["/"], [{"path": "project", "task": "Verify a second result."}],
+                                        compact="Second review.")
+                self.assertFalse(state.directory_missing)
 
     def test_late_model_reply_cannot_recreate_a_missing_workspace(self):
         entered, release = threading.Event(), threading.Event()
@@ -6337,6 +6346,7 @@ sys.exit(7)
         engine.scheduled_wakes.side_effect = lambda: Harness.scheduled_wakes(engine)
         engine.work.states = {}
         engine.work.retired.return_value = False
+        engine.work.assignment_directory_unavailable.return_value = False
         first = MagicMock(path="/first", wake_at=1, active=False, paused=False)
         ready = MagicMock(path="/second", wake_at=2, active=False, paused=False)
         queued = MagicMock(path="/third", wake_at=3, active=False, paused=False)

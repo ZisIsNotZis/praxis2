@@ -134,7 +134,7 @@ class Work:
             data = vars(state).copy()
             if name in self.engine.agents:
                 data.pop("memories")
-            if not state.directory_missing:
+            if not (state.tasks and state.directory_missing):
                 data.pop("directory_missing")
             if not state.brief_only:
                 data.pop("brief_only")
@@ -312,8 +312,8 @@ class Work:
         if agent.path in deferred:
             return
         try:
-            state = self.states.get(agent.path)
-            if not (state and state.directory_missing) and self.directory_is_missing(agent.log_file.parent) is False:
+            if (not self.assignment_directory_unavailable(agent.path)
+                    and self.directory_is_missing(agent.log_file.parent) is False):
                 self.deliver_event(agent, event)
                 return
         except OSError:
@@ -368,6 +368,8 @@ class Work:
             else:
                 if target.path in brief_paths:
                     state.brief_only = True
+                if not state.tasks:
+                    state.directory_missing = False
                 state.tasks.append({"id": version, "task": task, "issuer": parent.path,
                                     "reason": task_reason, "time": time.time()})
                 if not state.stop and not any(command["command"] != "/compact" for command in state.commands):
@@ -458,6 +460,8 @@ class Work:
     def user_task(self, agent, content, source):
         state = self.states.setdefault(agent.path, WorkState())
         identifier = self.next_id()
+        if not state.tasks:
+            state.directory_missing = False
         state.tasks.append({"id": identifier, "task": content, "issuer": None, "source": source,
                             "time": time.time(), "reason": ""})
         self.emit(agent.path, content, "input", source, task_id=identifier, task_time=state.tasks[-1]["time"])
@@ -634,6 +638,10 @@ class Work:
             if state and state.tasks and not state.retired:
                 return state
 
+    def assignment_directory_unavailable(self, path):
+        state = self.states.get(path)
+        return bool(state and state.tasks and state.directory_missing)
+
     @staticmethod
     def directory_is_missing(directory):
         try:
@@ -669,14 +677,16 @@ class Work:
 
     def pending_assignments(self):
         return {(event["path"], event["task_id"]) for event in self.outbox
-                if event["kind"] == "task_assignment" and "task_id" in event}
+                if event["kind"] in {"task_assignment", "input"} and "task_id" in event}
 
     @staticmethod
-    def assignment_receipts_missing(agent, task_ids, pending):
-        # The journal owns open assignments. An empty replacement trajectory cannot
-        # inherit them, but a durable outbox event may still legitimately deliver one.
-        return agent is not None and any(
-            task_id not in agent.task_rows and (agent.path, task_id) not in pending for task_id in task_ids)
+    def assignment_receipts_missing(agent, state, pending):
+        # A stop can hold new assignments until its prior work is settled.
+        if agent is None or state.stop or any(command["command"] != "/compact" for command in state.commands):
+            return False
+        # A durable outbox event may still legitimately deliver an open assignment.
+        return any(task["id"] not in agent.task_rows and (agent.path, task["id"]) not in pending
+                   for task in state.tasks)
 
     def check_assignment_directories(self):
         engine = self.engine
@@ -689,7 +699,7 @@ class Work:
             for path in self.states:
                 if (state := self.open_directory_assignment(path)) is not None:
                     task_ids = tuple(task["id"] for task in state.tasks)
-                    unavailable = self.assignment_receipts_missing(engine.agents.get(path), task_ids, pending)
+                    unavailable = self.assignment_receipts_missing(engine.agents.get(path), state, pending)
                     checks.append((path, state, task_ids, state.directory_missing, unavailable))
         updates = []
         for path, state, task_ids, before, unavailable in checks:
