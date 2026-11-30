@@ -8533,9 +8533,14 @@ sys.exit(7)
             child.activity.record(child.path, row("_meta", "", time="2026-11-25T04:01:00Z", kind="usage",
                                                   usage={"started_at_ms": round(datetime.fromisoformat(start).timestamp() * 1000),
                                                          "prompt_tokens": 100, "cache_hit_tokens": 60,
+                                                         "route": "fixture", "model": "model-a",
+                                                         "reasoning_effort": "medium", "completion_tokens": 20,
+                                                         "reasoning_tokens": 0, "compacted": True,
                                                          "billing_nano": {"input_hit": 300}}))
-            child.activity.record(child.path, row("_meta", "", time="2026-11-25T03:20:00Z", kind="usage",
-                                                  usage={"prompt_tokens": 200, "cache_hit_tokens": 80}))
+            child.activity.record(child.path, row("_meta", "", time="2026-11-25T03:20:00Z", kind="error",
+                                                  usage={"prompt_tokens": 200, "cache_hit_tokens": 80,
+                                                         "route": "fixture", "model": "model-a",
+                                                         "reasoning_effort": "medium", "completion_tokens": 7}))
 
         with Server(("127.0.0.1", 0), engine) as server:
             serving = threading.Thread(target=server.serve_forever, daemon=True)
@@ -8559,8 +8564,21 @@ sys.exit(7)
                 billing = scheduled["billing"]
                 self.assertEqual((billing["requests"], billing["priced"], billing["cost_nano"]), (3, 2, 1000))
                 self.assertEqual((billing["prompt_tokens"], billing["cache_hit_tokens"]), (300, 140))
-                self.assertEqual(stats(path="child", since=start, until=end)["billing"], billing)
-                self.assertEqual(stats(scope="workspace", since=start, until=end)["billing"]["cost_nano"], 1200)
+                direct = stats(path="child", since=start, until=end)
+                self.assertEqual(direct["billing"], billing)
+                group, = scheduled["model_usage"]
+                self.assertEqual(direct["model_usage"], [group])
+                self.assertEqual((group["route"], group["model"], group["reasoning_effort"]),
+                                 ("fixture", "model-a", "medium"))
+                self.assertEqual((group["requests"], group["failed_requests"], group["priced"], group["cost_nano"]),
+                                 (2, 1, 1, 300))
+                self.assertEqual((group["completion_tokens"], group["completion_tokens_samples"]), (27, 2))
+                self.assertEqual((group["reasoning_tokens"], group["reasoning_tokens_samples"]), (0, 1))
+                self.assertEqual((group["compacted_turns"], group["compacted_turns_samples"]), (1, 1))
+                workspace = stats(scope="workspace", since=start, until=end)
+                self.assertEqual(workspace["billing"]["cost_nano"], 1200)
+                historical, = [item for item in workspace["model_usage"] if item["route"] is None]
+                self.assertNotIn("reasoning_tokens", historical)
                 self.assertEqual(stats(scope="workspace", until=start)["billing"]["cost_nano"], 1)
 
                 for params in ({"since": ""}, {"since": "2026-11-25"}, {"since": end, "until": start}):

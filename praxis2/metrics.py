@@ -2,9 +2,10 @@
 
 from array import array
 from bisect import bisect_left, bisect_right
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import datetime
+from functools import lru_cache
 from heapq import merge
 from operator import attrgetter
 
@@ -122,12 +123,31 @@ class RequestStats:
         return result
 
 
+@lru_cache(maxsize=128)
+def model_identity(route, model, effort):
+    # Share labels across samples so diagnostics do not keep a copy per request.
+    return route, model, effort
+
+
 @dataclass(slots=True)
 class Sample:
     time: int
     prompt: int | None
     hit: int | None
     charges: dict | None
+    model_key: tuple[str | None, str | None, str | None] | None = None
+    output: int | None = None
+    reasoning: int | None = None
+    compacted: bool | None = None
+    failed: bool = False
+
+    @classmethod
+    def from_usage(cls, usage, start, end, *, failed):
+        identity = (usage.get(key) for key in ("route", "model", "reasoning_effort"))
+        model_key = model_identity(*(value if type(value) is str else None for value in identity))
+        return cls(start, usage.get("prompt_tokens"), usage.get("cache_hit_tokens"), token_cost(usage, start, end),
+                   model_key, usage.get("completion_tokens"), usage.get("reasoning_tokens"),
+                   usage.get("compacted"), failed)
 
     def totals(self):
         measured = isinstance(self.prompt, int) and isinstance(self.hit, int)
@@ -168,8 +188,7 @@ class Activity:
                 start = end - (work if isinstance(work, int) else 0)
                 if usage.get("compacted") and self.compact_ms is not None:
                     start = min(start, self.compact_ms - 1)
-            self.add_sample(Sample(start, usage.get("prompt_tokens"), usage.get("cache_hit_tokens"),
-                                   token_cost(usage, start, end)))
+            self.add_sample(Sample.from_usage(usage, start, end, failed=kind == "error"))
             if run_start is None and isinstance(work, int) and work > 0:
                 run_start = end - work
         elif "billing_nano" in entry:
@@ -206,14 +225,35 @@ class Activity:
         return {**self.requests.view(), "billing": UsageIndex.view(self.totals)}
 
     @staticmethod
-    def billing_in_range(activities, start, end):
-        """Count each recorded sample once using the same basis as lifetime billing."""
+    def usage_in_range(activities, start, end):
+        """Keep model telemetry and the billing interval on the same request time basis."""
         totals = EMPTY_TOTALS
+        groups = defaultdict(Counter)
         for activity in activities:
             for sample in activity.samples:
-                if (start is None or sample.time >= start) and (end is None or sample.time < end):
-                    totals = add_totals(totals, sample.totals())
-        return UsageIndex.view(totals)
+                if (start is not None and sample.time < start) or (end is not None and sample.time >= end):
+                    continue
+                totals = add_totals(totals, sample.totals())
+                if sample.model_key is None:
+                    continue
+                group = groups[sample.model_key]
+                group["requests"] += 1
+                group["failed_requests"] += sample.failed
+                group["priced"] += sample.charges is not None
+                if sample.charges is not None:
+                    group["cost_nano"] += sum(sample.charges.values())
+                for key, value in (
+                    ("prompt_tokens", sample.prompt), ("cache_hit_tokens", sample.hit),
+                    ("completion_tokens", sample.output), ("reasoning_tokens", sample.reasoning),
+                    ("compacted_turns", int(sample.compacted) if type(sample.compacted) is bool else None),
+                ):
+                    if type(value) is int:
+                        group[key] += value
+                        group[key + "_samples"] += 1
+        model_usage = [{"route": route, "model": model, "reasoning_effort": effort, **group}
+                       for (route, model, effort), group in sorted(
+                           groups.items(), key=lambda item: tuple(value or "" for value in item[0]))]
+        return {"billing": UsageIndex.view(totals), "model_usage": model_usage}
 
     @staticmethod
     def workspace_view(activities, *, scope="workspace"):

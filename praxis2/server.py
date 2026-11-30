@@ -249,7 +249,7 @@ class Handler(BaseHTTPRequestHandler):
             if start is not None or end is not None:
                 return {"scope": scope or "directory", "since": since, "until": until,
                         "paths": sorted(agent.path.lstrip("/") or "." for agent in agents),
-                        "billing": Activity.billing_in_range(activities, start, end)}
+                        **Activity.usage_in_range(activities, start, end)}
             value = Activity.workspace_view(activities, scope=scope)
             if scope == "scheduled":
                 value["paths"] = sorted(agent.path.lstrip("/") or "." for agent in agents)
