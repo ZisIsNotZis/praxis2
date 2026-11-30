@@ -3319,7 +3319,11 @@ class Harness:
             present = self.present_agent_paths() if present is None else present
             now = time.monotonic()
             wall = time.time_ns() // 1_000_000
-            processes = [self.process_view(record) for record in self.processes.running.values() if record["agent"] in present]
+            processes = [
+                {**self.process_view(record), "soft_timeout_s": record.get("deadline"),
+                 "hard_timeout_s": record.get("hard_timeout_s", 0)}
+                for record in self.processes.running.values() if record["agent"] in present
+            ]
             running, busy = self.live_state(wall, present)
             execution = self.agent_states(present)
             children = {}

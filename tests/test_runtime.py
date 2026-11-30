@@ -5323,6 +5323,9 @@ time.sleep(15)
                                    call_id="start", hard_timeout_s=3, soft_timeout_s=0, wait_for_event=True)
         self.assertIn("stops the command after 3s", launch)
         self.assertIn('"hard_timeout_s": 3', tools.process("verification", call_id="status"))
+        [reported] = first.workspace_overview(first.overview(previews=False))["processes"]
+        self.assertEqual(reported["hard_timeout_s"], 3)
+        self.assertEqual(reported["soft_timeout_s"], 0)
         [record] = first.processes.running.values()
         pid = record["pid"]
         marker = root.directory / "child-pid"
