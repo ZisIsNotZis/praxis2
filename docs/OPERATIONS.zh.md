@@ -20,7 +20,7 @@ python -m praxis2 --port 8787 stop --root /path/to/workspace --drain-seconds 60
 
 ## 观察与调度
 
-- `watch --follow-restarts ROOT` 等待顶层交付、相关顶层消息、任务和线路变化，用 `--cursor` 接续。选 `--path PROJECT` 才含该项目收到的子级事件。HTTP `GET /api/watch` 平稳超时返回 `changed: false` 和空 `projects`，保持游标继续等。轮询超时或服务排空不代表任务结束。
+- `watch --follow-restarts ROOT` 等待调度范围内的顶层交付、相关顶层消息、任务和线路变化，用 `--cursor` 接续。要跟踪已移出调度范围的项目，或看某项目收到的子级事件，用 `--path PROJECT` 并沿用该路径的游标。HTTP `GET /api/watch` 平稳超时返回 `changed: false` 和空 `projects`，保持游标继续等。轮询超时或服务排空不代表任务结束。
 - `own_delivery_row` 是本目录交付，`delivery_row` 也含子级交付，`agent_message_row` 指最新同伴消息。有开放的全项目工单时，`goal_task_id` 指向它。切片交付时可从同一回执看到目标仍在。用 `/api/trajectory?path=PROJECT&before=N&limit=1` 查对应目录回执，`N` 为零基行号加一。观察事件本身无需发模型请求。
 - `wait --path PROJECT --seconds 45` 等该目录及下级的空闲摘要，`--details` 查完整视图。因额度和冷却暂时不可用时，`available_at` 是已知最早候选时间，可能早于真正恢复。实际成功以新线路用量回执为准。
 - `status`、`tail --path PROJECT`、`routes --path PROJECT`、`chatml --path PROJECT` 用于下钻。工作台侧栏可用 `/api/status?view=sidebar&notes=metadata`，需要时用 `/api/memory` 读单个便签。请求材料、原生附件、轨迹和工具数据默认留在本地。
