@@ -1884,6 +1884,10 @@ class RuntimeTest(unittest.TestCase):
             deliveries = [entry for entry in root.rows if entry.get("kind") == "task_delivery"]
             self.assertEqual([entry["task_ids"] for entry in deliveries], [[second]])
             self.assertIn("child's working memory", engine.project_task_delivery(deliveries[0]))
+            engine.set_scheduling_projects(str(engine.root), ["."])
+            status = engine.agent_states()[child.path]
+            self.assertEqual((status["status"], status["status_reason"]), ("pause", "scope"))
+            self.assertEqual([task["id"] for task in state.tasks], [first, third])
             engine.close()
 
     def test_delivery_releases_notes_after_saving_memory_and_recovers_stale_note_file(self):
