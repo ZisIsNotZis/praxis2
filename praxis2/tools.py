@@ -1410,7 +1410,8 @@ class WorkspaceTools:
         """Run or manage a named process. Use file and Git tools for those operations.
         Respect ownership for writes made by the program. If a path belongs to another Agent,
         coordinate the change with its owner via tasks or your parent.
-        Spawn returns immediately. The exit event brings the result.
+        Spawn returns immediately. If your next step needs a finite command's result, set
+        wait_for_event=true on the spawn itself to continue from its exit in one round trip.
         With action omitted, argv starts a process; without argv, the tool checks status.
         Check status before launching a duplicate or scanning the host. Give a name to check one process,
         or omit it to list yours.
