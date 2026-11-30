@@ -33,7 +33,7 @@ python -m praxis2 --port 8787 stop --root /path/to/workspace --drain-seconds 60
 | 排查 | 首选证据 |
 | --- | --- |
 | 重试与线路 | `usage.route_attempts` 是实际尝试。仅有 `transport_retry_epoch` 的等待回执可由本地调度产生。分别看失败次数、原因、耗时和缺测。 |
-| 输出与整理 | `completion_tokens` 已含供应商报告的推理。结合 `reasoning_tokens`、失败用量、检查点回合和整理后冷缓存。频率用 `compacted_turns / turns_with_compaction_data`。 |
+| 输出与整理 | `completion_tokens` 已含供应商报告的推理。时段报表用 `compacted_completion_tokens` 和 `single_tool_completion_tokens` 看含 compact 的回合与单工具回合的完整输出。两组可以重叠。用对应的 `compacted_turns`、`single_tool_turns` 和样本覆盖看频率，另结合整理后冷缓存及失败用量判断。 |
 | 输入与缓存 | `context_parts` 是分来源字符数，实际 token 以供应商为准。区分缓存命中、未命中和切线冷前缀。比较相同结果需要的模型往返。 |
 | 重放与工具 | 定位提交的用量回执与输入截止位置，看原生项、回退和调用 ID。当前 `chatml` 预览用于排查投影，实际已发送请求以当次记录为准。 |
 

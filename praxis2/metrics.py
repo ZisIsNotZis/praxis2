@@ -141,6 +141,7 @@ class Sample:
     compacted: bool | None = None
     failed: bool = False
     thinking_enabled: bool | None = None
+    tool_calls: int | None = None
 
     @classmethod
     def from_usage(cls, usage, start, end, *, failed):
@@ -148,7 +149,7 @@ class Sample:
         model_key = model_identity(*(value if type(value) is str else None for value in identity))
         return cls(start, usage.get("prompt_tokens"), usage.get("cache_hit_tokens"), token_cost(usage, start, end),
                    model_key, usage.get("completion_tokens"), usage.get("reasoning_tokens"),
-                   usage.get("compacted"), failed, usage.get("thinking_enabled"))
+                   usage.get("compacted"), failed, usage.get("thinking_enabled"), usage.get("tool_calls"))
 
     def totals(self):
         measured = isinstance(self.prompt, int) and isinstance(self.hit, int)
@@ -243,10 +244,14 @@ class Activity:
                 group["priced"] += sample.charges is not None
                 if sample.charges is not None:
                     group["cost_nano"] += sum(sample.charges.values())
+                single_tool = type(sample.tool_calls) is int and sample.tool_calls == 1
                 for key, value in (
                     ("prompt_tokens", sample.prompt), ("cache_hit_tokens", sample.hit),
                     ("completion_tokens", sample.output), ("reasoning_tokens", sample.reasoning),
                     ("compacted_turns", int(sample.compacted) if type(sample.compacted) is bool else None),
+                    ("compacted_completion_tokens", sample.output if sample.compacted is True else None),
+                    ("single_tool_turns", int(single_tool) if type(sample.tool_calls) is int else None),
+                    ("single_tool_completion_tokens", sample.output if single_tool else None),
                     ("thinking_disabled_requests", int(not sample.thinking_enabled)
                      if type(sample.thinking_enabled) is bool else None),
                 ):
