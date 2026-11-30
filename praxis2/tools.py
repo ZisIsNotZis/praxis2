@@ -13,7 +13,7 @@ from itertools import takewhile
 import json
 import mimetypes
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
@@ -447,16 +447,28 @@ class WorkspaceTools:
                     self.engine.check_path(self.agent, (self.base / prefix).resolve())
                 except ToolError:
                     continue
-                patterns.append(pattern)
+                patterns.append(PurePosixPath(pattern).parts)
             else:
                 self.resolve(glob, existing=True)
                 exact.append(self.base / glob)
         matches = exact
         if patterns:
+            def matches_pattern(parts, pattern):
+                # A plain wildcard sees one component. Only ** consumes zero or more components.
+                positions = {0}
+                for component in pattern:
+                    if component == "**":
+                        positions = set(range(min(positions), len(parts) + 1))
+                    else:
+                        positions = {i + 1 for i in positions
+                                     if i < len(parts) and fnmatch.fnmatch(parts[i], component)}
+                    if not positions:
+                        return False
+                return len(parts) in positions
+
             def matches_glob(path):
-                name = self.relative(path)
-                return any(fnmatch.fnmatch(name, pattern) or fnmatch.fnmatch(name, pattern.removeprefix("**/"))
-                           for pattern in patterns)
+                parts = tuple(self.relative(path).split("/"))
+                return any(matches_pattern(parts, pattern) for pattern in patterns)
 
             matches.extend(self.files(self.base, include_hidden, include_ignored, matches_glob))
         return list(dict.fromkeys(matches))
@@ -1296,7 +1308,8 @@ class WorkspaceTools:
     def delete(self, globs: list[str], recursive: bool = False,
                include_hidden: bool = False, include_ignored: bool = False):
         """Remove matching paths. Recursive deletion takes one exact relative or absolute target.
-        Tool paths are relative to the Agent, regardless of process cwd.
+        Paths start at your Agent directory. *.json matches files in that directory only;
+        **/*.json includes subdirectories. Check targets before deleting.
         """
         paths = self.select(globs, include_hidden, include_ignored)
         if recursive and paths:
@@ -1390,12 +1403,12 @@ class WorkspaceTools:
 
     def move(self, globs: list[str], destination: str, recursive: bool = False, overwrite: bool = False,
              include_hidden: bool = False, include_ignored: bool = False):
-        """Move paths. End destination with / to move into a directory."""
+        """Move paths. Wildcards cross directories only as **. End destination with / to move into a directory."""
         return self.transfer(globs, destination, recursive, overwrite, include_hidden, include_ignored, True)
 
     def copy(self, globs: list[str], destination: str, recursive: bool = False, overwrite: bool = False,
              include_hidden: bool = False, include_ignored: bool = False):
-        """Copy paths. End destination with / to copy into a directory."""
+        """Copy paths. Wildcards cross directories only as **. End destination with / to copy into a directory."""
         return self.transfer(globs, destination, recursive, overwrite, include_hidden, include_ignored, False)
 
 

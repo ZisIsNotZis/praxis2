@@ -7565,6 +7565,31 @@ sys.exit(7)
         self.wait_for(lambda: not engine.processes.running)
         self.assertIn("deleted review", tools.delete(["review"], recursive=True))
 
+    def test_mutation_globs_only_cross_directory_boundaries_with_double_star(self):
+        engine = self.harness(hold=True)
+        agent = engine.agents["/"]
+        tools = WorkspaceTools(engine, agent)
+        root_file = agent.directory / "one.json"
+        direct = agent.directory / "configs" / "two.json"
+        nested = agent.directory / "configs" / "nested" / "three.json"
+        nested.parent.mkdir(parents=True)
+        for path in (direct, nested):
+            path.write_text("fixture", encoding="utf-8")
+
+        self.assertEqual(tools.delete(["*.json"]), "(no matches)")
+        root_file.write_text("fixture", encoding="utf-8")
+        self.assertEqual(tools.delete(["*.json"]), "deleted one.json")
+        self.assertFalse(root_file.exists())
+        self.assertTrue(direct.exists())
+        self.assertTrue(nested.exists())
+        self.assertEqual(tools.delete(["configs/*.json"]), "deleted configs/two.json")
+        self.assertTrue(nested.exists())
+        direct.write_text("fixture", encoding="utf-8")
+        self.assertEqual(set(tools.delete(["configs/**/*.json"]).splitlines()),
+                         {"deleted configs/two.json", "deleted configs/nested/three.json"})
+        self.assertFalse(direct.exists())
+        self.assertFalse(nested.exists())
+
     def test_recursive_delete_uses_one_exact_target(self):
         engine = self.harness()
         agent = engine.agents["/"]
