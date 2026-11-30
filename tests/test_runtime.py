@@ -5805,6 +5805,28 @@ sys.exit(7)
             self.assertEqual(agent.rows[:len(old_rows)], old_rows)
             self.assertGreater(engine.agents["/first"].rows.hot_bytes, 0)
 
+    def test_idle_delegate_under_a_scheduled_project_releases_trajectory_cache(self):
+        workspace = Path(self.folder.name)
+        delegate_path = workspace / "project" / "delegate"
+        delegate_path.mkdir(parents=True)
+        with closing(Harness(workspace, ScriptedModel(()), hold=True, projects=("project",))) as engine:
+            with engine.changed:
+                project, = engine.attach_subtrees([delegate_path.parent], engine.agents["/"])
+                delegate, = engine.attach_subtrees([delegate_path], project)
+                engine.append(delegate, [row("assistant", "Old delegated work.")])
+                self.assertTrue(engine.in_scheduling_scope(delegate.path))
+                self.assertEqual(delegate.rows.hot_bytes, 0)
+                engine.set_active(delegate, True)
+                engine.append(delegate, [row("assistant", "New delegated work.")])
+                self.assertGreater(delegate.rows.hot_bytes, 0)
+                engine.set_active(delegate, False)
+                self.assertEqual(delegate.rows.hot_bytes, 0)
+                expected = delegate.rows[:]
+        with closing(Harness(workspace, ScriptedModel(()), hold=True, projects=("project",))) as engine:
+            delegate = engine.agents["/project/delegate"]
+            self.assertEqual(delegate.rows.hot_bytes, 0)
+            self.assertEqual(delegate.rows[:len(expected)], expected)
+
     def test_project_scope_can_resume_after_a_restart(self):
         workspace = Path(self.folder.name)
         for name in ("first", "second"):

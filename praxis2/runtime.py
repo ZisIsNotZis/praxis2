@@ -664,9 +664,8 @@ class Harness:
                     raise ToolError(f"Cannot save project scope: {exc}") from None
             if self.scheduling_projects != selected:
                 self.scheduling_projects = selected
-                for path, agent in self.agents.items():
-                    if path != "/":
-                        agent.rows.cache_recent(self.in_scheduling_scope(path))
+                for agent in self.agents.values():
+                    self.update_trajectory_cache(agent)
                 self.revision += 1
                 self.changed.notify_all()
             return paths
@@ -705,8 +704,7 @@ class Harness:
 
     def prepare_agent(self, path, directory, parent, *, entry_skill=None, entry_skill_root=False):
         agent = Agent(path, directory, parent)
-        if path != "/":
-            agent.rows.cache_recent(self.in_scheduling_scope(path))
+        self.update_trajectory_cache(agent)
         resources = self.instruction_resources(directory)
         for resource in resources:
             if resource not in self.resources:
@@ -1508,7 +1506,14 @@ class Harness:
 
     def set_active(self, agent, active):
         agent.active = active
+        self.update_trajectory_cache(agent)
         self.revision += 1
+
+    def update_trajectory_cache(self, agent):
+        # Keep project entry points and delegates with current work warm. A project
+        # may contain many historical delegates whose trajectories remain readable.
+        needed = agent.parent == "/" or agent.active or agent.wake_at is not None or self.work.active(agent.path)
+        agent.rows.cache_recent(agent.path == "/" or (needed and self.in_scheduling_scope(agent.path)))
 
     def process_update(self, record, action, *, at=None):
         owner = self.agents[record["agent"]]
