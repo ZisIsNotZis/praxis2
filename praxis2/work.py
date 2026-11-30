@@ -231,7 +231,7 @@ class Work:
     def can_wait(self, agent):
         dependencies = self.dependencies(agent)
         return bool(dependencies.keys() - {"paused_subagents", "processes"}) or any(
-            self.engine.processes.has_timeout_notice(process) for process in self.processes(agent)
+            self.engine.processes.has_wait_deadline(process) for process in self.processes(agent)
         )
 
     def note(self, agent, name):

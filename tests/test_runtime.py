@@ -4364,13 +4364,24 @@ class RuntimeTest(unittest.TestCase):
                   "cwd": str(root.directory), "started_at": "2026-01-01T00:00:00+00:00",
                   "output": str(root.log_file.parent / "process/python/run-verify.txt"),
                   "deadline": 180, "warned": True}
+        log = Path(record["output"])
+        log.parent.mkdir(parents=True)
+        log.write_text("Still verifying.", encoding="utf-8")
+        log_name = log.relative_to(root.directory).as_posix()
         with engine.changed, patch.dict(engine.processes.running, {172: record}):
             with self.assertRaisesRegex(ToolError, "already sent its soft timeout reminder"):
                 tools.process("verify", action="status", wait_for_event=True, call_id="wait")
             self.assertIn('"pid": 172', tools.process("verify", action="status", call_id="status"))
+            self.assertFalse(engine.work.can_wait(root))
+            self.assertFalse(tools.read(log_name).running_log_has_deadline)
             record["hard_timeout_s"] = 300
+            self.assertTrue(engine.work.can_wait(root))
+            self.assertTrue(tools.read(log_name).running_log_has_deadline)
             self.assertIn('"pid": 172', tools.process("verify", action="status",
                                                      wait_for_event=True, call_id="bounded-wait"))
+            record["background"] = True
+            self.assertFalse(engine.work.can_wait(root))
+            self.assertFalse(tools.read(log_name).running_log_has_deadline)
 
     def test_process_status_shows_only_owned_records_and_duplicate_spawn_returns_existing_record(self):
         engine = self.harness()

@@ -396,7 +396,7 @@ class Processes:
                 waitable = [item for item in records if not item.get("background")]
                 if wait_for_event and not waitable:
                     raise ToolError("The selected processes are kept in the background. Use a separate finite check.")
-                if (wait_for_event and all(item.get("warned") and not item.get("hard_timeout_s") for item in waitable)
+                if (wait_for_event and all(item.get("warned") for item in waitable)
                         and agent.wake_at is None and not self.engine.work.can_wait(agent)):
                     raise ToolError("The process already sent its soft timeout reminder and has no hard deadline. "
                                     "Check its output, choose whether it should continue, or schedule a reminder "
@@ -677,6 +677,10 @@ class Processes:
     def has_timeout_notice(record):
         return bool(record.get("deadline") and not record.get("warned")
                     and not (record.get("retained") or record.get("background")))
+
+    def has_wait_deadline(self, record):
+        return not (record.get("background") or record.get("retained")) and (
+            bool(record.get("hard_timeout_s")) or self.has_timeout_notice(record))
 
     def notice_due(self, record, now, last):
         if record.get("background"):

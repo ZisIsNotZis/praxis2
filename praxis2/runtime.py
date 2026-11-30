@@ -2591,7 +2591,7 @@ class Harness:
                     selection = {key: value for key, value in args.items() if key not in {"file", "reason"}}
                     running_log_read = (response.running_log, selection, response.text)
                     if not projected_user_rows and running_log_read == agent.last_running_log_read:
-                        wait_on_log = response.running_log_has_reminder
+                        wait_on_log = response.running_log_has_deadline
                         if wait_on_log:
                             response.text += "\nThe log read is unchanged. Waiting for the next event."
                         else:
@@ -2656,7 +2656,7 @@ class Harness:
                 if dependencies.get("paused_subagents"):
                     detail += " Paused children cannot wake you on their own. Inspect, resume, reassign, or withdraw their work."
                 if dependencies.get("processes"):
-                    detail += (" A running preview or a command without a pending timeout reminder may stay open. "
+                    detail += (" A preview or a command without a pending deadline may stay open. "
                                "Keep working with the preview, or wait explicitly for a finite command with process status.")
                 result.append(row("user", "Checkpoint saved. This assignment has no event to wait for. " + detail,
                                   kind="checkpoint_wait_unavailable", source="harness", priority=None))
