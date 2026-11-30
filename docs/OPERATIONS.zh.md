@@ -65,7 +65,7 @@ python -m praxis2 --port 8787 stop --root /path/to/workspace --drain-seconds 60
 
 GitHub 连接超时先从受管命令验证。同机交互终端的代理未必进入后台服务。需要代理时，在服务环境或 Git 的具体 HTTPS URL 范围配置已授权的代理，保留实际推送退出码，最后核对远端 SHA。
 
-核对公开交付时，用 `git ls-remote --exit-code origin refs/heads/BRANCH` 取远端 SHA。相同 SHA 在本地有对象时可直接检查。确认本地缺对象而 GitHub SSH 拉取超时后，可在仓库的 `.tmp/` 新建临时裸仓，配置同一公共仓库的 HTTPS remote，用有时限的 `git -c http.version=HTTP/1.1 fetch --no-tags --depth=1 --filter=blob:none origin refs/heads/BRANCH:refs/heads/snapshot` 取回。核对 SHA 和验收入口可读再清理临时仓。预期提交变化时先确认发布版本。
+核对公开交付时，用 `git ls-remote --exit-code origin refs/heads/BRANCH` 取远端 SHA。相同 SHA 已在本地且对象齐全时，审阅可直接查提交内容；需要一份干净文件树时从该 SHA 用 `git archive` 导出到仓内 `.tmp`。记录证据时写明是本地导出或远端新检出。确认本地缺对象而 GitHub SSH 拉取超时后，可在仓库的 `.tmp/` 新建临时裸仓，配置同一公共仓库的 HTTPS remote，用有时限的 `git -c http.version=HTTP/1.1 fetch --no-tags --depth=1 --filter=blob:none origin refs/heads/BRANCH:refs/heads/snapshot` 取回。核对 SHA 和验收入口可读再清理临时仓。预期提交变化时先确认发布版本。
 
 过滤拉取后如果要实际检出，用 `GIT_NO_LAZY_FETCH=1 git rev-list --objects --missing=print SHA` 列出以 `?` 开头的缺失对象。GitHub 可用同一条 HTTPS `git -c http.version=HTTP/1.1 fetch --no-tags --no-write-fetch-head URL OID...` 一批取回已确认的对象 ID，避免逐文件触发网络请求。取回后重查缺失对象，确认归零再使用该快照。若 Git 传输不稳定，可从 GitHub 的公开 Git Blob API 按 OID 取回内容，在临时仓用 `git hash-object -w --stdin` 核对每个对象，再用 `git pack-objects --stdout` 和目标仓的 `git index-pack --stdin --strict` 导入已核对的 blob。这个恢复只增补对象，原分支和工作树仍由项目负责人接续。
 
