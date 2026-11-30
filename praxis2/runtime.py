@@ -1430,12 +1430,12 @@ class Harness:
         base = self.retry_delay * 2 ** min(max(agent.transport_faults - 1, 0), 8)
         return min(900, base * random.uniform(0.85, 1.15))
 
-    def report_pause(self, agent):
+    def report_pause(self, agent, detail=None):
         if agent.parent is None:
             return
         detail = ("Tool effects may be incomplete. Check them before resuming through operator input."
                   if agent.requires_tool_review else
-                  "The model request failed. A fresh assignment from you can resume it if there is a useful next step.")
+                  detail or "The model request failed. A fresh assignment from you can resume it if there is a useful next step.")
         parent = self.agents[agent.parent]
         label = self.relative_agent_path(parent, agent.path)
         self.receive(parent, f"Agent {label} is paused. {detail}",
@@ -2800,8 +2800,11 @@ class Harness:
             LOG.exception("Could not prepare a turn for %s", agent.directory)
             with self.changed:
                 agent.paused = True
+                agent.due = agent.grace_due = None
                 agent.turn_started_ms = None
-                self.report_pause(agent)
+                agent.queued_started_ms = agent.grace_started_ms = None
+                self.report_pause(agent, "The turn could not be prepared. Check the workspace and trajectory "
+                                  "before resuming, or withdraw superseded assignments.")
         finally:
             with self.changed:
                 if self.balance_probe is agent:

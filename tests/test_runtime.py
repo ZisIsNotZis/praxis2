@@ -2500,6 +2500,28 @@ class RuntimeTest(unittest.TestCase):
             self.assertEqual(len(engine.work.states["/reader/helper"].tasks), 1)
             self.assertFalse(any(row.get("kind") == "task_withdrawn" for row in root.rows))
 
+    def test_failed_turn_preparation_releases_wake_for_parent_withdrawal(self):
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        (root.directory / "reader").mkdir()
+        engine.dispatch_tasks(root, [{"path": "reader", "task": "Review the old edition."}],
+                              compact="Review the current edition.", structured=True)
+        child = engine.agents["/reader"]
+        self.assertIsNotNone(child.wake_at)
+        with engine.changed:
+            engine.set_active(child, True)
+        with patch.object(engine, "run_turn", side_effect=ValueError("Trajectory ended before indexed row 1.")):
+            with self.assertLogs("praxis2.runtime", level="ERROR"):
+                engine.execute_scheduled_turn(child)
+        self.assertTrue(child.paused)
+        self.assertIsNone(child.wake_at)
+        self.assertIn("Check the workspace and trajectory", root.rows[-1]["content"])
+        receipt = engine.dispatch_tasks(root, [{"path": "reader", "state": "withdraw",
+                                               "reason": "Review already recorded."}], structured=True)
+        self.assertIn("Withdrew assignments", receipt)
+        self.assertFalse(engine.work.active(child.path))
+        self.assertIsNone(child.own_delivery_row)
+
     def test_work_events_wait_for_their_recipient_to_rejoin(self):
         controller = self.harness()
         with controller.changed:
