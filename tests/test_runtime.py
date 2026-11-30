@@ -6048,6 +6048,51 @@ sys.exit(7)
         self.assertTrue(any(r.get("content") == "First project inspected." for r in first.rows))
         self.assertFalse(engine.stop_event.is_set())
 
+    def test_root_schedule_tool_uses_cost_and_keeps_root_active_across_restart(self):
+        workspace = Path(self.folder.name)
+        for name in ("first", "second"):
+            (workspace / name).mkdir()
+        with closing(Harness(workspace, ScriptedModel([]), hold=True,
+                             projects=(".", "first"), resume_project_scope=True)) as engine:
+            root = engine.agents["/"]
+            engine.dispatch_tasks(root, [{"path": name, "task": "Verify a deliverable."}
+                                         for name in ("first", "second")], compact="Project goals.")
+            first, second = (engine.agents["/" + name] for name in ("first", "second"))
+            tool = WorkspaceTools(engine, root)
+            fields = {item["function"]["name"] for item in engine.tool_specs(root)}
+            self.assertIn("schedule_projects", fields)
+            self.assertNotIn("schedule_projects", {item["function"]["name"] for item in engine.tool_specs(first)})
+            with self.assertRaisesRegex(ToolError, "workspace root"):
+                WorkspaceTools(engine, first).schedule_projects([])
+            with engine.changed:
+                engine.append(first, [row("tool", "", billing_nano={"search": 20_000_000})])
+                engine.append(second, [row("_meta", "", kind="usage", usage={"prompt_tokens": 12})])
+                self.assertEqual(json.loads(tool.schedule_projects())["projects"], [
+                    {"path": "first", "scheduled": True, "status": "pause", "latest_delivery": None, "known_cny": .02, "priced": 1, "receipts": 1},
+                    {"path": "second", "scheduled": False, "status": "pause", "latest_delivery": None, "known_cny": 0, "priced": 0, "receipts": 1},
+                ])
+                original = engine.work.states[second.path].tasks[0]["id"]
+                with patch.object(root, "active", True):
+                    result = engine.invoke(root, tool, "scope", "schedule_projects",
+                                           {"projects": ["second"], "reason": "First has enough work for this window."})
+                self.assertEqual(json.loads(result)["scheduled"], [".", "second"])
+                self.assertTrue(engine.in_scheduling_scope(root.path))
+                self.assertFalse(engine.in_scheduling_scope(first.path))
+                self.assertTrue(engine.in_scheduling_scope(second.path))
+                self.assertEqual(engine.work.states[second.path].tasks[0]["id"], original)
+                with self.assertRaisesRegex(ToolError, "registered top-level"):
+                    tool.schedule_projects(["second/subdirectory"], reason="Invalid.")
+
+        with closing(Harness(workspace, ScriptedModel([]), hold=True,
+                             resume_project_scope=True)) as restored:
+            self.assertEqual(restored.scheduling_projects, frozenset({"/", "/second"}))
+            self.assertEqual(restored.work.states["/second"].tasks[0]["id"], original)
+            root = restored.agents["/"]
+            selected = WorkspaceTools(restored, root).schedule_projects([], reason="Wait for project spending to cool.")
+            self.assertEqual(json.loads(selected)["scheduled"], ["."])
+            self.assertTrue(restored.in_scheduling_scope("/"))
+            self.assertFalse(restored.in_scheduling_scope("/second"))
+
     def test_scope_recovery_keeps_unscheduled_history_readable_without_caching_payloads(self):
         workspace = Path(self.folder.name)
         for name in ("first", "second"):

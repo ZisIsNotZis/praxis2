@@ -60,6 +60,8 @@ def tool_changes_workspace(name, args):
         return default_process_action(args.get("action"), args.get("argv")) not in ("status", "resources")
     if name == "tasks":
         return args.get("tasks") != []
+    if name == "schedule_projects":
+        return args.get("projects") is not None
     return name not in READ_ONLY_METHODS
 
 
@@ -656,6 +658,9 @@ class Harness:
         for path in projects:
             if not isinstance(path, str) or not path:
                 raise ToolError("Project paths must be nonempty strings.")
+            if path == ".":
+                selected.add("/")
+                continue
             directory = (self.root / path).resolve()
             if directory == self.root or not directory.is_relative_to(self.root) or not directory.is_dir():
                 raise ToolError(f"Select a project directory inside the workspace: {path}")
@@ -681,7 +686,7 @@ class Harness:
         with self.changed:
             selected = self._project_scope(projects)
             self._wait_for_turn_boundary(root, seconds, projects=selected)
-            paths = sorted(path.lstrip("/") for path in selected)
+            paths = sorted(path.lstrip("/") or "." for path in selected)
             if self.project_scope_state is not None:
                 try:
                     write_atomic(self.project_scope_state, (json.dumps(paths, ensure_ascii=False) + "\n").encode("utf-8"))
@@ -694,6 +699,34 @@ class Harness:
                 self.revision += 1
                 self.changed.notify_all()
             return paths
+
+    def schedule_projects(self, agent, projects, reason):
+        if agent.path != "/" or self.project_scope_state is None:
+            raise ToolError("Only the workspace root can manage a persistent project schedule.")
+        with self.changed:
+            registered = {member.path[1:]: member for member in self.agents.values()
+                          if member.path != "/" and member.path.count("/") == 1
+                          and not self.work.retired(member.path)}
+            if projects is not None:
+                if (not isinstance(projects, list)
+                        or any(not isinstance(path, str) or path not in registered for path in projects)):
+                    raise ToolError("Choose registered top-level projects from schedule_projects().")
+                if not reason:
+                    raise ToolError("Give the reason for changing project scope.")
+                selected = self.set_scheduling_projects(str(self.root), [".", *projects], seconds=30)
+                return {"scheduled": selected, "reason": reason}
+
+            states = self.agent_states()
+            cutoff = time.time_ns() // 1_000_000 - 1_800_000
+            result = []
+            for name, member in sorted(registered.items()):
+                recent = member.usage_index.split(cutoff)[1]
+                result.append({"path": name, "scheduled": self.in_scheduling_scope(member.path),
+                               "status": states[member.path]["status"],
+                               "latest_delivery": member.own_delivery_row,
+                               "known_cny": round(recent["cost_nano"] / 1_000_000_000, 6),
+                               "priced": recent["priced"], "receipts": recent["requests"]})
+            return {"window_minutes": 30, "projects": result}
 
     def instruction_resources(self, directory):
         hierarchy = [directory, *(p for p in directory.parents if p.is_relative_to(self.root))]
@@ -2050,6 +2083,8 @@ class Harness:
                 continue
             if function["name"] == "message_parent" and agent.parent is None:
                 continue
+            if function["name"] == "schedule_projects" and (agent.path != "/" or self.project_scope_state is None):
+                continue
             if function["name"] == "skill":
                 tool = {**tool, "function": {**function, "description": function["description"] +
                                             "\nAvailable skills:\n" + (agent.skill_descriptions or "(none)")}}
@@ -3303,7 +3338,7 @@ class Harness:
                     "context_window": self.model.window,
                     "entry_skill": self.entry_skill_info.copy() if self.entry_skill_info else None,
                     "revision": self.revision, "agents": states, "scheduling_held": self.hold_reason is not None,
-                    "scheduling_projects": [path.lstrip("/") for path in sorted(self.scheduling_projects)],
+                    "scheduling_projects": [path.lstrip("/") or "." for path in sorted(self.scheduling_projects)],
                     "scheduling_hold_reason": self.hold_reason,
                     "processes": processes}
 

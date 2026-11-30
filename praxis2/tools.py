@@ -1454,6 +1454,15 @@ class WorkspaceTools:
         return self.engine.processes.invoke(self.agent, call_id, self, name=name, argv=argv, path=path,
                                             action=action, reason=reason, wait_for_event=wait_for_event, **options)
 
+    def schedule_projects(self, projects: list[str] | None = None, *, reason: BriefReason = ""):
+        """Manage project execution from the workspace root.
+        Omit projects for a 30-minute cost and state summary. Known CNY is an estimate from
+        priced receipts. Use progress, available capacity, and spend to choose what to run.
+        Pass all top-level projects you want scheduled. An empty list leaves only your root
+        scheduled. Omitted projects pause at a turn boundary with their work and processes intact.
+        """
+        return json.dumps(self.engine.schedule_projects(self.agent, projects, reason), ensure_ascii=False)
+
     def tasks(self, tasks: list[Assignment],
               own_memory: Annotated[str | None, {"description": "Replaces your own entire checkpoint. "
                                                  "Write what you need to resume your work as the caller. "
@@ -1668,7 +1677,7 @@ TOOL_FUNCTIONS = (
     WorkspaceTools.search, WorkspaceTools.fetch, WorkspaceTools.tree, WorkspaceTools.read,
     WorkspaceTools.grep, WorkspaceTools.history, WorkspaceTools.skill, WorkspaceTools.git,
     WorkspaceTools.write, WorkspaceTools.edit, WorkspaceTools.delete, WorkspaceTools.move,
-    WorkspaceTools.copy, WorkspaceTools.process, WorkspaceTools.tasks, WorkspaceTools.message_parent,
+    WorkspaceTools.copy, WorkspaceTools.process, WorkspaceTools.schedule_projects, WorkspaceTools.tasks, WorkspaceTools.message_parent,
     WorkspaceTools.memory, WorkspaceTools.compact, WorkspaceTools.feedback,
 )
 SPECS = [declare_function(function) for function in TOOL_FUNCTIONS]
