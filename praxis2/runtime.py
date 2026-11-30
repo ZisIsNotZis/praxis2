@@ -3295,7 +3295,7 @@ class Harness:
                     elif name != branch:
                         continue
                     state = self.work.states.get(name)
-                    projects[name.lstrip("/") or "."] = {
+                    project = {
                         "tasks": [task["id"] for task in state.tasks] if state else [],
                         "paused": agent.paused,
                         "retired": self.work.retired(name),
@@ -3307,6 +3307,9 @@ class Harness:
                         "agent_message_row": agent.last_agent_message_row,
                         "route": agent.last_model_route,
                     }
+                    if state is not None and (goal := state.goal) is not None:
+                        project["goal_task_id"] = goal["id"]
+                    projects[name.lstrip("/") or "."] = project
                 observed = projects
                 if branch is None:
                     # Observe project deliveries and messages sent to the workspace root.

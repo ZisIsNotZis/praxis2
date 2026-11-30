@@ -1868,7 +1868,13 @@ class RuntimeTest(unittest.TestCase):
             receiver = WorkspaceTools(engine, child, task_cutoff=partial)
             with self.assertRaisesRegex(ToolError, "Keep the goal open"):
                 receiver.compact("The complete result.", completed_task_ids=[goal])
+            before = engine.wait_for_changes(None, 0)
+            self.assertEqual(before["projects"]["project"]["goal_task_id"], goal)
             receiver.compact("The first slice is verified.", completed_task_ids=[partial])
+            after = engine.wait_for_changes(before["cursor"], 0)
+            self.assertTrue(after["changed"])
+            self.assertEqual(after["projects"]["project"]["goal_task_id"], goal)
+            self.assertIsNotNone(after["projects"]["project"]["own_delivery_row"])
             self.assertEqual([t["id"] for t in engine.work.states[child.path].tasks], [goal])
             self.assertNotEqual(engine.status(child), "done")
             statement = {"content": "The first slice is complete."}
@@ -1897,6 +1903,7 @@ class RuntimeTest(unittest.TestCase):
             follow = restored.perform_turn(child, restored.messages(child), len(child.rows), cutoff=partial)
             self.assertFalse(follow)
             self.assertEqual(restored.status(child), "done")
+            self.assertNotIn("goal_task_id", restored.wait_for_changes(None, 0)["projects"]["project"])
             deliveries = [r for r in root.rows if r.get("kind") == "task_delivery"]
             self.assertEqual([r["task_ids"] for r in deliveries], [[partial], [goal]])
             self.assertTrue(deliveries[0]["partial_delivery"])
