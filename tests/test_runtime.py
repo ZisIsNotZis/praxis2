@@ -6484,6 +6484,23 @@ sys.exit(7)
             self.assertEqual([task["id"] for task in restored.work.states["/"].tasks], [independent, replacement])
             self.assertIsNotNone(restored.agents["/"].wake_at)
 
+    def test_root_schedule_tool_includes_subscription_capacity_without_a_request(self):
+        from praxis2.routed_model import RoutedModel
+        from praxis2.routing import QuotaWindow, Route, Router
+
+        workspace = Path(self.folder.name)
+        subscribed = ScriptedModel([])
+        router = Router(workspace / "routes.json", [Route("subscription", subscribed)])
+        reset = time.time() + 3600
+        router.observe("subscription", [QuotaWindow(0, reset, name="5-hour")])
+        with closing(Harness(workspace, RoutedModel(router), hold=True, resume_project_scope=True)) as engine:
+            report = json.loads(WorkspaceTools(engine, engine.agents["/"]).schedule_projects())
+            self.assertEqual(report["routing"], {"next_route": None, "routes": [
+                {"label": "subscription", "eligible": False, "available_at": reset,
+                 "windows": [{"name": "5-hour", "remaining_percent": 0, "fresh": True}]},
+            ]})
+            self.assertEqual(subscribed.messages, [])
+
     def test_root_schedule_tool_uses_cost_and_keeps_root_active_across_restart(self):
         workspace = Path(self.folder.name)
         for name in ("first", "second"):

@@ -749,7 +749,24 @@ class Harness:
                                "latest_delivery": member.own_delivery_row,
                                "known_cny": round(recent["cost_nano"] / 1_000_000_000, 6),
                                "priced": recent["priced"], "receipts": recent["requests"]})
-            return {"window_minutes": 30, "projects": result}
+        summary = {"window_minutes": 30, "projects": result}
+        if isinstance(self.model, RoutedModel):
+            try:
+                status = self.model.status(agent.path)
+            except (OSError, ValueError):
+                summary["routing"] = {"state": "unavailable"}
+            else:
+                summary["routing"] = {
+                    "next_route": status["next_route"],
+                    "routes": [
+                        {"label": route["label"], "eligible": route["eligible"],
+                         "available_at": route["available_at"],
+                         "windows": [{key: window.get(key) for key in ("name", "remaining_percent", "fresh")}
+                                     for window in route["windows"]]}
+                        for route in status["routes"]
+                    ],
+                }
+        return summary
 
     def instruction_resources(self, directory):
         hierarchy = [directory, *(p for p in directory.parents if p.is_relative_to(self.root))]
