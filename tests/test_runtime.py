@@ -6231,11 +6231,16 @@ sys.exit(7)
             self.assertNotIn("schedule_projects", {item["function"]["name"] for item in engine.tool_specs(first)})
             with self.assertRaisesRegex(ToolError, "workspace root"):
                 WorkspaceTools(engine, first).schedule_projects([])
+            (workspace / "first" / "review").mkdir()
+            engine.dispatch_tasks(first, [{"path": "review", "task": "Check the user-facing result."}],
+                                  compact="Project review.")
+            review = engine.agents["/first/review"]
             with engine.changed:
                 engine.append(first, [row("tool", "", billing_nano={"search": 20_000_000})])
+                engine.append(review, [row("tool", "", billing_nano={"search": 30_000_000})])
                 engine.append(second, [row("_meta", "", kind="usage", usage={"prompt_tokens": 12})])
                 self.assertEqual(json.loads(tool.schedule_projects())["projects"], [
-                    {"path": "first", "scheduled": True, "status": "pause", "latest_delivery": None, "known_cny": .02, "priced": 1, "receipts": 1},
+                    {"path": "first", "scheduled": True, "status": "pause", "latest_delivery": None, "known_cny": .05, "priced": 2, "receipts": 2},
                     {"path": "second", "scheduled": False, "status": "pause", "latest_delivery": None, "known_cny": 0, "priced": 0, "receipts": 1},
                 ])
                 original = engine.work.states[second.path].tasks[0]["id"]
@@ -6255,7 +6260,11 @@ sys.exit(7)
             self.assertEqual(restored.scheduling_projects, frozenset({"/", "/second"}))
             self.assertEqual(restored.work.states["/second"].tasks[0]["id"], original)
             root = restored.agents["/"]
-            selected = WorkspaceTools(restored, root).schedule_projects([], reason="Wait for project spending to cool.")
+            tool = WorkspaceTools(restored, root)
+            first, second = json.loads(tool.schedule_projects())["projects"]
+            self.assertEqual((first["known_cny"], first["priced"], first["receipts"]), (.05, 2, 2))
+            self.assertEqual((second["known_cny"], second["priced"], second["receipts"]), (0, 0, 1))
+            selected = tool.schedule_projects([], reason="Wait for project spending to cool.")
             self.assertEqual(json.loads(selected)["scheduled"], ["."])
             self.assertTrue(restored.in_scheduling_scope("/"))
             self.assertFalse(restored.in_scheduling_scope("/second"))
