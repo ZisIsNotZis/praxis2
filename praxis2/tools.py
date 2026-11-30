@@ -1267,15 +1267,21 @@ class WorkspaceTools:
             result.extend(failures)
         return "\n".join(result)
 
-    def check_move(self, path):
+    def check_move(self, path, *, action="move"):
         with self.engine.changed:
-            processes = tuple(self.engine.processes.running.values())
-            locked = tuple(self.engine.locks)
-        if any(directory.is_relative_to(path) for directory in locked):
-            raise ToolError(f"Cannot move {path}: its subtree is in use by an Agent.")
-        for process in processes:
-            if any(Path(process[key]).is_relative_to(path) for key in ("cwd", "output")):
-                raise ToolError(f'Cannot move {path}: process "{process.get("name", process["pid"])}" still uses it.')
+            if any(directory.is_relative_to(path) for directory in self.engine.locks):
+                raise ToolError(f"Cannot {action} {path}: its subtree is in use by an Agent.")
+            for process in self.engine.processes.running.values():
+                owner = self.engine.agents.get(process.get("journal", process["agent"]))
+                protected = [Path(process["cwd"]), Path(process["output"])]
+                if owner is not None:
+                    protected.append(owner.log_file.parent / "processes.json")
+                if receipt := process.get("exit_receipt"):
+                    protected.append(Path(receipt))
+                if any(location.is_relative_to(path) for location in protected):
+                    name = process.get("name", process["pid"])
+                    raise ToolError(f'Cannot {action} {path}: process "{name}" still uses it. '
+                                    "Wait for its exit receipt before cleaning up.")
 
     def delete(self, globs: list[str], recursive: bool = False,
                include_hidden: bool = False, include_ignored: bool = False):
@@ -1293,7 +1299,7 @@ class WorkspaceTools:
         for path in targets:
             if path == self.base:
                 raise ToolError("Refusing to delete the Agent directory.")
-            self.check_move(path)
+            self.check_move(path, action="delete")
             relative = path.relative_to(self.base)
             resolved = self.resolve(relative, existing=True)
             if not include_hidden and any(part.startswith(".") for part in relative.parts):

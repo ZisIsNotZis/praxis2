@@ -7079,6 +7079,25 @@ sys.exit(7)
         self.assertEqual(result.splitlines()[:3], ["01.txt:1:hit", "02.txt:1:hit", "03.txt:1:hit"])
         self.assertIn("at most 3 files", result)
 
+    def test_delete_protects_a_live_process_directory_until_exit(self):
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        tools = WorkspaceTools(engine, root)
+        directory = root.directory / "review"
+        directory.mkdir()
+        release = directory / "release"
+        self.addCleanup(lambda: release.touch() if directory.exists() else None)
+        command = ("from pathlib import Path\nimport time\n"
+                   "deadline = time.monotonic() + 10\n"
+                   "while not Path('release').exists() and time.monotonic() < deadline: time.sleep(.05)")
+        tools.process("review", argv=[sys.executable, "-c", command], path="review", call_id="start")
+        with self.assertRaisesRegex(ToolError, 'Cannot delete .*process "review" still uses it'):
+            tools.delete(["review"], recursive=True)
+        self.assertTrue(directory.is_dir())
+        release.touch()
+        self.wait_for(lambda: not engine.processes.running)
+        self.assertIn("deleted review", tools.delete(["review"], recursive=True))
+
     def test_recursive_delete_uses_one_exact_target(self):
         engine = self.harness()
         agent = engine.agents["/"]
