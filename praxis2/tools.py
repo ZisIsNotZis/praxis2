@@ -86,7 +86,7 @@ class GitOptions(TypedDict, total=False):
     all: bool
 
 
-ProcessAction = Literal["spawn", "status", "resources", "report", "interrupt", "kill", "handoff", "background"]
+ProcessAction = Literal["spawn", "status", "resources", "report", "interrupt", "kill", "handoff", "reclaim", "background"]
 
 
 def default_process_action(action, argv):
@@ -1468,6 +1468,9 @@ class WorkspaceTools:
         Handoff takes a direct parent (default)
         or engaged child path. The name gets the source path as seen by the recipient and a suffix on collision.
         Use the name returned by handoff.
+        For a paused direct child, use status(path=...) to list its processes. Use action="reclaim"
+        with the child path and one process name to take ownership without waking the child.
+        Use the returned name to stop or keep the process. Its exit result goes to you.
         Use action="background" on a running preview or service you are keeping available.
         It stays managed and transferable. Its progress and exit do not wake you or hold your work.
         Use a separate finite check for readiness or other results you need.

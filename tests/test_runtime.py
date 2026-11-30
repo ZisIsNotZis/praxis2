@@ -2919,6 +2919,67 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(reopened.model.messages, [])
         reopened.stop_when_idle(str(reopened.root), 5)
 
+    def test_parent_reclaims_paused_child_process_without_resuming_child(self):
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        for path in ("reader", "other"):
+            (root.directory / path).mkdir()
+        with engine.changed:
+            engine.dispatch_tasks(root, [{"path": "reader", "task": "Check this preview"},
+                                         {"path": "other", "task": "Check other evidence"}], compact="Plan")
+            reader, other = (engine.agents["/" + path] for path in ("reader", "other"))
+            tool = WorkspaceTools(engine, root)
+            reader_tool = WorkspaceTools(engine, reader)
+            launch = subprocess.Popen
+
+            def start(*args, **kwargs):
+                process = launch(*args, **kwargs)
+                self.addCleanup(process.wait, timeout=24)
+                return process
+
+            with patch("praxis2.processes.subprocess.Popen", side_effect=start):
+                reader_tool.process(name="check", argv=[sys.executable, "-c", "import time; time.sleep(20)"],
+                                    call_id="launch")
+            running, = engine.processes.running.values()
+            with self.assertRaisesRegex(ToolError, "direct child that is paused"):
+                tool.process(action="reclaim", path="reader", name="check", call_id="active")
+            engine.append(reader, [row("_meta", "Model request failed.", kind="error", paused=True,
+                                       input_through=len(reader.rows))])
+            engine.restore_wake(reader)
+            withdrawal = {"path": "reader", "state": "withdraw", "reason": "This check was superseded."}
+            with self.assertRaisesRegex(ToolError, "dependent work"):
+                engine.dispatch_tasks(root, [withdrawal], structured=True)
+            with self.assertRaisesRegex(ToolError, "direct child that is paused"):
+                WorkspaceTools(engine, other).process(action="status", path="../reader", call_id="sibling")
+            with self.assertRaisesRegex(ToolError, "For a paused child"):
+                tool.process(action="status", path="reader", wait_for_event=True, call_id="not-mine")
+            status = tool.process(action="status", path="reader", call_id="inspect")
+            self.assertIn('"name": "check"', status)
+            self.assertIn(f'"pid": {running["pid"]}', status)
+            with patch.object(engine.processes, "save", side_effect=OSError("journal unreachable")):
+                with self.assertRaisesRegex(OSError, "journal unreachable"):
+                    tool.process(action="reclaim", path="reader", name="check", call_id="failed")
+            self.assertEqual(running["agent"], reader.path)
+            receipt = tool.process(action="reclaim", path="reader", name="check", call_id="reclaim")
+            self.assertEqual(receipt, 'Reclaimed "check" from reader as "reader/check".')
+            self.assertEqual(engine.work.dependencies(root)["processes"], ["reader/check"])
+            self.assertFalse(engine.work.processes(reader))
+            self.assertTrue(reader.paused)
+        engine.close()
+
+        restored = self.harness(hold=True)
+        root, reader = (restored.agents[path] for path in ("/", "/reader"))
+        with restored.changed:
+            moved, = restored.processes.running.values()
+            self.assertEqual((moved["agent"], moved["pid"]), (root.path, running["pid"]))
+            WorkspaceTools(restored, root).process(action="kill", name="reader/check", call_id="stop")
+        self.wait_for(lambda: any(r.get("process_exit_name") == "reader/check" for r in root.rows))
+        with restored.changed:
+            restored.dispatch_tasks(root, [withdrawal], structured=True)
+            self.assertFalse(restored.work.active(reader.path))
+            self.assertFalse(any(r.get("process_exit_name") for r in reader.rows))
+            self.assertEqual(restored.model.messages, [])
+
     def test_model_excludes_legacy_status_rows_but_keeps_ring_and_exit_output(self):
         engine = self.harness()
         agent = engine.agents["/"]

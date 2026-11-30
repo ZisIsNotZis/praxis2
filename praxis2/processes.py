@@ -384,11 +384,16 @@ class Processes:
         if action == "spawn" and name and re.search(r'"\s*,\s*"[a-z_][a-z_0-9]*"\s*:', name):
             raise ToolError("Use a short process name and provide spawn options as separate fields.")
         with self.engine.changed:
-            record = self.named(agent, name) if name is not None else None
+            owner = agent
+            if action == "reclaim" or (action == "status" and path):
+                if argv is not None or options or wait_for_event:
+                    raise ToolError("For a paused child, provide path and optionally name for status, or path and name to reclaim.")
+                owner = self.paused_process_owner(agent, path)
+            record = self.named(owner, name) if name is not None else None
             if action == "status":
-                if argv is not None or path or options:
-                    raise ToolError("Process status accepts only name, reason and wait_for_event.")
-                records = self.engine.work.processes(agent) if name is None else [record] if record else []
+                if argv is not None or options:
+                    raise ToolError("Process status accepts only name, path, reason and wait_for_event.")
+                records = self.engine.work.processes(owner) if name is None else [record] if record else []
                 if not records:
                     if wait_for_event:
                         if any(not pending.get("background_process")
@@ -425,12 +430,17 @@ class Processes:
                                     f'Existing record: {self.describe(agent, record)}')
                 return self.start(agent, call_id, tools, argv, cwd=path or ".", name=name, reason=reason,
                                   wait_for_event=wait_for_event, **options)
-            if action not in {"report", "kill", "interrupt", "handoff", "background"}:
+            if action not in {"report", "kill", "interrupt", "handoff", "reclaim", "background"}:
                 raise ToolError("Unknown process action.")
-            if argv is not None or (path and action != "handoff") or (options and action != "report"):
+            if argv is not None or (path and action not in {"handoff", "reclaim"}) or (options and action != "report"):
                 raise ToolError(f"process action={action} does not accept spawn options.")
             if record is None or not process_identity(record["pid"], record["created"]):
-                raise ToolError(f'No running process named "{name}" owned by this Agent.')
+                label = "this Agent" if owner is agent else self.engine.relative_agent_path(agent, owner.path)
+                raise ToolError(f'No running process named "{name}" owned by {label}.')
+            if action == "reclaim":
+                label = self.engine.relative_agent_path(agent, owner.path)
+                claimed = self.transfer(owner, record, agent)
+                return f'Reclaimed "{name}" from {label} as "{claimed}".'
             if action == "background":
                 return self.keep_in_background(record)
             if action == "report":
@@ -496,6 +506,14 @@ class Processes:
         name = record.get("name", record["pid"])
         return f'Periodic updates for "{name}": {schedule}.'
 
+    def paused_process_owner(self, agent, path):
+        engine = self.engine
+        child = engine.lookup(engine.resolve_agent_path(agent, path))
+        if (engine.owner_parent(child) != agent.path or not engine.work.child_is_paused(child)
+                or child.active or child.turn_started_ms is not None):
+            raise ToolError("Specify a direct child that is paused and outside a running turn.")
+        return child
+
     def handoff(self, agent, record, path):
         engine = self.engine
         target = engine.lookup(engine.resolve_agent_path(agent, path, default_parent=True))
@@ -504,6 +522,13 @@ class Processes:
         if engine.owner_parent(agent) != target.path:
             if engine.owner_parent(target) != agent.path or not engine.work.active(target.path):
                 raise ToolError("Hand off to your direct parent or an engaged direct child.")
+        old_name = str(record.get("name", record["pid"]))
+        release = self.release(record)
+        name = self.transfer(agent, record, target)
+        return f'Handed "{old_name}" to {engine.relative_agent_path(agent, target.path)} as "{name}".' + release
+
+    def transfer(self, agent, record, target):
+        engine = self.engine
         before = record.copy()
         old_name = str(record.get("name", record["pid"]))
         label = engine.relative_agent_path(target, agent.path)
@@ -527,7 +552,7 @@ class Processes:
         engine.process_update(record, "started")
         engine.receive(target, f'Process "{name}" transferred from {label}. Output: {self.log_label(target, record["output"])}',
                        "high", "process", kind="process", pid=record["pid"], log_path=record["output"])
-        return f'Handed "{old_name}" to {engine.relative_agent_path(agent, target.path)} as "{name}".' + self.release(before)
+        return name
 
     def kill(self, agent, pid, *, expected_created=None):
         with self.engine.changed:
