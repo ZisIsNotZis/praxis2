@@ -5322,7 +5322,11 @@ time.sleep(15)
             launch = tools.process("verification", argv=[sys.executable, "-c", worker],
                                    call_id="start", hard_timeout_s=3, soft_timeout_s=0, wait_for_event=True)
         self.assertIn("stops the command after 3s", launch)
-        self.assertIn('"hard_timeout_s": 3', tools.process("verification", call_id="status"))
+        status = tools.process("verification", action="status", call_id="status")
+        self.assertIn('"hard_timeout_s": 3', status)
+        self.assertIn("set wait_for_event=true", status)
+        waiting = tools.process("verification", action="status", wait_for_event=True, call_id="wait")
+        self.assertNotIn("set wait_for_event=true", waiting)
         [reported] = first.workspace_overview(first.overview(previews=False))["processes"]
         self.assertEqual(reported["hard_timeout_s"], 3)
         self.assertEqual(reported["soft_timeout_s"], 0)

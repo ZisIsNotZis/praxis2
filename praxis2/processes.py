@@ -410,6 +410,9 @@ class Processes:
                     if rejected is not None:
                         status += f", local rejected forks in current counter {rejected}"
                     status += "."
+                if (record is not None and not wait_for_event and not record.get("background")
+                        and record.get("hard_timeout_s")):
+                    status += "\nIf the next step needs this result, set wait_for_event=true on this status call."
                 return status
             if action == "spawn":
                 if record is not None:
