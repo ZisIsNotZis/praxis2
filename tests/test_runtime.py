@@ -8829,6 +8829,49 @@ sys.exit(7)
                     watcher.kill()
                 watcher.communicate(timeout=5)
 
+    def test_cli_persistent_watch_resumes_and_reports_scope_and_goal_changes(self):
+        workspace = Path(self.folder.name).resolve()
+        (workspace / "project").mkdir()
+        state = workspace / ".praxis2" / "observer.json"
+        with closing(Harness(workspace, ScriptedModel([]), hold=True, projects=(".",),
+                             resume_project_scope=True)) as engine, Server(("127.0.0.1", 0), engine) as server:
+            serving = threading.Thread(target=server.serve_forever, daemon=True)
+            serving.start()
+            cmd = [sys.executable, "-X", "utf8", "-B", "-m", "praxis2", "--port", str(server.server_port), "watch",
+                   "--follow-restarts", str(workspace), "--state-file", str(state)]
+
+            def observe(change, cursor):
+                with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      encoding="utf-8") as watcher:
+                    try:
+                        self.wait_for(lambda: state.exists() and json.loads(state.read_bytes())["cursor"] == cursor)
+                        change()
+                        self.wait_for(lambda: json.loads(state.read_bytes())["cursor"] != cursor)
+                    finally:
+                        watcher.terminate()
+                        output, errors = watcher.communicate(timeout=5)
+                self.assertFalse(errors, errors)
+                start, event = [json.loads(line) for line in output.splitlines()]
+                self.assertEqual(start["cursor"], cursor)
+                self.assertEqual(event["cursor"], json.loads(state.read_bytes())["cursor"])
+                return event
+
+            try:
+                root = engine.agents["/"]
+                WorkspaceTools(engine, root).tasks([{"path": "project", "task": "Ship the project.", "goal": True}],
+                                                  own_memory="Keep the full goal open.")
+                goal = engine.work.states["/project"].goal["id"]
+                cursor = engine.wait_for_changes(None, 0)["cursor"]
+                added = observe(lambda: engine.set_scheduling_projects(str(workspace), [".", "project"]), cursor)
+                self.assertTrue(added["changes"]["project"]["scheduled"])
+                self.assertEqual(added["changes"]["project"]["goal_task_id"], goal)
+                removed = observe(lambda: engine.set_scheduling_projects(str(workspace), ["."]), added["cursor"])
+                self.assertEqual(removed["changes"]["project"], {"scheduled": False})
+                self.assertEqual(engine.work.states["/project"].goal["id"], goal)
+            finally:
+                server.shutdown()
+                serving.join(3)
+
     def test_watch_reports_a_projects_own_delivery_and_restores_it(self):
         engine = self.harness(hold=True)
         root = engine.agents["/"]

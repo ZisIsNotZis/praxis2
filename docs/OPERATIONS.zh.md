@@ -14,13 +14,14 @@ python -m praxis2 --port 8787 stop --root /path/to/workspace --drain-seconds 60
 
 `stop` 停止接入新轮次，让在途动作写完。原主进程退出后确认监听端口关闭。仅保留界面时用原根目录和 `serve --hold`，继续时移除该开关。长期运行用持久用户级单元。保留受管命令时设置 `KillMode=process`。恢复使用原工作区，核对任务、调度范围、观察游标和仍存活的受管 PID。API 刚启动未应答时复查同一主进程。用 `wait --seconds 1` 返回预期工作区判定就绪。
 
-本机 Vibe 的服务是 `praxis2-vibe-portfolio-slot7.service`，根目录为 `/mnt/d/vibe`，端口 18801。服务以 `--resume-project-scope` 接回已保存范围。独立观察单元是持久用户单元 `praxis2-portfolio-observer.service`，与主服务都使用本仓的 `.venv`。游标保存在本机 `praxis2/portfolio/observer/state.json`。暂停后若观察单元被冻结，确认 Harness 就绪后用 `systemctl --user thaw praxis2-portfolio-observer.service` 继续。
+本机 Vibe 的服务是 `praxis2-vibe-portfolio-slot7.service`，根目录为 `/mnt/d/vibe`，端口 18801。服务以 `--resume-project-scope` 接回已保存范围。独立观察单元 `praxis2-portfolio-observer.service` 用本仓 `.venv` 运行 `watch`，游标在 Vibe 的 `.praxis2/observer.json`。暂停后若观察单元被冻结，确认 Harness 就绪后用 `systemctl --user thaw praxis2-portfolio-observer.service` 继续。
 
 后台服务使用自己的 PATH。工具找不到时，从受管命令核对版本与路径。应用入口可用 `serve --entry-skill NAME`。绑定工作区根的 `SKILL.md` 时加 `--entry-skill-root`。有效入口和冲突来源见 `/api/overview`。轮次边界可用 `reload-instructions --root ROOT --drain-seconds 30` 重读常驻指令。它保留任务、观察与进程。技能目录和 Python 代码目前随服务启动加载。
 
 ## 观察与调度
 
 - `watch --follow-restarts ROOT` 等待调度范围内的顶层交付、相关顶层消息、任务和线路变化，用 `--cursor` 接续。要跟踪已移出调度范围的项目，或看某项目收到的子级事件，用 `--path PROJECT` 并沿用该路径的游标。HTTP `GET /api/watch` 平稳超时返回 `changed: false` 和空 `projects`，保持游标继续等。轮询超时或服务排空不代表任务结束。
+- `watch --follow-restarts ROOT --state-file FILE` 持续输出组合变化，每行一条 JSON。交付、线路等待与恢复、全项目目标和调度范围变化写入日志，快照游标随事件保存。观察器重启时从该文件接续。
 - `own_delivery_row` 是本目录交付，`delivery_row` 也含子级交付，`agent_message_row` 指最新同伴消息。有开放的全项目工单时，`goal_task_id` 指向它。切片交付时可从同一回执看到目标仍在。用 `/api/trajectory?path=PROJECT&before=N&limit=1` 查对应目录回执，`N` 为零基行号加一。观察事件本身无需发模型请求。
 - `wait --path PROJECT --seconds 45` 等该目录及下级的空闲摘要，`--details` 查完整视图。因额度和冷却暂时不可用时，`available_at` 是已知最早候选时间，可能早于真正恢复。实际成功以新线路用量回执为准。
 - `status`、`tail --path PROJECT`、`routes --path PROJECT`、`chatml --path PROJECT` 用于下钻。工作台侧栏可用 `/api/status?view=sidebar&notes=metadata`，需要时用 `/api/memory` 读单个便签。请求材料、原生附件、轨迹和工具数据默认留在本地。

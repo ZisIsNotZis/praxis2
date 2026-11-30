@@ -21,7 +21,7 @@ from .routing import Router
 from .migrate import adopt
 from .runtime import Harness
 from .server import MAX_WAIT_SECONDS, Server, bounded_wait_seconds
-from .tools import ToolError
+from .tools import ToolError, write_atomic
 
 def positive_cny(value):
     try:
@@ -61,7 +61,7 @@ def client(port, route, params=None, body=None, *, timeout=10):
         raise InstanceUnavailable(f"Praxis2 is not reachable on port {port}: {reason}") from None
 
 
-def watch_project(port, *, path=None, cursor=None, follow_root=None):
+def watch_project(port, *, path=None, cursor=None, follow_root=None, initial=False):
     params = {} if path is None else {"path": path}
     root = str(follow_root.resolve()) if follow_root is not None else None
     if root is not None:
@@ -86,6 +86,8 @@ def watch_project(port, *, path=None, cursor=None, follow_root=None):
             if root is not None and reply.get("workspace") != root:
                 raise SystemExit("The watch response did not identify the expected workspace.")
             if cursor is None and (root is None or not reply["stopping"]):
+                if initial:
+                    return reply
                 cursor = reply["cursor"]
                 delay = 1
                 continue
@@ -96,6 +98,49 @@ def watch_project(port, *, path=None, cursor=None, follow_root=None):
                 continue
         sleep(delay)
         delay = min(delay * 2, 10)
+
+
+def observe_portfolio(port, root, state_file):
+    """Stream portfolio milestones and save the cursor between observer restarts."""
+    root = root.resolve()
+    try:
+        snapshot = json.loads(state_file.read_bytes())
+    except FileNotFoundError:
+        snapshot = watch_project(port, follow_root=root, initial=True)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"Could not read the saved watch: {exc}") from None
+    if not isinstance(snapshot, dict) or snapshot.get("workspace") != str(root):
+        raise SystemExit("The saved watch does not belong to the expected workspace.")
+    if not isinstance(snapshot.get("cursor"), str) or not isinstance(snapshot.get("projects"), dict):
+        raise SystemExit("The saved watch is missing its cursor or projects.")
+
+    def save(event):
+        write_atomic(state_file, json.dumps(event, ensure_ascii=False).encode())
+
+    save(snapshot)
+    print(json.dumps({"cursor": snapshot["cursor"], "watching": sorted(set(snapshot["projects"]) - {"."})},
+                     ensure_ascii=False), flush=True)
+    while True:
+        event = watch_project(port, cursor=snapshot["cursor"], follow_root=root)
+        previous, current = snapshot["projects"], event["projects"]
+        changes = {name: {"scheduled": False} for name in sorted(previous.keys() - current.keys())}
+        for name, state in current.items():
+            before = previous.get(name)
+            delta = {"scheduled": True} if before is None else {}
+            before = before or {}
+            fields = ("resumed_at_row", "own_delivery_row", "route", "waiting_since_row", "available_at",
+                      "paused", "retired", "goal_task_id")
+            if name == ".":
+                fields += ("agent_message_row",)
+            delta.update({key: state.get(key) for key in fields if state.get(key) != before.get(key)})
+            if before.get("tasks") and not state["tasks"]:
+                delta["tasks"] = []
+            if delta:
+                changes[name] = delta
+        if changes:
+            print(json.dumps({"cursor": event["cursor"], "changes": changes}, ensure_ascii=False), flush=True)
+        save(event)
+        snapshot = event
 
 
 def main():
@@ -173,6 +218,8 @@ def main():
     watch.add_argument("--cursor", help="Resume from a cursor returned by a prior watch.")
     watch.add_argument("--follow-restarts", type=Path, metavar="ROOT",
                        help="Keep waiting across restarts of this workspace.")
+    watch.add_argument("--state-file", type=Path, metavar="FILE",
+                       help="Continuously print portfolio changes as JSON lines and keep the saved cursor.")
     wait = sub.add_parser("wait", help="Wait until all scheduled Agent work and managed processes are idle.")
     wait.add_argument("--seconds", type=float, metavar="SECONDS", default=30,
                       help=f"Return after at most {MAX_WAIT_SECONDS} seconds, even if work is still active.")
@@ -290,6 +337,11 @@ def main():
             body["projects"] = args.project
         reply = client(args.port, args.command, body=body, timeout=args.drain_seconds + 10)
     elif args.command == "watch":
+        if args.state_file is not None:
+            if args.follow_restarts is None or args.path is not None or args.cursor is not None:
+                parser.error("--state-file requires --follow-restarts and observes the whole portfolio.")
+            observe_portfolio(args.port, args.follow_restarts, args.state_file)
+            return
         reply = watch_project(args.port, path=args.path, cursor=args.cursor, follow_root=args.follow_restarts)
     elif args.command == "wait":
         try:
