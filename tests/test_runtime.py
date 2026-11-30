@@ -1033,6 +1033,23 @@ class RuntimeTest(unittest.TestCase):
         with self.assertRaisesRegex(ToolError, "Skill not found"):
             tools.skill("renamed-skill")
 
+    def test_skill_catalog_preserves_discovery_without_inlining_the_full_description(self):
+        folder = Path(self.folder.name)
+        description = "Check a published handoff. " + "Additional examples. " * 100 + "Final discovery detail."
+        path = folder / "SKILL.md"
+        path.write_text(f"---\nname: handoff-review\ndescription: \x22{description}\x22\n---\nFull instructions.",
+                        encoding="utf-8")
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        skill = next(tool["function"] for tool in engine.tool_specs(root) if tool["function"]["name"] == "skill")
+        hint = next(line for line in skill["description"].splitlines() if line.startswith("- handoff-review: "))
+        self.assertIn("Check a published handoff.", hint)
+        self.assertLess(len(hint), 270)
+        self.assertNotIn("Final discovery detail.", hint)
+        loaded = WorkspaceTools(engine, root).skill("handoff-review")
+        self.assertIn("Final discovery detail.", loaded)
+        self.assertIn("Full instructions.", loaded)
+
     def test_skill_can_be_retried_after_a_batch_has_no_room_for_the_full_text(self):
         folder = Path(self.folder.name)
         (folder / "SKILL.md").write_text("---\nname: guided-chat\n---\n"

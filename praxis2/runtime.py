@@ -15,6 +15,7 @@ import posixpath
 import random
 import re
 from reprlib import Repr
+from textwrap import shorten
 import threading
 import time
 from copy import deepcopy
@@ -46,6 +47,7 @@ CREDENTIALS_RECHECK_S = 3
 CONCURRENCY_RECOVERY_S = 120
 REFERENCE_MIN_CHARS = 256
 PRIVATE_NOTE_INLINE_CHARS = 32_000
+SKILL_HINT_CHARS = 240
 REPLY_RETRY_EVENTS = frozenset({"empty_reply", "output_limit"})
 RECOVERY_VALUE = Repr()
 RECOVERY_VALUE.maxstring = 160
@@ -795,6 +797,9 @@ class Harness:
                 self.skill_metadata[path] = WorkspaceTools.skill_metadata(path)
             description = self.skill_metadata[path].get("description")
             detail = " ".join(description.split()) if isinstance(description, str) else ""
+            if len(detail) > SKILL_HINT_CHARS:
+                room = SKILL_HINT_CHARS - 1
+                detail = (shorten(detail, width=room, placeholder="") or detail[:room]) + "…"
             descriptions.append(f"- {name}: {detail}" if detail else f"- {name}")
         agent.skill_descriptions = "\n".join(descriptions)
         return agent
