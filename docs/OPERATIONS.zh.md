@@ -59,6 +59,8 @@ python -m praxis2 --port 8787 stop --root /path/to/workspace --drain-seconds 60
 
 操作者默认每 30 分钟读一次聚合摘要。观察器在后台长轮询，子级往来与例行额度变化留在项目内。操作者体验已自审的交付，顺手查看明显异常的文档或文件，用使用者的语言说明落差并交还项目。项目负责补修、脚本和技术证据。只有用户独有的权限、事实或确会改变方向的主观判断才升级。开发者把跨项目复现的根因修进 Praxis2；难解问题只记录能改变下一步的证据、代价和待决选择。
 
+发布前用 `git var GIT_AUTHOR_IDENT` 核对本次提交身份。远端登录和提交身份分别配置。沿用该仓已确认的作者身份时，可用单次命令的 `-c user.name=… -c user.email=…` 指定。
+
 核对公开交付时，用 `git ls-remote --exit-code origin refs/heads/BRANCH` 取远端 SHA。相同 SHA 在本地有对象时可直接检查。确认本地缺对象而 GitHub SSH 拉取超时后，可在仓库的 `.tmp/` 新建临时裸仓，配置同一公共仓库的 HTTPS remote，用有时限的 `git -c http.version=HTTP/1.1 fetch --no-tags --depth=1 --filter=blob:none origin refs/heads/BRANCH:refs/heads/snapshot` 取回。核对 SHA 和验收入口可读再清理临时仓。预期提交变化时先确认发布版本。
 
 完成标记写清交付范围、验收入口、证据、结案理由及依赖。操作者通过交付检查后，核对远端真实提交和可恢复证据，再更新索引和移除 gitlink。确认本地没有独有内容、未归档证据和运行中的使用者后清理项目副本。远端无法读回或证据只在本地时保留副本。历史记录入口见 [归档索引](archive/INDEX.zh.md)。
