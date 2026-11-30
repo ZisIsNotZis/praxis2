@@ -62,8 +62,8 @@ def read_result(record):
     return None, None, None, False
 
 
-def cgroup_membership():
-    for line in Path("/proc/self/cgroup").read_text().splitlines():
+def cgroup_membership(pid="self"):
+    for line in Path(f"/proc/{pid}/cgroup").read_text().splitlines():
         if line.startswith("0::/"):
             return C_GROUP_ROOT / line[4:]
     raise ValueError("No cgroup v2 membership.")
@@ -85,6 +85,18 @@ def task_capacity():
                 if (usage := cgroup_task_usage(group)) is not None
             ]
     return []
+
+
+def command_task_usage(record):
+    token = record.get("exit_token")
+    if not sys.platform.startswith("linux") or not isinstance(token, str):
+        return None
+    with suppress(OSError, ValueError):
+        group = cgroup_membership(record["pid"])
+        # A disappeared command can leave a record whose PID now belongs to another group.
+        if group.name == f"praxis2-process-{token}":
+            return cgroup_task_usage(group)
+    return None
 
 
 def cgroup_task_usage(group):

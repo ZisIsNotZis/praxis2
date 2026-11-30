@@ -4542,6 +4542,42 @@ Path(sys.argv[1] + '.json').write_text(json.dumps({
         self.assertIn("shared command pool 10 / 12, rejected forks since group creation 4", result)
         self.assertNotIn("rejected forks since group creation 100", result)
 
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux cgroup resource check")
+    def test_named_process_status_reports_only_its_own_cgroup_capacity(self):
+        engine = self.harness()
+        root = engine.agents["/"]
+        tools = WorkspaceTools(engine, root)
+        gate = root.directory / "release"
+        def release_probe():
+            gate.touch()
+            self.wait_for(lambda: not engine.processes.running)
+
+        self.addCleanup(release_probe)
+        script = ("from pathlib import Path\nimport time\n"
+                  "while not Path('release').exists(): time.sleep(.05)")
+        with engine.changed:
+            engine.draining = True
+            tools.process("preview", argv=[sys.executable, "-c", script], call_id="start", hard_timeout_s=10)
+            record = engine.processes.named(root, "preview")
+            group = root.directory / f"praxis2-process-{record['exit_token']}"
+            group.mkdir()
+            (group / "pids.current").write_text("80")
+            (group / "pids.max").write_text("192")
+            (group / "pids.events").write_text("max 100\n")
+            (group / "pids.events.local").write_text("max 7\n")
+            with patch("praxis2.process_exit.cgroup_membership", return_value=group) as membership:
+                status = tools.process("preview", action="status", call_id="diagnose")
+                membership.assert_called_once_with(record["pid"])
+                listing = tools.process(action="status", call_id="listing")
+                membership.assert_called_once_with(record["pid"])
+            with patch("praxis2.process_exit.cgroup_membership", return_value=group.parent / "other-group"):
+                unrelated = tools.process("preview", action="status", call_id="stale")
+
+        self.assertIn("Linux command processes and threads: 80 / 192, rejected forks since group creation 7.", status)
+        self.assertNotIn("rejected forks since group creation 100", status)
+        self.assertNotIn("Linux command processes and threads", listing)
+        self.assertNotIn("Linux command processes and threads", unrelated)
+
     def test_process_report_preserves_live_log_and_exit_receipt(self):
         engine = self.harness()
         root = engine.agents["/"]

@@ -388,7 +388,14 @@ class Processes:
                                     "before waiting again.")
                 if wait_for_event and record is not None:
                     self.shorten_default_wait(record)
-                return "Managed processes:\n" + "\n".join(self.describe(agent, item) for item in records)
+                status = "Managed processes:\n" + "\n".join(self.describe(agent, item) for item in records)
+                if record is not None and (capacity := process_exit.command_task_usage(record)) is not None:
+                    current, maximum, rejected = capacity
+                    status += f"\nLinux command processes and threads: {current} / {maximum}"
+                    if rejected is not None:
+                        status += f", rejected forks since group creation {rejected}"
+                    status += "."
+                return status
             if action == "spawn":
                 if record is not None:
                     raise ToolError(f'A running process named "{name}" already exists here.\n'
