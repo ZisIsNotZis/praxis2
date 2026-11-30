@@ -4255,20 +4255,19 @@ Path(sys.argv[1] + '.json').write_text(json.dumps({
             self.wait_for(lambda: any(r.get("process_exit_name") == tag for r in agent.rows))
             return json.loads((agent.directory / (tag + ".json")).read_text())
 
-        with tempfile.TemporaryDirectory() as temporary:
-            with patch("praxis2.processes.tempfile.gettempdir", return_value=temporary):
-                first = verify(root, "first", "parent")
-                peer = verify(child, "peer", "child")
-                self.assertNotEqual(first["temporary"], peer["temporary"])
-                for result in (first, peer):
-                    self.assertEqual(Path(result["temporary"]).parent, Path(temporary).resolve())
-                    self.assertEqual(result["env"], [result["temporary"]] * 3)
-                    self.assertIsNone(result["previous"])
-                engine.close()
-                engine = self.harness(hold=True)
-                recovered = verify(engine.agents["/"], "recovered", "parent again")
-                self.assertEqual(first["temporary"], recovered["temporary"])
-                self.assertEqual(recovered["previous"], "parent")
+        first = verify(root, "first", "parent")
+        peer = verify(child, "peer", "child")
+        for agent, result in ((root, first), (child, peer)):
+            temporary = agent.directory / ".tmp" / "praxis2"
+            self.assertEqual(Path(result["temporary"]), temporary)
+            self.assertEqual(result["env"], [str(temporary)] * 3)
+            self.assertEqual((temporary / ".gitignore").read_text(), "*\n")
+            self.assertIsNone(result["previous"])
+        engine.close()
+        engine = self.harness(hold=True)
+        recovered = verify(engine.agents["/"], "recovered", "parent again")
+        self.assertEqual(first["temporary"], recovered["temporary"])
+        self.assertEqual(recovered["previous"], "parent")
 
     def test_unnamed_process_returns_pid_and_exit_result(self):
         launch = {"role": "assistant", "content": "", "tool_calls": [
@@ -4402,11 +4401,11 @@ Path(sys.argv[1] + '.json').write_text(json.dumps({
         ]}, {"role": "assistant", "content": "Capacity checked."})
         root = engine.agents["/"]
         ram = MagicMock(available=7 * 2**30, total=32 * 2**30)
-        temporary = root.directory / "separate-temp"
+        temporary = root.directory / ".tmp"
+        temporary.mkdir()
         free = {root.directory: 2**30, temporary: 3 * 2**30, Path("/tmp"): 0}
         with patch("praxis2.processes.psutil.virtual_memory", return_value=ram), \
                 patch("praxis2.processes.psutil.cpu_percent", return_value=37) as cpu, \
-                patch("praxis2.processes.tempfile.gettempdir", return_value=str(temporary)), \
                 patch("praxis2.processes.shutil.disk_usage", side_effect=lambda p: MagicMock(free=free[p])):
             engine.user_input(root.path, "Check capacity and current work.")
             self.assertTrue(engine.wait_for_idle(5)["idle"])

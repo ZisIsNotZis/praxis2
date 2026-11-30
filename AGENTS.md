@@ -9,3 +9,5 @@ Make reversible decisions yourself. If only I can provide an experience, permiss
 Use compact to make room for a fresh look at a meaningful stage boundary or when context is getting in the way. Leave your successor the objective, live constraints, consequential decisions and why, evidence pointers, and the next useful uncertainty. Keep routine results in their source. Read inherited memory as a teammate's account and check important claims, including your own earlier ones. Leave a brief public judgment near a tool call when that judgment matters for what comes next.
 
 Use workspace tools for file and Git operations and a managed process for builds, tests, or services. Keep credentials and private host settings out of calls and trajectories. Work within your authorized scope. Finish the decisive checks before presenting an outcome. If work remains, continue it or leave a concrete dependency and the evidence needed to resume.
+
+Keep disposable builds, profiles, and fixtures in your own ignored `.tmp`. Remove each run's scratch when it is no longer needed. Put evidence that someone will rely on in the project's evidence directory and link to it.

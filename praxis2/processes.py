@@ -3,7 +3,6 @@
 from codecs import getincrementaldecoder
 from contextlib import ExitStack, contextmanager, nullcontext, suppress
 from datetime import datetime, timezone
-from hashlib import sha256
 import json
 import logging
 import os
@@ -33,17 +32,22 @@ def incomplete_utf8_bytes(data):
     return len(decoder.getstate()[0])
 
 
+def managed_temp(directory):
+    return directory / ".tmp" / "praxis2"
+
+
 def child_environment(directory):
     env = {key: value for key, value in os.environ.items()
            if not any(word in key.upper() for word in ("API_KEY", "PASSWORD", "SECRET", "TOKEN"))}
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
     env["GIT_TERMINAL_PROMPT"] = "0"
-    # Keep ordinary temporary-file creation in the caller's own directory.
-    # The physical workspace path keeps it stable on restart and reattachment.
-    identity = sha256(os.fsencode(os.path.normcase(directory))).hexdigest()[:16]
-    temporary = Path(tempfile.gettempdir()) / f"praxis2-{identity}"
-    temporary.mkdir(mode=0o700, exist_ok=True)
+    # Keep each owner's managed scratch stable across restarts.
+    temporary = managed_temp(directory)
+    temporary.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with suppress(FileExistsError):
+        with (temporary / ".gitignore").open("x", encoding="utf-8") as ignore:
+            ignore.write("*\n")
     env.update(TMPDIR=str(temporary), TEMP=str(temporary), TMP=str(temporary))
     return env
 
@@ -329,9 +333,9 @@ class Processes:
                 raise ToolError("Process resources accepts only reason.")
             memory = psutil.virtual_memory()
             cpu = psutil.cpu_percent(interval=.1)
-            temporary = None
-            with suppress(OSError):
-                temporary = Path(tempfile.gettempdir())
+            temporary = managed_temp(agent.directory)
+            while temporary != agent.directory and not temporary.is_dir():
+                temporary = temporary.parent
             volumes = [("workspace", agent.directory), ("temp directory", temporary)]
             default_temp = Path("/tmp")
             if os.name != "nt" and default_temp != temporary and default_temp.is_dir():
@@ -339,9 +343,8 @@ class Processes:
             space = []
             for label, directory in volumes:
                 available = "unavailable"
-                if directory is not None:
-                    with suppress(OSError):
-                        available = f"{shutil.disk_usage(directory).free / 2**30:.2f} GiB"
+                with suppress(OSError):
+                    available = f"{shutil.disk_usage(directory).free / 2**30:.2f} GiB"
                 space.append(f"{label} {available}")
             capacity = []
             for label, current, maximum, rejected in process_exit.task_capacity():
