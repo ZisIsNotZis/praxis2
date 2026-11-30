@@ -2839,8 +2839,9 @@ class Harness:
             agent.turn_started_ms = agent.grace_started_ms or time.time_ns() // 1_000_000
             # Local events can arrive after the last model outcome during a route wait.
             previous = agent.rows[agent.last_turn_row] if agent.last_turn_row is not None else {}
+            waiting_for_route = previous.get("model_capacity_wait") or previous.get("route_wait")
             waiting = (self.model.recheck_wait(agent.path)
-                       if isinstance(self.model, RoutedModel) and previous.get("route_wait") else None)
+                       if isinstance(self.model, RoutedModel) and waiting_for_route else None)
             if waiting is None:
                 self.bind_context(agent)
             self.flush(agent)

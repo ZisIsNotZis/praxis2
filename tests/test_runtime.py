@@ -267,6 +267,37 @@ class RuntimeTest(unittest.TestCase):
                 self.assertEqual(sum("Continue the pending work." in (m.get("content") or "")
                                      for m in provider.messages[0]), 1)
 
+    def test_account_limited_route_recheck_does_not_rebuild_input(self):
+        from praxis2.routed_model import RoutedModel
+        from praxis2.routing import Route, Router
+
+        now = time.time()
+        provider = ScriptedModel([
+            ModelError("Account limit", status=429, account_limited=True, retry_after=25),
+            {"role": "assistant", "content": "Recovered."},
+        ])
+        router = Router(Path(self.folder.name) / "routes.json", [Route("plan", provider)], clock=lambda: now)
+        model = RoutedModel(router)
+        with closing(Harness(self.folder.name, model)) as engine:
+            with engine.changed, patch.object(engine, "messages", wraps=engine.messages) as projection:
+                root = engine.agents["/"]
+                engine.user_input("/", "Continue the pending work.")
+                self.assertTrue(engine.changed.wait_for(lambda: root.capacity_wait is not None, 5))
+                failure = root.rows[root.last_turn_row]
+                self.assertEqual(failure["usage"]["route_attempts"][0]["status"], 429)
+                self.assertEqual(projection.call_count, 1)
+                root.transport_retry_at = 0
+                engine.run_turn(root)
+                self.assertEqual(len(provider.messages), 1)
+                self.assertEqual(projection.call_count, 1)
+                now += 30
+                root.transport_retry_at = 0
+                engine.changed.notify_all()
+                self.assertTrue(engine.changed.wait_for(lambda: len(provider.messages) == 2, 5))
+                self.assertEqual(projection.call_count, 2)
+                self.assertEqual(sum("Continue the pending work." in (m.get("content") or "")
+                                     for m in provider.messages[1]), 1)
+
     def test_watch_ignores_quota_polls_until_provider_availability_changes(self):
         from praxis2.routed_model import RoutedModel
         from praxis2.routing import QuotaWindow, Route, Router
