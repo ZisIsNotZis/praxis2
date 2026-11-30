@@ -68,7 +68,7 @@ Responses 匹配已验证的端点、模型和授权作用域，检查精确的�
 
 `python -m praxis2 chatgpt-login` 使用现有已授权的注册入口。自动模式可以重复传入 `--pi-auth-entry` 指定火山账号顺序。用 `routes --path PROJECT --pin LABEL` 固定选择，`--auto` 恢复自动。单线路兼容端点通过 `PRAXIS2_MODEL_BASE_URL` 和 `PRAXIS2_MODEL_ID` 配置。用 `--reasoning-effort` 覆盖档位，在用量回执核对实际发送值。
 
-本机后备可用 `PRAXIS2_AUTO_LOCAL=1` 加入自动模式，并设置 `PRAXIS2_LOCAL_BASE_URL`、`PRAXIS2_LOCAL_MODEL_ID` 和可选的 `PRAXIS2_LOCAL_API_KEY`。端点须为回环地址。该后备和工作台 CLI 直接连接本机，不经过环境变量配置的 HTTP 代理。路由状态默认保存在 `~/.local/state/praxis2/routing.json`，测试可用 `PRAXIS2_ROUTING_STATE` 隔离。
+用 `PRAXIS2_AUTO_DEEPSEEK=0` 将官方按量 DeepSeek 从自动模式的候选和手动可选线路中移出，恢复时设为 `1`。本机后备可用 `PRAXIS2_AUTO_LOCAL=1` 加入自动模式，并设置 `PRAXIS2_LOCAL_BASE_URL`、`PRAXIS2_LOCAL_MODEL_ID` 和可选的 `PRAXIS2_LOCAL_API_KEY`。端点须为回环地址。该后备和工作台 CLI 直接连接本机，不经过环境变量配置的 HTTP 代理。路由状态默认保存在 `~/.local/state/praxis2/routing.json`，测试可用 `PRAXIS2_ROUTING_STATE` 隔离。
 
 ChatGPT 直连不可用时，`PRAXIS2_CHATGPT_HTTPS_PROXY` 可指向已授权回环代理，只用于认证和 Responses。未验证的周额度池或来源维持未知。
 

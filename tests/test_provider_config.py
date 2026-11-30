@@ -172,6 +172,12 @@ class ProviderConfigTest(TestCase):
         self.assertEqual(len(routes), 2)
         self.assertEqual(routes[0].label, "ChatGPT")
 
+    def test_auto_can_exclude_the_official_deepseek_route(self):
+        with patch.dict("os.environ", {**self.env, "PRAXIS2_AUTO_DEEPSEEK": "0"}, clear=True):
+            routes = provider_routes(pi_auth_entries=("volcengine2",))
+            self.assertEqual([route.label for route in routes], ["ChatGPT", "Volcengine (volcengine2)"])
+            self.assertEqual(provider_routes("deepseek")[0].label, "DeepSeek")
+
     def test_local_fallback_requires_opt_in_and_loopback(self):
         env = {**self.env, "PRAXIS2_LOCAL_BASE_URL": "http://127.0.0.1:8000/v1",
                "PRAXIS2_LOCAL_MODEL_ID": "fixture-local"}
