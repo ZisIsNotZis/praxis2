@@ -50,6 +50,18 @@ class WorkState:
     directory_missing: bool = False
     brief_only: bool = False
 
+    def __post_init__(self):
+        # The first release allowed multiple goal markers in a directory.
+        # Preserve their assignments while protecting just the original goal.
+        goal = self.goal
+        for task in self.tasks:
+            if task is not goal:
+                task.pop("goal", None)
+
+    @property
+    def goal(self):
+        return next((task for task in self.tasks if task.get("goal")), None)
+
 
 class Work:
     def __init__(self, engine):
@@ -541,9 +553,9 @@ class Work:
         visible = {task["id"] for task in snapshot["work"]["tasks"] if task["id"] <= cutoff}
         if not state or state.stop or len(selected) != len(task_ids) or not selected <= visible:
             raise ToolError("Complete only distinct assignments visible in this turn.")
-        includes_goal = any(task.get("goal") and task["id"] in selected for task in state.tasks)
+        goal = state.goal
         all_finished = len(selected) == len(state.tasks)
-        if includes_goal:
+        if goal is not None and goal["id"] in selected:
             if not all_finished:
                 raise ToolError("Keep the goal open until every open assignment is ready.")
             if (not single_call or state.commands or self.dependencies(agent)

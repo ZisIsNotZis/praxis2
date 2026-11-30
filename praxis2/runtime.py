@@ -1861,6 +1861,7 @@ class Harness:
             prepared = []
             locations = {}
             brief_paths = set()
+            goal_paths = set()
             state = self.work.states.get(agent.path)
             if state and (state.stop or state.retired):
                 raise ToolError("This Agent is stopping or decommissioned.")
@@ -1923,6 +1924,15 @@ class Harness:
                 goal = item.get("goal", False)
                 if type(goal) is not bool or (goal and (not structured or operation != "run" or brief_only)):
                     raise ToolError('Use goal=true on a project outcome with state="run".')
+                if goal:
+                    label = self.relative_agent_path(agent, path)
+                    existing = self.work.states.get(path)
+                    if existing is not None and existing.goal is not None:
+                        raise ToolError(f'{label} already has full goal #{existing.goal["id"]}. '
+                                        "Omit goal on a slice or update to the existing goal.")
+                    if path in goal_paths:
+                        raise ToolError(f"Provide one full goal for {label} in this batch.")
+                    goal_paths.add(path)
                 locations[path] = location
                 prepared.append((path, task or None, self.check_reason(item.get("reason", reason)), operation, goal))
             if any(op == "withdraw" for _, _, _, op, _ in prepared):
@@ -2769,8 +2779,8 @@ class Harness:
             agent.stop_confirmation = None
             return follow
         dependencies = self.work.dependencies(agent)
-        goal_ids = [task["id"] for task in state.tasks if task.get("goal")]
-        confirmation = "wait" if dependencies else "goal" if goal_ids else "deliver"
+        goal = state.goal
+        confirmation = "wait" if dependencies else "goal" if goal else "deliver"
         if dependencies.keys() == {"paused_subagents"}:
             confirmation = "blocked"
         if agent.stop_confirmation != confirmation:
@@ -2801,8 +2811,7 @@ class Harness:
                            "active Harness-held items stay open.")
             elif confirmation == "goal":
                 assignment_ids = ", ".join(f"#{task['id']}" for task in state.tasks)
-                goals = ", ".join(f"#{goal}" for goal in goal_ids)
-                prompt = (f"Your full goal ({goals}) stays open. Check the actual outcome before closing it. "
+                prompt = (f"Your full goal (#{goal['id']}) stays open. Check the actual outcome before closing it. "
                           f"To deliver the verified whole result, use only compact with all open IDs ({assignment_ids}) "
                           "and give the entry point, evidence, and consequential limits. "
                           "To deliver slices, select their IDs and continue the goal. "

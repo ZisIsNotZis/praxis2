@@ -1523,7 +1523,7 @@ class WorkspaceTools:
         The reviewer sees task and reason. Keep expected results out of both and out of review materials.
         Workspace files remain readable.
         Put each child's specific outcome in its task. When a child owns an ongoing project,
-        set goal=true for the full outcome and close verified slices separately.
+        set goal=true once for the full outcome. Subsequent slices and updates use ordinary assignments.
         Give parallel writers their own output directories. Let one owner integrate shared results.
         Identify children by path. Use IDs from dispatch receipts or live status with history(task_id=...).
         Leave the active assignment list to the harness.

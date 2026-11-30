@@ -1906,6 +1906,41 @@ class RuntimeTest(unittest.TestCase):
         final = self.harness(hold=True)
         self.assertEqual(final.status(final.agents["/project"]), "done")
 
+    def test_only_first_project_goal_is_protected_and_old_duplicate_stays_an_assignment(self):
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        (root.directory / "project").mkdir()
+        first = {"path": "project", "task": "Deliver the project.", "goal": True}
+        second = {"path": "project", "task": "Repair the reproduction command."}
+        duplicate = {**second, "goal": True}
+        with engine.changed:
+            tools = WorkspaceTools(engine, root)
+            with self.assertRaisesRegex(ToolError, "Provide one full goal"):
+                tools.tasks([first, duplicate], own_memory="Review the release.")
+            self.assertNotIn("/project", engine.agents)
+            tools.tasks([first, second], own_memory="Review the release.")
+            child = engine.agents["/project"]
+            state = engine.work.states[child.path]
+            goal, repair = [task["id"] for task in state.tasks]
+            with self.assertRaisesRegex(ToolError, f"already has full goal #{goal}"):
+                tools.tasks([duplicate])
+            # Simulate a journal written before dispatch checked this invariant.
+            state.tasks[-1]["goal"] = True
+            engine.work.save((child.path,))
+        engine.close()
+
+        restored = self.harness(hold=True)
+        root, child = (restored.agents[path] for path in ("/", "/project"))
+        with restored.changed:
+            state = restored.work.states[child.path]
+            self.assertEqual([task["id"] for task in state.tasks], [goal, repair])
+            self.assertEqual(state.goal["id"], goal)
+            self.assertNotIn("goal", state.tasks[-1])
+            self.assertIn(f"goal #{goal}; assignment #{repair}", WorkspaceTools(restored, root).tasks([]))
+            WorkspaceTools(restored, child).compact("The repair now works.", completed_task_ids=[repair])
+            self.assertEqual(restored.work.states[child.path].goal["id"], goal)
+            self.assertNotEqual(restored.status(child), "done")
+
     def test_compact_completes_only_selected_assignments_and_recovers_delivery(self):
         engine = self.harness(hold=True)
         root = engine.agents["/"]
