@@ -8604,8 +8604,10 @@ sys.exit(7)
             try:
                 local_start = "2026-11-25T11:00:00+08:00"
                 cli = [sys.executable, "-X", "utf8", "-B", "-m", "praxis2", "--port", str(server.server_port),
-                       "stats", "--scheduled", "--since", local_start, "--until", end]
-                result = subprocess.run(cli, capture_output=True, encoding="utf-8", timeout=5)
+                       "stats"]
+                bounds = ["--since", local_start, "--until", end]
+                result = subprocess.run([*cli, "--scheduled", *bounds],
+                                        capture_output=True, encoding="utf-8", timeout=5)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 scheduled = json.loads(result.stdout)
                 self.assertEqual(scheduled["paths"], ["child"])
@@ -8631,7 +8633,27 @@ sys.exit(7)
                 self.assertNotIn("reasoning_tokens", historical)
                 self.assertEqual(stats(scope="workspace", until=start)["billing"]["cost_nano"], 1)
 
-                for params in ({"since": ""}, {"since": "2026-11-25"}, {"since": end, "until": start}):
+                with engine.changed:
+                    review = Agent("/child/review", child.directory / "review", child.path)
+                    other = Agent("/childhood", child.directory.parent / "childhood", root.path)
+                    for member, amount in ((review, 500), (other, 900)):
+                        member.directory.mkdir()
+                        engine.agents[member.path] = member
+                        member.activity.record(member.path, row("tool", "", time="2026-11-25T03:50:00Z",
+                                                                billing_nano={"search": amount}))
+                result = subprocess.run([*cli, "--subtree", "child", *bounds],
+                                        capture_output=True, encoding="utf-8", timeout=5)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                subtree = json.loads(result.stdout)
+                self.assertEqual(subtree["scope"], "subtree")
+                self.assertEqual(subtree["paths"], ["child", "child/review"])
+                self.assertEqual(subtree["billing"]["cost_nano"], 1500)
+                self.assertEqual(subtree["model_usage"], direct["model_usage"])
+                self.assertEqual(stats(scope="subtree", path="child")["paths"], subtree["paths"])
+                self.assertEqual(stats(scope="subtree", path=".", since=start, until=end)["billing"]["cost_nano"], 2600)
+
+                for params in ({"since": ""}, {"since": "2026-11-25"}, {"since": end, "until": start},
+                               {"scope": "scheduled", "path": "child"}):
                     with self.subTest(params=params), self.assertRaises(HTTPError) as error:
                         stats(**params)
                     self.assertEqual(error.exception.code, 400)

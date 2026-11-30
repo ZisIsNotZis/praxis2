@@ -227,11 +227,10 @@ class Handler(BaseHTTPRequestHandler):
     @staticmethod
     def statistics(engine, params):
         scope = params.get("scope")
-        if scope is not None:
-            if scope not in {"workspace", "scheduled"}:
-                raise ValueError("Use scope=workspace or scope=scheduled.")
-            if "path" in params:
-                raise ValueError("Choose either a statistics scope or a directory path.")
+        if scope not in {None, "workspace", "scheduled", "subtree"}:
+            raise ValueError("Use scope=workspace, scope=scheduled or scope=subtree.")
+        if scope in {"workspace", "scheduled"} and "path" in params:
+            raise ValueError("Choose either a statistics scope or a directory path.")
         since, until = params.get("since"), params.get("until")
         start, end = stats_bound(since, "since"), stats_bound(until, "until")
         if start is not None and end is not None and start >= end:
@@ -242,6 +241,10 @@ class Handler(BaseHTTPRequestHandler):
                 if start is None and end is None:
                     return agent.activity.diagnostics()
                 agents = [agent]
+            elif scope == "subtree":
+                branch = engine.workspace_agent(params.get("path", ".")).path
+                agents = [agent for agent in engine.agents.values()
+                          if branch == "/" or engine.project_selected(agent.path, (branch,))]
             else:
                 agents = [agent for agent in engine.agents.values()
                           if scope == "workspace" or engine.in_scheduling_scope(agent.path)]
@@ -251,7 +254,7 @@ class Handler(BaseHTTPRequestHandler):
                         "paths": sorted(agent.path.lstrip("/") or "." for agent in agents),
                         **Activity.usage_in_range(activities, start, end)}
             value = Activity.workspace_view(activities, scope=scope)
-            if scope == "scheduled":
+            if scope in {"scheduled", "subtree"}:
                 value["paths"] = sorted(agent.path.lstrip("/") or "." for agent in agents)
             return value
 

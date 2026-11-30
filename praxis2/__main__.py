@@ -187,6 +187,7 @@ def main():
         if name == "stats":
             selection.add_argument("--workspace", action="store_true", help="Summarize all directories.")
             selection.add_argument("--scheduled", action="store_true", help="Summarize directories in the current scheduling scope.")
+            selection.add_argument("--subtree", metavar="PATH", help="Summarize an Agent directory and its descendants.")
             item.add_argument("--since", metavar="TIME", help="Report billing from this ISO 8601 time, inclusive.")
             item.add_argument("--until", metavar="TIME", help="Report billing before this ISO 8601 time.")
         if name == "tail":
@@ -317,6 +318,8 @@ def main():
         params = {"path": args.path}
         if args.workspace or args.scheduled:
             params = {"scope": "workspace" if args.workspace else "scheduled"}
+        elif args.subtree is not None:
+            params = {"scope": "subtree", "path": args.subtree}
         for bound in ("since", "until"):
             if (value := getattr(args, bound)) is not None:
                 params[bound] = value
