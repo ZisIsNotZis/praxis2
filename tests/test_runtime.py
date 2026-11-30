@@ -26,7 +26,7 @@ from urllib.request import Request, urlopen
 
 from praxis2.migrate import adopt
 from praxis2.model import ConcurrencyLimit, CredentialsUnavailable, InsufficientBalance, Model, ModelError, ModelTransportError, context_parts, usage_record
-from praxis2.processes import Processes
+from praxis2.processes import Processes, child_environment
 from praxis2.routed_model import RoutesWaiting
 from praxis2.runtime import Agent, Harness, acquire_lock, row
 from praxis2.server import Handler, Server
@@ -4268,6 +4268,18 @@ Path(sys.argv[1] + '.json').write_text(json.dumps({
         recovered = verify(engine.agents["/"], "recovered", "parent again")
         self.assertEqual(first["temporary"], recovered["temporary"])
         self.assertEqual(recovered["previous"], "parent")
+
+    @unittest.skipIf(os.name == "nt", "Creating a directory symlink may require administrator rights")
+    def test_managed_temp_resolves_an_explicit_backing_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory).resolve()
+            (root / ".tmp").mkdir()
+            backing = root / "backing"
+            backing.mkdir()
+            (root / ".tmp" / "praxis2").symlink_to(backing, target_is_directory=True)
+            env = child_environment(root)
+            self.assertEqual([env[key] for key in ("TMPDIR", "TEMP", "TMP")], [str(backing)] * 3)
+            self.assertEqual((backing / ".gitignore").read_text(), "*\n")
 
     def test_unnamed_process_returns_pid_and_exit_result(self):
         launch = {"role": "assistant", "content": "", "tool_calls": [

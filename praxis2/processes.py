@@ -48,7 +48,9 @@ def child_environment(directory):
     with suppress(FileExistsError):
         with (temporary / ".gitignore").open("x", encoding="utf-8") as ignore:
             ignore.write("*\n")
-    env.update(TMPDIR=str(temporary), TEMP=str(temporary), TMP=str(temporary))
+    # Pass the physical path when the operator chooses a separate filesystem.
+    location = str(temporary.resolve())
+    env.update(TMPDIR=location, TEMP=location, TMP=location)
     return env
 
 
