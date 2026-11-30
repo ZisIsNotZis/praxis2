@@ -1457,8 +1457,9 @@ class WorkspaceTools:
         to discard stdout and stderr before recording. Keep credentials out of argv, stdin and tool messages.
         Each Agent can have one running process per name.
         For verification, run the check directly when possible and use output_chars to trim the preview.
-        When wrapping checks in a shell, capture the required checks' exit status before printing logs
-        or running optional diagnostics. Return failure if any required check failed.
+        In a wrapper, capture each required check's exit status before printing logs or running diagnostics.
+        Compare actual results with the expected outcomes, including controls expected to fail. Return
+        failure when a required check fails unexpectedly or was never run.
         Read the log when the exit receipt omits a detail you need.
         A log read returns its current contents, even if empty. Two consecutive turns that only read the same
         unchanged live log can yield while a reminder or hard timeout is still due. Use wait_for_event to wait
