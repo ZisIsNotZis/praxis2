@@ -180,6 +180,7 @@ class Agent:
     last_model_route: str | None = None
     last_delivery_row: int | None = None
     own_delivery_row: int | None = None
+    work_outcome: str | None = None
     last_agent_message_row: int | None = None
     faults: int = 0
     transport_faults: int = 0
@@ -245,6 +246,7 @@ class Agent:
             self.work_receipts.add(entry["work_id"])
         if kind in {"input", "task_assignment"} and type(task_id := entry.get("task_id")) is int:
             self.task_rows[task_id] = index
+            self.work_outcome = "open"
             if kind == "input" and entry.get("source") == "supervisor":
                 self.supervisor_task_ids.add(task_id)
         elif kind in {"task_delivery", "task_withdrawn"}:
@@ -254,9 +256,13 @@ class Agent:
                 self.task_rows[task_id] = index
         if kind == "agent_message":
             self.last_agent_message_row = index
-        if entry.get("delivery") and entry["role"] == "compact":
+        if kind == "work_withdrawn":
+            self.work_outcome = "withdrawn"
+        if (delivery := entry.get("delivery")) and entry["role"] == "compact":
             self.last_delivery_row = index
             self.own_delivery_row = index
+            if not isinstance(delivery, dict) or not delivery.get("partial"):
+                self.work_outcome = "delivered"
         if entry.get("model_capacity_wait") or entry.get("route_wait"):
             deadline = entry.get("capacity_available_at")
             if self.capacity_wait is None or self.capacity_wait[1] != deadline:
@@ -1026,14 +1032,55 @@ class Harness:
                 busy[parent] = min(busy.get(parent, wall), busy[member.path])
         return running, busy
 
-    @staticmethod
-    def state_name(path, running, busy):
-        return "run" if path in running else "wait" if path in busy else "idle"
+    def agent_states(self, present=None):
+        """Describe execution separately from lifetime activity accounting."""
+        present = self.agents if present is None else present
+        dependencies = {}
+        for record in self.processes.running.values():
+            dependencies.setdefault(record["agent"], []).append(
+                {"kind": "process", "name": record.get("name"), "pid": record.get("pid")})
+        states = {}
+        for agent in reversed(self.agents.values()):
+            path = agent.path
+            if path not in present:
+                continue
+            waiting = dependencies.get(path, [])
+            work = self.work.states.get(path)
+            open_work = self.work.active(path)
+            timer = work and any(memory["due"] is not None for memory in work.memories.values())
+            completed = agent.work_outcome == "delivered" or (
+                agent.work_outcome is None and agent.last_assistant is not None)
+            if self.work.retired(path):
+                status, reason = ("done" if completed else "pause"), "retired"
+            elif agent.active or agent.turn_started_ms is not None:
+                status, reason = "run", "executing"
+            elif agent.paused:
+                status, reason = "pause", "review" if agent.requires_tool_review else "paused"
+            elif not (open_work or agent.wake_at is not None or timer or waiting):
+                if completed:
+                    status, reason = "done", "delivered"
+                else:
+                    status, reason = "pause", agent.work_outcome or "unassigned"
+            elif self.hold or self.turn_draining(path) or not self.in_scheduling_scope(path):
+                status, reason = "pause", "scope" if not self.in_scheduling_scope(path) else "held"
+            elif agent.wake_at is not None:
+                status, reason = "run", self.hold_reason or ("retry" if agent.transport_retry_at else "scheduled")
+            elif waiting:
+                status, reason = "wait", "dependency"
+            elif timer:
+                status, reason = "run", "timer"
+            else:
+                status, reason = "run", "unscheduled"
+            states[path] = {"status": status, "status_reason": reason,
+                            "waiting_for": waiting if status == "wait" else []}
+            if status in {"run", "wait"} and (parent := self.owner_parent(agent)) is not None:
+                # An orphan with no planned wake cannot justify suspending its parent.
+                if reason != "unscheduled":
+                    dependencies.setdefault(parent, []).append({"kind": "agent", "path": path})
+        return states
 
     def status(self, agent):
-        if self.work.retired(agent.path):
-            return "decommissioned"
-        return self.state_name(agent.path, *self.live_state(time.time_ns() // 1_000_000))
+        return self.agent_states()[agent.path]["status"]
 
     @staticmethod
     def assignment_preview(task, head, tail=0):
@@ -1683,18 +1730,22 @@ class Harness:
                                         "resume, reassign, or withdraw work before waiting for a result.")
                 if not children:
                     return "No direct child Agents."
-                running, busy = self.live_state(time.time_ns() // 1_000_000, present)
-                process_owners = {record["agent"] for record in self.processes.running.values()}
-                lines = ["Direct child status:", "run = executing or about to run; wait = still engaged, awaiting an event; "
-                         "idle = no open work in the scheduler. Deliveries arrive separately with the child's evidence."]
+                states = self.agent_states(present)
+                lines = ["Direct child status:", "run = executing or automatically continuing; "
+                         "wait = awaiting a named dependency; pause = suspended; done = delivered. "
+                         "Deliveries arrive separately with the child's evidence."]
                 for child in children:
-                    status = self.state_name(child.path, running, busy)
-                    suffix = []
+                    details = states[child.path]
+                    status = details["status"]
+                    suffix = [self.relative_agent_path(child, dep["path"]) if dep["kind"] == "agent"
+                              else dep["name"] or str(dep["pid"]) for dep in details["waiting_for"]]
+                    if suffix:
+                        suffix = ["waiting for " + ", ".join(suffix)]
+                    elif details["status_reason"] in {"scope", "held", "unscheduled"}:
+                        suffix.append(details["status_reason"])
                     if child.paused:
                         suffix.append("paused for operator review" if child.requires_tool_review else
                                       "paused; parent can resume with a fresh assignment")
-                    if status == "wait" and child.path in process_owners:
-                        suffix.append("managed process active")
                     if child_work := self.work.states.get(child.path):
                         latest = next((task["id"] for task in reversed(child_work.tasks)
                                        if task["issuer"] == agent.path), None)
@@ -1751,9 +1802,10 @@ class Harness:
                 if (operation != "run" or (not structured and task in COMMANDS)) and (
                         target is None or self.work.retired(path)):
                     raise ToolError(f"{self.relative_agent_path(agent, path)} has no commissioned Agent.")
-                if not structured and task == "/compact" and not self.work.active(path) and self.status(target) == "idle":
+                if not structured and task == "/compact" and not self.work.active(path) and not target.active and target.wake_at is None:
                     raise ToolError(f"{self.relative_agent_path(agent, path)} is idle. Append a task to engage it.")
-                if operation == "decommission" and (self.status(target) != "idle" or target.wake_at is not None):
+                if operation == "decommission" and (
+                        path in self.live_state(time.time_ns() // 1_000_000)[1] or target.wake_at is not None):
                     raise ToolError(f'Cannot decommission "{self.relative_agent_path(agent, path)}" while it is running or waiting.')
                 if (operation == "run" and (structured or task not in COMMANDS)
                         and compact is None and not reuse_memory and not brief_only):
@@ -3127,6 +3179,7 @@ class Harness:
             wall = time.time_ns() // 1_000_000
             processes = [self.process_view(record) for record in self.processes.running.values() if record["agent"] in present]
             running, busy = self.live_state(wall, present)
+            execution = self.agent_states(present)
             children = {}
             if previews:
                 for member in self.agents.values():
@@ -3147,8 +3200,7 @@ class Harness:
                 parent = self.owner_parent(agent)
                 state = {"path": agent.path, "parent": parent, "directory": str(agent.directory),
                                "label": posixpath.relpath(agent.path, parent) if parent else str(agent.directory),
-                               "status": ("decommissioned" if self.work.retired(agent.path)
-                                          else self.state_name(agent.path, running, busy)),
+                               **execution[agent.path],
                                "work": deepcopy(self.work.view(agent, children.get(agent.path, ()),
                                                                details=previews, note_text=note_text)),
                                "pending": len(agent.pending), "paused": agent.paused,
@@ -3194,6 +3246,9 @@ class Harness:
             agent["parent"] = path(agent["parent"])
             if "visible_paths" in agent:
                 agent["visible_paths"] = [path(key) for key in agent["visible_paths"]]
+            for dependency in agent["waiting_for"]:
+                if dependency["kind"] == "agent":
+                    dependency["path"] = path(dependency["path"])
             for task in agent["work"].get("tasks", ()):
                 task["issuer"] = path(task["issuer"])
             for child in agent["work"].get("subagents", ()):

@@ -343,7 +343,7 @@ class RuntimeTest(unittest.TestCase):
             with_hold.user_input("/", "Keep this assignment queued.", track_task=True)
             root = with_hold.agents["/"]
             self.assertTrue(with_hold.overview()["scheduling_held"])
-            self.assertEqual(with_hold.status(root), "wait")
+            self.assertEqual(with_hold.status(root), "pause")
             self.assertFalse(with_hold.wait_for_idle(.05)["idle"])
             self.assertEqual(held_model.messages, [])
         finally:
@@ -411,7 +411,7 @@ class RuntimeTest(unittest.TestCase):
                             if not legacy:
                                 engine.user_input("/", "Review the original task.", track_task=True)
                             self.wait_for(lambda: engine.hold_reason == "credentials_unavailable" and not agent.active)
-                            self.assertEqual(engine.status(agent), "wait")
+                            self.assertEqual(engine.status(agent), "run")
                             self.assertFalse(agent.paused)
                             self.assertEqual(model.messages, [])
                             self.assertEqual(sum(r.get("kind") == "error" for r in agent.rows), 1)
@@ -522,7 +522,7 @@ class RuntimeTest(unittest.TestCase):
         self.addCleanup(release_probe.set)
         root = engine.agents["/"]
         self.assertEqual(engine.hold_reason, "balance_insufficient")
-        self.assertEqual(engine.status(root), "wait")
+        self.assertEqual(engine.status(root), "run")
         self.assertFalse(root.paused)
         self.assertEqual(root.faults, 0)
         engine.dispatch_tasks(root, [{"path": "child", "task": "Original child task."}], compact="Coordinate the work.")
@@ -535,7 +535,7 @@ class RuntimeTest(unittest.TestCase):
         retry_now()
         self.assertTrue(probe_started.wait(3))
         self.assertEqual(len(model.messages), 1)
-        self.assertEqual(engine.status(engine.agents["/child"]), "wait")
+        self.assertEqual(engine.status(engine.agents["/child"]), "run")
         release_probe.set()
         self.wait_for(lambda: not root.active and engine.balance_probe is None)
         self.assertEqual(engine.hold_reason, "balance_insufficient")
@@ -794,7 +794,7 @@ class RuntimeTest(unittest.TestCase):
             try:
                 engine.user_input("/", "Please continue when funded.")
                 self.wait_for(lambda: engine.hold_reason == "balance_reserve")
-                self.assertEqual(engine.status(engine.agents["/"]), "wait")
+                self.assertEqual(engine.status(engine.agents["/"]), "run")
                 self.assertEqual(model.messages, [])
                 readings["cny"] = "-0.07"
                 self.wait_for(lambda: engine.hold_reason == "balance_insufficient")
@@ -848,23 +848,23 @@ class RuntimeTest(unittest.TestCase):
                 balance["total_balance"] = "1.00"
                 self.wait_for(lambda: engine.hold_reason == "balance_reserve")
                 now = start + 4
-                self.assertEqual(timing(engine), ("wait", 1000, 4000))
+                self.assertEqual(timing(engine), ("run", 1000, 4000))
             finally:
                 engine.close()
 
             now = start + 5
             resumed = self.harness({"role": "assistant", "content": "Answer."}, hold=True)
-            self.assertEqual(timing(resumed), ("wait", 1000, 5000))
+            self.assertEqual(timing(resumed), ("pause", 1000, 5000))
             self.assertEqual(model.messages, [])
             now = start + 6
             with resumed.changed:
                 resumed.hold = False
                 resumed.schedule(resumed.agents["/"], 0, debounce=True)
             self.assertTrue(resumed.wait_for_idle(3)["idle"])
-            self.assertEqual(timing(resumed), ("idle", 1000, 6000))
+            self.assertEqual(timing(resumed), ("done", 1000, 6000))
             self.assertIn({"role": "user", "content": "Retain my original question."}, resumed.model.messages[0])
             resumed.close()
-            self.assertEqual(timing(self.harness(hold=True)), ("idle", 1000, 6000))
+            self.assertEqual(timing(self.harness(hold=True)), ("done", 1000, 6000))
 
     def wait_for(self, predicate, timeout=3):
         until = time.monotonic() + timeout
@@ -1369,7 +1369,7 @@ class RuntimeTest(unittest.TestCase):
         parent_reply = self.harness_message(engine, 3)
         self.assertIn("Verified the output independently.", parent_reply)
         self.assertEqual(root.last_assistant["content"], "I reviewed the delivery.")
-        self.assertIn("child: idle", WorkspaceTools(engine, root).tasks([]).splitlines())
+        self.assertIn("child: done", WorkspaceTools(engine, root).tasks([]).splitlines())
 
     def test_child_delivery_confirmation_restates_the_parents_own_outcome(self):
         outcome = "Deliver a picture whose action a first-time reader can understand."
@@ -1548,11 +1548,11 @@ class RuntimeTest(unittest.TestCase):
             process = {"agent": stopped.path, "started_at": row("tool", "Started")["time"]}
             with patch.object(working, "active", True), patch.dict(engine.processes.running, {123: process}):
                 report = engine.invoke(root, tools, "status", "tasks", {"tasks": []})
-            self.assertIn("wait = still engaged", report)
+            self.assertIn("wait = awaiting a named dependency", report)
             self.assertIn("Deliveries arrive separately", report)
             self.assertEqual(set(report.splitlines()[2:]),
                              {f"working: run (assignment #{latest})",
-                              f"stopped: wait (paused; parent can resume with a fresh assignment; managed process active; assignment #{other})"})
+                              f"stopped: pause (paused; parent can resume with a fresh assignment; assignment #{other})"})
             self.assertEqual((engine.work.sequence, len(root.rows), root.summary), before)
             nested = engine.agents["/working/nested"]
             with patch.object(type(root.directory), "is_dir", autospec=True, side_effect=Path.is_dir) as probe:
@@ -1995,8 +1995,8 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(engine.model.tool_names[4:6], [set(), set()])
         self.assertEqual(leaf.summary, "Leaf final")
         self.assertEqual(branch.summary, "Branch final")
-        self.assertEqual(engine.status(branch), "decommissioned")
-        self.assertEqual(engine.status(leaf), "decommissioned")
+        self.assertEqual(engine.status(branch), "pause")
+        self.assertEqual(engine.status(leaf), "pause")
         self.assertEqual(engine.work.view(leaf)["memories"], [])
         self.assertEqual(WorkspaceTools(engine, root).resolve("branch/leaf"), leaf.directory)
         self.assertTrue(any(r.get("task_status") == "stopped" and r.get("source") == leaf.path for r in branch.rows))
@@ -2412,7 +2412,7 @@ class RuntimeTest(unittest.TestCase):
             try:
                 child = reopened.agents["/child"]
                 self.assertFalse(reopened.work.active(child.path))
-                self.assertEqual(reopened.status(child), "idle")
+                self.assertEqual(reopened.status(child), "done")
                 self.assertEqual(child.summary, "Verified report.")
                 parent_rows = reopened.agents["/"].rows
                 deliveries = [r for r in parent_rows if r.get("kind") == "task_delivery"]
@@ -2680,7 +2680,7 @@ class RuntimeTest(unittest.TestCase):
         self.wait_for(lambda: member.summary == "Working memory" and not member.active)
         engine.dispatch_tasks(root, [{"path": "project", "task": "/decommission"}])
         self.assertTrue(engine.wait_for_idle(5)["idle"])
-        self.assertEqual(engine.status(member), "decommissioned")
+        self.assertEqual(engine.status(member), "pause")
         self.assertNotIn(directory, engine.locks)
 
         archived = directory.with_name("archived")
@@ -2966,7 +2966,7 @@ class RuntimeTest(unittest.TestCase):
             snapshot = engine.wait_for_idle(0)
             self.assertFalse(snapshot["idle"])
             entry, = snapshot["agents"]
-            self.assertEqual(entry["status"], "wait")
+            self.assertEqual(entry["status"], "run")
             self.assertGreater(entry["wake_in_s"], 0)
             self.assertFalse(engine.work.active("/"))
             self.assertEqual(entry["timing"]["run_since_compact_ms"], 0)
@@ -2994,7 +2994,7 @@ class RuntimeTest(unittest.TestCase):
                 resumed.schedule(resumed.agents["/"], 0)
             done = resumed.wait_for_idle(3)
             self.assertTrue(done["idle"])
-            self.assertEqual(done["agents"][0]["status"], "idle")
+            self.assertEqual(done["agents"][0]["status"], "done")
             timing = done["agents"][0]["timing"]
             self.assertEqual(timing["non_idle_since_compact_ms"], 5000)
             self.assertEqual(timing["run_since_compact_ms"], 0)
@@ -5925,7 +5925,7 @@ sys.exit(7)
         self.assertIsNotNone(second.wake_at)
         self.assertTrue(any("Check the project." in r.get("content", "") for r in second.rows))
         self.assertFalse(second.active)
-        self.assertEqual(engine.status(second), "wait")
+        self.assertEqual(engine.status(second), "pause")
         self.assertNotIn(second.path, {agent.path for agent, _ in engine.scheduled_wakes()})
         self.assertGreater(first.rows.hot_bytes, 0)
         self.assertEqual(second.rows.hot_bytes, 0)
@@ -6382,7 +6382,7 @@ sys.exit(7)
             self.wait_for(lambda: root.storage_retry_at > 0 and not root.active)
             self.assertEqual(len(checks), 1)
             self.assertFalse(root.paused)
-            self.assertEqual(engine.status(root), "wait")
+            self.assertEqual(engine.status(root), "run")
             self.assertFalse(engine.model.messages)
             unavailable.clear()
             self.assertTrue(engine.wait_for_idle(4)["idle"])
@@ -6481,7 +6481,7 @@ sys.exit(7)
         self.assertGreaterEqual(ran_at[0], final_deadline)
         self.assertEqual(len(engine.model.messages), 1)
         self.assertIn({"role": "user", "content": "Last event in the same batch."}, engine.model.messages[0])
-        self.assertEqual(engine.status(agent), "idle")
+        self.assertEqual(engine.status(agent), "done")
 
     def test_restart_grace_uses_the_last_important_event(self):
         now = datetime.now(timezone.utc)
@@ -6521,14 +6521,19 @@ sys.exit(7)
             self.assertEqual(engine.status(worker), "run")
             self.assertEqual(engine.status(project), "wait")
             self.assertEqual(engine.status(root), "wait")
-        self.wait_for(lambda: engine.status(worker) == "idle")
+            overview = engine.workspace_overview(engine.overview(previews=False))
+            waits = {entry["path"]: entry["waiting_for"] for entry in overview["agents"]}
+            self.assertEqual(waits["."], [{"kind": "agent", "path": "project"}])
+            self.assertEqual(waits["project"], [{"kind": "agent", "path": "project/work"}])
+            self.assertEqual(waits["project/work"], [])
+        self.wait_for(lambda: engine.status(worker) == "done")
         with engine.changed:
             engine.processes.running[123] = {"agent": worker.path, "started_at": "2026-11-19T00:00:00+00:00"}
             self.assertEqual([engine.status(member) for member in (root, project, worker)],
                              ["wait", "wait", "wait"])
             engine.processes.running.clear()
             self.assertEqual([engine.status(member) for member in (root, project, worker)],
-                             ["idle", "idle", "idle"])
+                             ["pause", "done", "done"])
 
     def test_projection_keeps_latest_unread_summary_without_rewriting_sent_context(self):
         engine = self.harness()
@@ -7756,17 +7761,17 @@ sys.exit(7)
                 now = start + 3
                 engine.work.memory(root, "second", "Independent reminder.", 30, 1, "")
                 now = start + 7
-                self.assertEqual(dashboard(engine), ("wait", 7000))
+                self.assertEqual(dashboard(engine), ("pause", 7000))
             engine.close()
 
             resumed = self.harness(hold=True)
             root = resumed.agents["/"]
             with resumed.changed:
                 now = start + 12
-                self.assertEqual(dashboard(resumed), ("wait", 12000))
+                self.assertEqual(dashboard(resumed), ("pause", 12000))
                 resumed.work.update_timers(root, resumed.work.states["/"], now)
                 now = start + 15
-                self.assertEqual(dashboard(resumed), ("wait", 15000))
+                self.assertEqual(dashboard(resumed), ("pause", 15000))
                 root.turn_started_ms = now * 1000
                 resumed.work.memory(root, "second", "", 0, 0, "")
                 self.assertTrue(any(row.get("kind") == "wait_time" for row in root.pending))
@@ -7777,7 +7782,7 @@ sys.exit(7)
             now = start + 18
             with recovered.changed:
                 # The expired reminder is still queued for a model turn after both timers have ended.
-                self.assertEqual(dashboard(recovered), ("wait", 18000))
+                self.assertEqual(dashboard(recovered), ("pause", 18000))
                 entries = recovered.agents["/"].rows
                 closed = [r for r in entries if r.get("kind") == "wait_time"]
                 self.assertEqual(len(closed), 2)
@@ -7818,7 +7823,7 @@ sys.exit(7)
                                           usage={"input_through": len(child.rows), "follow": False})])
                 engine.work.finish(child, "delivered", engine.work.sequence, "Reviewed.", engine.snapshot(child))
                 done = timings(engine)
-                self.assertEqual(done["/child"][0], "idle")
+                self.assertEqual(done["/child"][0], "done")
                 self.assertEqual(done["/child"][1]["non_idle_ms"], 10000)
                 self.assertEqual(done["/"][1]["non_idle_since_compact_ms"], 10000)
             engine.close()
@@ -7828,7 +7833,7 @@ sys.exit(7)
             after = timings(reopened)
             self.assertEqual(after["/child"], done["/child"])
             parent_state, parent_timing = after["/"]
-            self.assertEqual(parent_state, "wait")
+            self.assertEqual(parent_state, "pause")
             self.assertEqual(parent_timing["run_since_compact_ms"], 0)
             self.assertEqual(parent_timing["non_idle_since_compact_ms"], 20000)
 

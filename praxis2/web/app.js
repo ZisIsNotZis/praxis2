@@ -249,12 +249,15 @@ function renderCards() {
     path.addEventListener("focus", showPreview, {once: true});
     path.addEventListener("click", () => choose(agent.path));
     name.append(path);
-    const status = element("span", "status " + agent.status, agent.paused ? "paused" :
-      agent.status === "decommissioned" ? "Retired" : agent.status);
+    const status = element("span", "status " + agent.status, agent.status);
     const statusDetails = [];
+    if (agent.status_reason) statusDetails.push(agent.status_reason.replaceAll("_", " "));
+    const dependencies = agent.waiting_for || [];
+    if (dependencies.length) {
+      statusDetails.push("Waiting for " + dependencies.map(item => item.path || item.name || item.pid).join(", "));
+    }
     if (agent.pending) statusDetails.push(agent.pending + " pending writes");
-    if (agent.status === "wait" && agent.model_retry_at != null) {
-      status.textContent = "Waiting";
+    if (agent.model_retry_at != null) {
       statusDetails.push("Next check: " + new Date(agent.model_retry_at * 1000).toLocaleString());
       if (agent.capacity_available_at != null && agent.capacity_available_at > agent.model_retry_at) {
         statusDetails.push("Known retry: " + new Date(agent.capacity_available_at * 1000).toLocaleString());

@@ -24,7 +24,7 @@ python -m praxis2 --port 8787 stop --root /path/to/workspace --drain-seconds 60
 - `own_delivery_row` 是本目录交付，`delivery_row` 也含子级交付，`agent_message_row` 指最新同伴消息。用 `/api/trajectory?path=PROJECT&before=N&limit=1` 查对应目录回执，`N` 为零基行号加一。观察事件本身无需发模型请求。
 - `wait --path PROJECT --seconds 45` 等该目录及下级的空闲摘要，`--details` 查完整视图。因额度和冷却暂时不可用时，`available_at` 是已知最早候选时间，可能早于真正恢复。实际成功以新线路用量回执为准。
 - `status`、`tail --path PROJECT`、`routes --path PROJECT`、`chatml --path PROJECT` 用于下钻。工作台侧栏可用 `/api/status?view=sidebar&notes=metadata`，需要时用 `/api/memory` 读单个便签。请求材料、原生附件、轨迹和工具数据默认留在本地。
-- `set-projects --root ROOT --project FIRST --project SECOND --drain-seconds 30` 替换显式调度范围，保留移出项目的工作。带 `--resume-project-scope` 时修改会持久化。当前恢复的是已保存范围。四状态及根同伴的主动资源调度是[目标契约](DESIGN.zh.md#调度等待与恢复)。当前版本仍以 `run/wait/idle` 和独立暂停字段表示活动，前端有旧展示标签。尤其要看开放工单和下一次唤醒，单独的旧 `idle` 或 `wait` 无法证明交付或实际依赖。
+- `set-projects --root ROOT --project FIRST --project SECOND --drain-seconds 30` 替换显式调度范围，保留移出项目的工作。带 `--resume-project-scope` 时修改会持久化。当前恢复的是已保存范围。四状态由[调度契约](DESIGN.zh.md#调度等待与恢复)定义。工作台、`/api/status` 和派工状态使用 `run/wait/pause/done`；`status_reason` 提供原因，`waiting_for` 列出子级路径或进程。旧轨迹保留历史标签。无唤醒开放任务可标为 `unscheduled`，自动修复和根同伴的主动资源调度仍待实现。
 
 ## 用量与调试
 
