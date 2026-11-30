@@ -2865,6 +2865,14 @@ class RuntimeTest(unittest.TestCase):
             self.assertIn("Leave the preview available", release)
             self.assertEqual(running["agent"], "/")
             self.assertEqual(running["name"], "child/preview")
+            self.assertEqual(engine.work.dependencies(root)["processes"], ["child/preview"])
+            root_tools = WorkspaceTools(engine, root)
+            engine.invoke(root, root_tools, "background", "process", {
+                "action": "background", "name": "child/preview"})
+            self.assertNotIn("processes", engine.work.dependencies(root))
+            self.assertTrue(engine.process_view(running)["background"])
+            with self.assertRaisesRegex(ToolError, "separate finite check"):
+                root_tools.process(name="child/preview", action="status", wait_for_event=True, call_id="wait")
             self.assertFalse(engine.work.dependencies(child))
             self.assertTrue(any(r.get("kind") == "process_ended" for r in child.rows))
         engine.close()
@@ -2874,13 +2882,18 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(moved["agent"], "/")
         self.assertEqual(moved["output"], running["output"])
         self.assertEqual(moved["name"], "child/preview")
+        self.assertTrue(moved["background"])
+        self.assertNotIn("processes", reopened.work.dependencies(root))
         self.assertIn(moved["pid"], root.activity.process_starts)
         with reopened.changed:
             reopened.processes.kill(root, moved["pid"])
         self.wait_for(lambda: any("harness no longer tracks it" in r["content"] and "child/preview" in r["content"]
                                   for r in root.rows), timeout=8)
         self.assertNotIn(moved["pid"], root.activity.process_starts)
-        self.assertEqual(sum(r.get("process_exit_name") == "child/preview" for r in root.rows), 1)
+        exit_receipts = [r for r in root.rows if r.get("process_exit_name") == "child/preview"]
+        self.assertEqual(len(exit_receipts), 1)
+        self.assertIsNone(exit_receipts[0]["priority"])
+        self.assertTrue(exit_receipts[0]["background_process"])
         self.assertFalse(any(r.get("process_exit_name") for r in reopened.agents["/child"].rows))
         self.assertEqual(reopened.model.messages, [])
         reopened.stop_when_idle(str(reopened.root), 5)

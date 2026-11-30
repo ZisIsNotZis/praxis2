@@ -217,7 +217,8 @@ class Work:
         for child in self.children(agent):
             if self.active(child.path):
                 (paused if child.paused else children).append(self.engine.relative_agent_path(agent, child.path))
-        processes = [str(process.get("name") or process["pid"]) for process in self.processes(agent)]
+        processes = [str(process.get("name") or process["pid"]) for process in self.processes(agent)
+                     if not process.get("background")]
         timers = [name for name, memory in state.memories.items() if memory["due"] is not None] if state else []
         return {kind: values for kind, values in (("subagents", children), ("paused_subagents", paused),
                                                   ("processes", processes), ("timers", timers)) if values}

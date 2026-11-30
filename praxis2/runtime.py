@@ -54,6 +54,7 @@ RECOVERY_VALUE.maxlist = 4
 
 def is_confirmation_event(entry):
     return (entry["role"] == "user" and entry.get("kind") not in REPLY_RETRY_EVENTS
+            and not entry.get("background_process")
             and not (entry.get("kind") == "memory" and entry.get("priority") is None))
 
 
@@ -1093,8 +1094,9 @@ class Harness:
         present = self.agents if present is None else present
         dependencies = {}
         for record in self.processes.running.values():
-            dependencies.setdefault(record["agent"], []).append(
-                {"kind": "process", "name": record.get("name"), "pid": record.get("pid")})
+            if not record.get("background"):
+                dependencies.setdefault(record["agent"], []).append(
+                    {"kind": "process", "name": record.get("name"), "pid": record.get("pid")})
         states = {}
         for agent in reversed(self.agents.values()):
             path = agent.path
@@ -1206,7 +1208,8 @@ class Harness:
 
     @staticmethod
     def process_view(record):
-        return {key: record.get(key) for key in ("agent", "name", "pid", "argv", "cwd", "started_at", "output", "reason", "retained")}
+        return {key: record.get(key) for key in (
+            "agent", "name", "pid", "argv", "cwd", "started_at", "output", "reason", "retained", "background")}
 
     @staticmethod
     def context_text(path, snapshot, own_summary=None, own_time=None):
@@ -2746,11 +2749,13 @@ class Harness:
                                "decide whether to resume, reassign, or withdraw their work.")
                 if confirmation == "blocked":
                     prompt += " There is no runnable dependency to wait for."
-                if dependencies.keys() == {"processes"} and self.owner_parent(agent) is not None:
-                    prompt += ("\nYou can deliver once you have no active dependencies. If the work is ready and "
-                               'these processes only keep a preview available, call process(action="handoff", '
-                               'name=...) for each preview process your parent still needs. Handoff keeps the '
-                               "process running under your parent. Keep processes whose results you still need.")
+                if "processes" in dependencies:
+                    prompt += ("\nYou can deliver once you have no active dependencies. "
+                               "For a service you only need to keep available, "
+                               'use process(action="background", name=...).')
+                    if self.owner_parent(agent) is not None:
+                        prompt += (' Use process(action="handoff", name=...) if your parent should manage it.')
+                    prompt += " Keep waiting for processes whose results you still need."
                 prompt += ("\nLook at your active assignments above. What can you investigate, verify, or prepare "
                            "now? Could you resequence independent work so less time is spent waiting? ")
                 if "subagents" in dependencies:

@@ -153,6 +153,7 @@ function processRow(process, depth) {
   name.append(icon, command);
   const started = Date.parse(process.started_at);
   const status = element("span", "status " + process.status, process.status);
+  if (process.background) status.title = "Managed in the background";
   const work = metric("process-time", elapsed(Math.max(0, Date.now() - started)),
     displayTimestamp(new Date(started)));
   work.dataset.started = started;

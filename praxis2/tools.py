@@ -86,7 +86,7 @@ class GitOptions(TypedDict, total=False):
     all: bool
 
 
-ProcessAction = Literal["spawn", "status", "resources", "report", "interrupt", "kill", "handoff"]
+ProcessAction = Literal["spawn", "status", "resources", "report", "interrupt", "kill", "handoff", "background"]
 
 
 def default_process_action(action, argv):
@@ -1410,7 +1410,7 @@ class WorkspaceTools:
         If a fork fails, check shared capacity before retrying. Rejections are group totals.
         This action accepts only reason.
         At spawn, choose a short name or use the process ID returned in the receipt.
-        Give that name or ID for report, interrupt, kill or handoff.
+        Use that name or ID to manage the running process.
         Spawn takes argv without a shell and path as cwd (default .).
         Each command gets its own temporary directory. Linux removes it on verified exit.
         Put results you need afterwards in your project and include their paths in the receipt.
@@ -1445,6 +1445,9 @@ class WorkspaceTools:
         Handoff takes a direct parent (default)
         or engaged child path. The name gets the source path as seen by the recipient and a suffix on collision.
         Use the name returned by handoff.
+        Use action="background" on a running preview or service you are keeping available.
+        It stays managed and transferable. Its progress and exit do not wake you or hold your work.
+        Use a separate finite check for readiness or other results you need.
         """
         action = default_process_action(action, argv)
         if action not in get_args(ProcessAction):

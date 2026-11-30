@@ -45,7 +45,7 @@ python -m praxis2 --port 8787 stop --root /path/to/workspace --drain-seconds 60
 
 受管命令的 `TMPDIR`、`TEMP` 和 `TMP` 各指向所属目录忽略的 `.tmp/praxis2/run-…`。Linux 监督器确认后代退出后，会在写退出回执前清理这一目录，即使 Harness 当时离线。无法确认后代已退出、平台缺少进程树监督或清理失败时，回执会指出保留目录。需要沿用到下一条命令的产物由项目在自己的目录内显式管理，不能留在默认的单轮临时目录。先确认本轮命令及其后代已退出，再清理临时产物。失败只留定位所需证据。项目产物和决定回到所属仓。根目录只承载组合层自身的索引、调度和证据。已登记的同伴目录和轨迹按身份保全，不能当成构建缓存清掉。
 
-- 用命名的 `process(action="status", name=...)` 查进程和退出回执。有限验收设置调用时限和整轮截止时间。Linux 的 `hard_timeout_s` 由监督器执行，Harness 离线时仍有效。长期预览用独立的有界探活。保留的跨系统子进程由启动脚本清场。
+- 用命名的 `process(action="status", name=...)` 查进程和退出回执。有限验收设置调用时限和整轮截止时间。Linux 的 `hard_timeout_s` 由监督器执行，Harness 离线时仍有效。长期预览用独立的有界探活。对只需保持可用的进程设 `process(action="background", name=...)`，它仍可查看、交接和停止，退出也留回执。保留的跨系统子进程由启动脚本清场。
 - POSIX 监督器原子记录退出，正常恢复会接回未读日志和退出码。历史进程、Windows 停机期间退出或无法写回执时，先查同次落盘证据。工作区工具会保护运行中的 cwd、日志和恢复文件。绕开工具清理会损失这层保护。
 - `output_chars=0` 只关预览，`capture_output=false` 才丢弃 stdout 和 stderr，退出回执保留。大下载应报告字节进度，日志、下载和结果分别有归属。
 - `process(action="resources")` 查真实临时目录磁盘和任务数。Linux cgroup v2 的 `PRAXIS2_PROCESS_TASK_LIMIT` 控制单命令，`PRAXIS2_PROCESS_TASK_POOL_LIMIT` 控制共享池，系统服务的 `TasksMax` 仍生效。重新启用 pids 控制器会重置内核拒绝计数，需要跨更新比较时先保留旧读数。

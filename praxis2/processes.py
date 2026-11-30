@@ -386,13 +386,17 @@ class Processes:
                 records = self.engine.work.processes(agent) if name is None else [record] if record else []
                 if not records:
                     if wait_for_event:
-                        if any((exited := pending.get("process_exit_name")) is not None
+                        if any(not pending.get("background_process")
+                               and (exited := pending.get("process_exit_name")) is not None
                                and (name is None or exited == name) for pending in agent.pending):
                             return "The process exited during this turn. Its exit result will follow."
                         raise ToolError("No matching managed process to wait for. Look for its exit event. "
                                         "If the result is your next step, set wait_for_event=true on the spawn itself.")
                     return f'No managed process named "{name}".' if name is not None else "No managed processes."
-                if (wait_for_event and all(item.get("warned") and not item.get("hard_timeout_s") for item in records)
+                waitable = [item for item in records if not item.get("background")]
+                if wait_for_event and not waitable:
+                    raise ToolError("The selected processes are kept in the background. Use a separate finite check.")
+                if (wait_for_event and all(item.get("warned") and not item.get("hard_timeout_s") for item in waitable)
                         and agent.wake_at is None and not self.engine.work.can_wait(agent)):
                     raise ToolError("The process already sent its soft timeout reminder and has no hard deadline. "
                                     "Check its output, choose whether it should continue, or schedule a reminder "
@@ -413,13 +417,17 @@ class Processes:
                                     f'Existing record: {self.describe(agent, record)}')
                 return self.start(agent, call_id, tools, argv, cwd=path or ".", name=name, reason=reason,
                                   wait_for_event=wait_for_event, **options)
-            if action not in {"report", "kill", "interrupt", "handoff"}:
+            if action not in {"report", "kill", "interrupt", "handoff", "background"}:
                 raise ToolError("Unknown process action.")
             if argv is not None or (path and action != "handoff") or (options and action != "report"):
                 raise ToolError(f"process action={action} does not accept spawn options.")
             if record is None or not process_identity(record["pid"], record["created"]):
                 raise ToolError(f'No running process named "{name}" owned by this Agent.')
+            if action == "background":
+                return self.keep_in_background(record)
             if action == "report":
+                if record.get("background"):
+                    raise ToolError("Background processes do not send periodic updates. Use status or read the log.")
                 interval = options.get("report_interval_s")
                 if options.keys() != {"report_interval_s"} or type(interval) is not int or interval < 0:
                     raise ToolError("Process report requires only a name and a nonnegative report_interval_s.")
@@ -432,6 +440,19 @@ class Processes:
                 os.killpg(record["pid"], signal.SIGINT)
                 return f'Interrupt requested for "{name}". Its exit will be reported separately.'
             return self.handoff(agent, record, path)
+
+    def keep_in_background(self, record):
+        if not record.get("background"):
+            record["background"] = True
+            try:
+                self.save(self.engine.agents[record.get("journal", record["agent"])])
+            except OSError:
+                record.pop("background")
+                raise
+            self.engine.revision += 1
+            self.engine.changed.notify_all()
+        name = record.get("name") or record["pid"]
+        return f'Keeping "{name}" managed in the background without waiting for its exit.'
 
     def shorten_default_wait(self, record):
         if ("spawn_deadline" in record or not record.get("uses_default_deadline")
@@ -615,7 +636,9 @@ class Processes:
             content += f"\nTemporary files remain at {self.log_label(owner, temporary)}."
         if output:
             content += f"\n{output}"
+        background = record.get("background", False)
         work.emit(owner.path, content + self.release(record), "process", "process", event_id=event_id,
+                  priority=None if background else "high", background_process=background,
                   call_id=record["call_id"], pid=pid, log_path=record["output"], process_exit_name=name,
                   process_release_start=len(content))
         work.save(())
@@ -652,9 +675,12 @@ class Processes:
 
     @staticmethod
     def has_timeout_notice(record):
-        return bool(record.get("deadline") and not record.get("warned") and not record.get("retained"))
+        return bool(record.get("deadline") and not record.get("warned")
+                    and not (record.get("retained") or record.get("background")))
 
     def notice_due(self, record, now, last):
+        if record.get("background"):
+            return None
         if self.has_timeout_notice(record) and now >= record["created"] + record["deadline"]:
             return "timeout"
         if record["interval"] and now >= last + record["interval"]:
