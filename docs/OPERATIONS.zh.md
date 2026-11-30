@@ -49,6 +49,7 @@ python -m praxis2 --port 8787 stop --root /path/to/workspace --drain-seconds 60
 - POSIX 监督器原子记录退出，正常恢复会接回未读日志和退出码。历史进程、Windows 停机期间退出或无法写回执时，先查同次落盘证据。工作区工具会保护运行中的 cwd、日志和恢复文件。绕开工具清理会损失这层保护。
 - `output_chars=0` 只关预览，`capture_output=false` 才丢弃 stdout 和 stderr，退出回执保留。大下载应报告字节进度，日志、下载和结果分别有归属。
 - `process(action="resources")` 查真实临时目录磁盘和任务数。Linux cgroup v2 的 `PRAXIS2_PROCESS_TASK_LIMIT` 控制单命令，`PRAXIS2_PROCESS_TASK_POOL_LIMIT` 控制共享池，系统服务的 `TasksMax` 仍生效。重新启用 pids 控制器会重置内核拒绝计数，需要跨更新比较时先保留旧读数。
+- 多个项目需要轮用一份浏览器等稀缺资源时，由共用资源的负责人约定一个工作区内的锁路径。Linux 可把 `flock --timeout SECONDS LOCK_PATH COMMAND…` 作为受管命令，所有参与者用同一路径包住完整使用过程。等待会留在受管进程里，释放或超时通过退出回执接续。锁文件放在资源所属仓库的忽略目录，所有涉及它的命令退出后再清理。
 - 同时使用 systemd 的 `Delegate=pids`、`DelegateSubgroup=supervisor` 和 `KillMode=process` 时，可用 `python -m praxis2.systemd_tasks park STATE` 作 `ExecStopPost`，用 `python -m praxis2.systemd_tasks start STATE COMMAND…` 启动。每个用户单元用自己的持久运行目录状态文件。钩子在保留旧受管命令的情况下接回控制器和上限。
 
 ## Vibe 实跑
