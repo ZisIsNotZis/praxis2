@@ -8691,7 +8691,7 @@ sys.exit(7)
             engine.scheduling_projects = frozenset({child.path})
             root.activity.record(root.path, row("tool", "", time="2026-11-25T02:59:59Z", billing_nano={"fetch": 1}))
             root.activity.record(root.path, row("_meta", "", time="2026-11-25T03:30:00Z", kind="usage",
-                                                usage={"billing_nano": {"output": 200}}))
+                                                usage={"billing_nano": {"output": 200}, "thinking_enabled": False}))
             child.activity.record(child.path, row("tool", "", time="2026-11-25T03:40:00Z", billing_nano={"search": 700}))
             child.activity.record(child.path, row("tool", "", time=end, billing_nano={"search": 1000}))
             child.activity.record(child.path, row("_meta", "", time="2026-11-25T04:01:00Z", kind="usage",
@@ -8699,7 +8699,7 @@ sys.exit(7)
                                                          "prompt_tokens": 100, "cache_hit_tokens": 60,
                                                          "route": "fixture", "model": "model-a",
                                                          "reasoning_effort": "medium", "completion_tokens": 20,
-                                                         "reasoning_tokens": 0, "compacted": True,
+                                                         "reasoning_tokens": 0, "compacted": True, "thinking_enabled": True,
                                                          "billing_nano": {"input_hit": 300}}))
             child.activity.record(child.path, row("_meta", "", time="2026-11-25T03:20:00Z", kind="error",
                                                   usage={"prompt_tokens": 200, "cache_hit_tokens": 80,
@@ -8741,10 +8741,12 @@ sys.exit(7)
                 self.assertEqual((group["completion_tokens"], group["completion_tokens_samples"]), (27, 2))
                 self.assertEqual((group["reasoning_tokens"], group["reasoning_tokens_samples"]), (0, 1))
                 self.assertEqual((group["compacted_turns"], group["compacted_turns_samples"]), (1, 1))
+                self.assertEqual((group["thinking_disabled_requests"], group["thinking_disabled_requests_samples"]), (0, 1))
                 workspace = stats(scope="workspace", since=start, until=end)
                 self.assertEqual(workspace["billing"]["cost_nano"], 1200)
                 historical, = [item for item in workspace["model_usage"] if item["route"] is None]
                 self.assertNotIn("reasoning_tokens", historical)
+                self.assertEqual((historical["thinking_disabled_requests"], historical["thinking_disabled_requests_samples"]), (1, 1))
                 self.assertEqual(stats(scope="workspace", until=start)["billing"]["cost_nano"], 1)
 
                 with engine.changed:

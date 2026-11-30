@@ -422,7 +422,7 @@ class Model:
         cost = token_cost(stats, wall_started, time.time_ns() // 1_000_000)
         if cost is not None:
             stats["billing_nano"] = cost
-        if self.deepseek:
+        if "thinking" in body:
             stats["thinking_enabled"] = thinking
         try:
             choice = payload["choices"][0]

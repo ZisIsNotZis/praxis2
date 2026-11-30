@@ -28,7 +28,7 @@ python -m praxis2 --port 8787 stop --root /path/to/workspace --drain-seconds 60
 
 ## 用量与调试
 
-用 `stats --path PROJECT` 看指定目录本身，`--subtree PROJECT` 合计它和下级目录，`--scheduled` 与 `--workspace` 分别合计当前范围与整个工作区。HTTP 对应 `/api/stats?scope=subtree&path=PROJECT`。用 `--since`、`--until` 限定带时区的 ISO 8601 区间，包含起点，排除终点。比较钱和 token 前先核对 `paths`、线路、档位及已计价覆盖率。按范围相近的可验收结果比较总成本，同时看单位时间的实际付费消耗。时段统计的 `model_usage` 按回执的线路、模型和思考档位汇总请求、失败、输入、缓存、输出、推理和 compact。各字段的 `_samples` 给出实测覆盖，缺测项省略。它只含模型用量回执，工具计费见同一时段的 `billing`。
+用 `stats --path PROJECT` 看指定目录本身，`--subtree PROJECT` 合计它和下级目录，`--scheduled` 与 `--workspace` 分别合计当前范围与整个工作区。HTTP 对应 `/api/stats?scope=subtree&path=PROJECT`。用 `--since`、`--until` 限定带时区的 ISO 8601 区间，包含起点，排除终点。比较钱和 token 前先核对 `paths`、线路、档位及已计价覆盖率。按范围相近的可验收结果比较总成本，同时看单位时间的实际付费消耗。时段统计的 `model_usage` 按回执的线路、模型和思考档位汇总请求、失败、输入、缓存、输出、推理和 compact。各字段的 `_samples` 给出实测覆盖，缺测项省略。`thinking_disabled_requests` 只统计回执明确记录已关闭思考的请求，空档位还可能是供应商未记录。它只含模型用量回执，工具计费见同一时段的 `billing`。
 
 | 排查 | 首选证据 |
 | --- | --- |

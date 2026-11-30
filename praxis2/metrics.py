@@ -140,6 +140,7 @@ class Sample:
     reasoning: int | None = None
     compacted: bool | None = None
     failed: bool = False
+    thinking_enabled: bool | None = None
 
     @classmethod
     def from_usage(cls, usage, start, end, *, failed):
@@ -147,7 +148,7 @@ class Sample:
         model_key = model_identity(*(value if type(value) is str else None for value in identity))
         return cls(start, usage.get("prompt_tokens"), usage.get("cache_hit_tokens"), token_cost(usage, start, end),
                    model_key, usage.get("completion_tokens"), usage.get("reasoning_tokens"),
-                   usage.get("compacted"), failed)
+                   usage.get("compacted"), failed, usage.get("thinking_enabled"))
 
     def totals(self):
         measured = isinstance(self.prompt, int) and isinstance(self.hit, int)
@@ -246,6 +247,8 @@ class Activity:
                     ("prompt_tokens", sample.prompt), ("cache_hit_tokens", sample.hit),
                     ("completion_tokens", sample.output), ("reasoning_tokens", sample.reasoning),
                     ("compacted_turns", int(sample.compacted) if type(sample.compacted) is bool else None),
+                    ("thinking_disabled_requests", int(not sample.thinking_enabled)
+                     if type(sample.thinking_enabled) is bool else None),
                 ):
                     if type(value) is int:
                         group[key] += value
