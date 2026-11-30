@@ -14,7 +14,7 @@ python -m praxis2 --port 8787 stop --root /path/to/workspace --drain-seconds 60
 
 `stop` 停止接入新轮次，让在途动作写完。原主进程退出后确认监听端口关闭。仅保留界面时用原根目录和 `serve --hold`，继续时移除该开关。长期运行用持久用户级单元。保留受管命令时设置 `KillMode=process`。恢复使用原工作区，核对任务、调度范围、观察游标和仍存活的受管 PID。API 刚启动未应答时复查同一主进程。用 `wait --seconds 1` 返回预期工作区判定就绪。
 
-本机 Vibe 的服务是 `praxis2-vibe-portfolio-slot7.service`，根目录为 `/mnt/d/vibe`，端口 18801。服务以 `--resume-project-scope` 接回已保存范围。独立观察单元是 `praxis2-portfolio-observer.service`，游标保存在本机 `praxis2/portfolio/observer/state.json`。暂停后若观察单元被冻结，确认 Harness 就绪后用 `systemctl --user thaw praxis2-portfolio-observer.service` 继续。
+本机 Vibe 的服务是 `praxis2-vibe-portfolio-slot7.service`，根目录为 `/mnt/d/vibe`，端口 18801。服务以 `--resume-project-scope` 接回已保存范围。独立观察单元是持久用户单元 `praxis2-portfolio-observer.service`，与主服务都使用本仓的 `.venv`。游标保存在本机 `praxis2/portfolio/observer/state.json`。暂停后若观察单元被冻结，确认 Harness 就绪后用 `systemctl --user thaw praxis2-portfolio-observer.service` 继续。
 
 后台服务使用自己的 PATH。工具找不到时，从受管命令核对版本与路径。应用入口可用 `serve --entry-skill NAME`。绑定工作区根的 `SKILL.md` 时加 `--entry-skill-root`。有效入口和冲突来源见 `/api/overview`。轮次边界可用 `reload-instructions --root ROOT --drain-seconds 30` 重读常驻指令。它保留任务、观察与进程。技能目录和 Python 代码目前随服务启动加载。
 
