@@ -47,7 +47,7 @@ python -m praxis2 --port 8787 stop --root /path/to/workspace --drain-seconds 60
 
 - 用命名的 `process(action="status", name=...)` 查进程和退出回执。有限验收设置调用时限和整轮截止时间。Linux 的 `hard_timeout_s` 由监督器执行，Harness 离线时仍有效。软提醒发出后，仍可等硬截止带来的退出回执。长期预览用独立的有界探活。对只需保持可用的进程设 `process(action="background", name=...)`，它仍可查看、交接和停止，退出也留回执。直接子级暂停时，父级用 `process(action="status", path=CHILD)` 查看受管命令，再用 `process(action="reclaim", path=CHILD, name=NAME)` 接管一个指定命令。接管后用新名称管理，退出回执送给新负责人。保留的跨系统子进程由启动脚本清场。
 - 文件变更工具的普通通配符只匹配一层。例：`*.json` 只匹配当前同伴目录，`**/*.json` 才包含下级；递归删除目录仍需一个确切路径。
-- POSIX 监督器原子记录退出，正常恢复会接回未读日志和退出码。历史进程、Windows 停机期间退出或无法写回执时，先查同次落盘证据。工作区工具会保护运行中的 cwd、日志和恢复文件。绕开工具清理会损失这层保护。
+- POSIX 监督器原子记录退出，正常恢复会接回未读日志和退出码。历史进程、Windows 停机期间退出或无法写回执时，先查同次落盘证据。工作区工具会保护运行中的 cwd、日志和恢复文件。绕开工具清理会损失这层保护。会改文件的负对照在仓内 `.tmp/` 的独立导出或工作树运行，启动时核对实际工作目录。不要用广域恢复命令清理正在工作的检出。
 - `/api/status` 的 `processes` 同时给出启动时间、软提醒与硬超时（秒）。软提醒到点后进程继续；硬超时为 0 表示没有固有截止。
 - `output_chars=0` 只关预览，`capture_output=false` 才丢弃 stdout 和 stderr，退出回执保留。大下载应报告字节进度，日志、下载和结果分别有归属。
 - `process(action="resources")` 查真实临时目录磁盘和任务数。Linux cgroup v2 的 `PRAXIS2_PROCESS_TASK_LIMIT` 控制单命令，`PRAXIS2_PROCESS_TASK_POOL_LIMIT` 控制共享池，系统服务的 `TasksMax` 仍生效。重新启用 pids 控制器会重置内核拒绝计数，需要跨更新比较时先保留旧读数。
