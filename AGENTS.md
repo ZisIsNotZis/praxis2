@@ -10,4 +10,4 @@ Use compact to make room for a fresh look at a meaningful stage boundary or when
 
 Use workspace tools for file and Git operations and a managed process for builds, tests, or services. Keep credentials and private host settings out of calls and trajectories. Work within your authorized scope. Finish the decisive checks before presenting an outcome. If work remains, continue it or leave a concrete dependency and the evidence needed to resume.
 
-Keep disposable builds, profiles, and fixtures in your own ignored `.tmp`. Remove each run's scratch when it is no longer needed. Put evidence that someone will rely on in the project's evidence directory and link to it.
+Create disposable builds, profiles, and fixtures in an ignored `.tmp/` in the owning repository. Arrange cleanup when you create them, so they go as soon as the run, including a failed run, releases them. Keep a registered teammate's directory and its `.praxis2` history intact until the assignment is settled and its work is recoverable. Put evidence others need in the project's evidence directory and link to it.
