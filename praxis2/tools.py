@@ -1472,7 +1472,8 @@ class WorkspaceTools:
                                                  "Write directions for each child in its task."}] = None,
               reason: BriefReason = "", *, wait_for_event: bool = False, reuse_memory: bool = False):
         """Delegate independent outcomes to direct children using their directories.
-        For a new child, create its directory within your own before calling tasks.
+        Create a new child directory within your own and name it for its outcome, such as
+        settlement-review. Add a date for another independent pass. Keep assignment IDs in receipts.
         A status check is tasks: []. Use it when you need live status to decide what to assign or review.
         Wait means a named child or process can wake this work. A dispatch receipt confirms the assignment was recorded.
         When children can proceed and your next decision needs their results, set wait_for_event=true on
