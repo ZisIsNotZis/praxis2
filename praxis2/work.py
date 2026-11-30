@@ -312,7 +312,8 @@ class Work:
         if agent.path in deferred:
             return
         try:
-            if self.directory_is_missing(agent.log_file.parent) is False:
+            state = self.states.get(agent.path)
+            if not (state and state.directory_missing) and self.directory_is_missing(agent.log_file.parent) is False:
                 self.deliver_event(agent, event)
                 return
         except OSError:
@@ -666,20 +667,38 @@ class Work:
             self.emit(issuer, body, "assignment_directory", path, source_relative=label)
         return True
 
+    def pending_assignments(self):
+        return {(event["path"], event["task_id"]) for event in self.outbox
+                if event["kind"] == "task_assignment" and "task_id" in event}
+
+    @staticmethod
+    def assignment_receipts_missing(agent, task_ids, pending):
+        # The journal owns open assignments. An empty replacement trajectory cannot
+        # inherit them, but a durable outbox event may still legitimately deliver one.
+        return agent is not None and any(
+            task_id not in agent.task_rows and (agent.path, task_id) not in pending for task_id in task_ids)
+
     def check_assignment_directories(self):
         engine = self.engine
         with engine.changed:
             if engine.stop_event.is_set() or engine.draining:
                 return
             self.next_directory_check = time.monotonic() + DIRECTORY_CHECK_S
-            checks = [(path, state, tuple(task["id"] for task in state.tasks), state.directory_missing)
-                      for path in self.states if (state := self.open_directory_assignment(path)) is not None]
+            pending = self.pending_assignments()
+            checks = []
+            for path in self.states:
+                if (state := self.open_directory_assignment(path)) is not None:
+                    task_ids = tuple(task["id"] for task in state.tasks)
+                    unavailable = self.assignment_receipts_missing(engine.agents.get(path), task_ids, pending)
+                    checks.append((path, state, task_ids, state.directory_missing, unavailable))
         updates = []
-        for path, state, task_ids, before in checks:
+        for path, state, task_ids, before, unavailable in checks:
             directory = engine.root / path.lstrip("/")
             missing = self.directory_is_missing(directory)
             if missing is False:
                 missing = self.directory_is_missing(directory / ".praxis2")
+            if missing is False and unavailable:
+                missing = True
             if missing is not None and missing != before:
                 updates.append((path, state, task_ids, before, missing))
         with engine.changed:

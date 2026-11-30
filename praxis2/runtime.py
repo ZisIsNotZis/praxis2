@@ -440,8 +440,10 @@ class Harness:
                 self.work.recover_deliveries()
                 self.processes.restore()
                 self.processes.migrate_retained()
+                self.work.check_assignment_directories()
                 for agent in self.agents.values():
-                    if self.work.retired(agent.path):
+                    state = self.work.states.get(agent.path)
+                    if self.work.retired(agent.path) or (state and state.directory_missing):
                         continue
                     self.bind_context(agent)
                     self.restore_wake(agent)
@@ -1054,6 +1056,8 @@ class Harness:
                 status, reason = ("done" if completed else "pause"), "retired"
             elif agent.active or agent.turn_started_ms is not None:
                 status, reason = "run", "executing"
+            elif work and work.directory_missing:
+                status, reason = "pause", "missing_records"
             elif agent.paused:
                 status, reason = "pause", "review" if agent.requires_tool_review else "paused"
             elif not (open_work or agent.wake_at is not None or timer or waiting):
@@ -1647,6 +1651,11 @@ class Harness:
                     parent_path = parent.path if previous_parent is None else attached[previous_parent].path
                     agent = self.prepare_agent(path, location, parent_path)
                     agent.replay_trajectory()
+                    if (state := self.work.open_directory_assignment(path)) is not None:
+                        pending = self.work.pending_assignments()
+                        if self.work.assignment_receipts_missing(agent, (task["id"] for task in state.tasks), pending):
+                            label = self.relative_agent_path(parent, path)
+                            raise ToolError(f"Restore the work records for {label} before resuming its saved assignments.")
                     attached[location] = agent
                     self.agents[path] = agent
                     state = self.work.states.get(path)
@@ -1741,7 +1750,7 @@ class Harness:
                               else dep["name"] or str(dep["pid"]) for dep in details["waiting_for"]]
                     if suffix:
                         suffix = ["waiting for " + ", ".join(suffix)]
-                    elif details["status_reason"] in {"scope", "held", "unscheduled"}:
+                    elif details["status_reason"] in {"scope", "held", "unscheduled", "missing_records"}:
                         suffix.append(details["status_reason"])
                     if child.paused:
                         suffix.append("paused for operator review" if child.requires_tool_review else
@@ -1787,8 +1796,10 @@ class Harness:
                 path = self.resolve_agent_path(agent, path, require_existing=False)
                 location = self.child_location(agent, path)
                 target = self.agents.get(path)
-                if (operation == "run" and self.work.open_directory_assignment(path) is not None
-                        and self.work.directory_is_missing(location / ".praxis2") is True):
+                open_assignment = self.work.open_directory_assignment(path)
+                if (operation == "run" and open_assignment is not None
+                        and (open_assignment.directory_missing
+                             or self.work.directory_is_missing(location / ".praxis2") is True)):
                     label = self.relative_agent_path(agent, path)
                     raise ToolError(f"Restore the work records for {label} before resuming its saved assignments.")
                 brief_only = item.get("brief_only", False)
@@ -2369,7 +2380,8 @@ class Harness:
         return True
 
     def discard_unavailable_turn(self, agent, assistant=None, usage=None):
-        if agent.log_file.parent.is_dir():
+        state = self.work.states.get(agent.path)
+        if not (state and state.directory_missing) and agent.log_file.parent.is_dir():
             return False
         with self.changed:
             if (root := self.agents["/"]) is not agent and root.log_file.parent.is_dir() and (assistant or usage):
@@ -2787,8 +2799,8 @@ class Harness:
                 continue
             due = agent.wake_at
             state = self.work.states.get(agent.path)
-            stopping = state and state.stop and agent.forced != "stop"
-            if due is not None and not (agent.active or agent.paused or stopping or self.work.retired(agent.path)):
+            suspended = state and (state.directory_missing or (state.stop and agent.forced != "stop"))
+            if due is not None and not (agent.active or agent.paused or suspended or self.work.retired(agent.path)):
                 yield agent, due
 
     def schedule_ready_turns(self, now, free):

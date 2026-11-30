@@ -5690,6 +5690,39 @@ sys.exit(7)
             self.assertIn("/project", engine.agents)
             self.assertEqual(engine.work.states["/project"].tasks[0]["id"], task_id)
 
+    def test_restart_rejects_a_replacement_trajectory_without_open_assignment_receipts(self):
+        folder = Path(self.folder.name).resolve()
+        project = folder / "project"
+        project.mkdir()
+        with closing(Harness(folder, ScriptedModel([]), hold=True)) as previous:
+            root = previous.agents["/"]
+            previous.dispatch_tasks(root, [{"path": "project", "task": "Verify the original review."}],
+                                    compact="Shared plan.")
+            task_id = previous.work.states["/project"].tasks[0]["id"]
+            trace = previous.agents["/project"].log_file
+        original = trace.read_bytes()
+        replacement = next(line.decode("utf-8") for line in original.splitlines(keepends=True)
+                           if json.loads(line).get("kind") == "context_binding")
+        trace.write_text(replacement, encoding="utf-8")
+
+        with closing(Harness(folder, ScriptedModel([]), hold=True)) as engine:
+            root = engine.agents["/"]
+            child = engine.agents["/project"]
+            self.assertTrue(engine.work.states["/project"].directory_missing)
+            self.assertEqual(engine.agent_states()[child.path]["status_reason"], "missing_records")
+            self.assertIsNone(child.wake_at)
+            self.assertTrue(any(event.get("kind") == "assignment_directory" for event in root.rows))
+            with self.assertRaisesRegex(ToolError, "Restore the work records"):
+                engine.dispatch_tasks(root, [{"path": "project", "task": "Resume."}], structured=True)
+            self.assertEqual(trace.read_text(encoding="utf-8"), replacement)
+
+        trace.write_bytes(original)
+        with closing(Harness(folder, ScriptedModel([]), hold=True)) as restored:
+            state = restored.work.states["/project"]
+            self.assertFalse(state.directory_missing)
+            self.assertEqual([task["id"] for task in state.tasks], [task_id])
+            self.assertIsNotNone(restored.agents["/project"].wake_at)
+
     def test_late_model_reply_cannot_recreate_a_missing_workspace(self):
         entered, release = threading.Event(), threading.Event()
 
