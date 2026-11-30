@@ -1852,6 +1852,60 @@ class RuntimeTest(unittest.TestCase):
         self.assertIn(f" | automated supervisor | task update #{tasks[2]['id']} | Older supervisor input.", text)
         self.assertEqual(text.count("Older supervisor input."), 1)
 
+    def test_goal_stays_open_across_slice_delivery_and_requires_explicit_finish_after_restart(self):
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        (root.directory / "project").mkdir()
+        with engine.changed:
+            reply = WorkspaceTools(engine, root).tasks([
+                {"path": "project", "task": "Release the complete project.", "goal": True},
+                {"path": "project", "task": "Review the first slice."},
+            ], own_memory="Release after the remaining scope is verified.")
+            child = engine.agents["/project"]
+            goal, partial = [task["id"] for task in engine.work.states[child.path].tasks]
+            self.assertIn(f"#{goal} assignment pending delivery (full goal)", reply)
+            self.assertIn("Full goal: Release the complete project.", engine.work.assignment_text(child, goal))
+            receiver = WorkspaceTools(engine, child, task_cutoff=partial)
+            with self.assertRaisesRegex(ToolError, "Keep the goal open"):
+                receiver.compact("The complete result.", completed_task_ids=[goal])
+            receiver.compact("The first slice is verified.", completed_task_ids=[partial])
+            self.assertEqual([t["id"] for t in engine.work.states[child.path].tasks], [goal])
+            self.assertNotEqual(engine.status(child), "done")
+            statement = {"content": "The first slice is complete."}
+            self.assertTrue(engine.after_turn(child, statement, [], False, partial, False))
+            self.assertIn("stays open", child.rows[-1]["content"])
+            self.assertFalse(engine.after_turn(child, statement, [], False, partial, False))
+            self.assertTrue(engine.work.active(child.path))
+        engine.close()
+
+        model_reply = {"role": "assistant", "content": "", "tool_calls": [
+            call("complete", "compact", compact="Published the project and checked its normal entry point.",
+                 completed_task_ids=[goal])
+        ]}
+        restored = self.harness(model_reply, hold=True)
+        root, child = (restored.agents[path] for path in ("/", "/project"))
+        with restored.changed:
+            child.grace_due = child.due = None
+            self.assertTrue(restored.work.states[child.path].tasks[0]["goal"])
+            self.assertNotEqual(restored.status(child), "done")
+            with self.assertRaisesRegex(ToolError, "on its own"):
+                WorkspaceTools(restored, child, single_call=False).compact("Too early.", completed_task_ids=[goal])
+            restored.work.memory(child, "publication", "Confirm the release published.", 500, 1, "")
+            with self.assertRaisesRegex(ToolError, "dependencies"):
+                WorkspaceTools(restored, child).compact("Too early.", completed_task_ids=[goal])
+            restored.work.memory(child, "publication", "", 0, 0, "")
+            follow = restored.perform_turn(child, restored.messages(child), len(child.rows), cutoff=partial)
+            self.assertFalse(follow)
+            self.assertEqual(restored.status(child), "done")
+            deliveries = [r for r in root.rows if r.get("kind") == "task_delivery"]
+            self.assertEqual([r["task_ids"] for r in deliveries], [[partial], [goal]])
+            self.assertTrue(deliveries[0]["partial_delivery"])
+            self.assertFalse(deliveries[1].get("partial_delivery", False))
+        restored.close()
+
+        final = self.harness(hold=True)
+        self.assertEqual(final.status(final.agents["/project"]), "done")
+
     def test_compact_completes_only_selected_assignments_and_recovers_delivery(self):
         engine = self.harness(hold=True)
         root = engine.agents["/"]

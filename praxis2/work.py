@@ -32,7 +32,8 @@ def display_time(value, *, short=False):
 def task_text(task, *, include_time=True):
     prefix = f"task update {display_time(task['time'])}: " if include_time and task.get("time") else ""
     reason = f"\nReason: {task['reason']}" if task.get("reason") else ""
-    return prefix + task["task"] + reason
+    scope = "Full goal: " if task.get("goal") else ""
+    return prefix + scope + task["task"] + reason
 
 
 def timer_started_at(memory):
@@ -342,7 +343,7 @@ class Work:
         accepted = []
         for item in targets:
             target, task, task_reason, *operation = item
-            operation = operation[0] if operation else None
+            operation, goal = operation if operation else (None, False)
             state = self.states.setdefault(target.path, WorkState())
             if operation == "compact":
                 queued = next((entry for entry in state.commands
@@ -376,8 +377,11 @@ class Work:
                     state.brief_only = True
                 if not state.tasks:
                     state.directory_missing = False
-                state.tasks.append({"id": version, "task": task, "issuer": parent.path,
-                                    "reason": task_reason, "time": time.time()})
+                assignment = {"id": version, "task": task, "issuer": parent.path,
+                              "reason": task_reason, "time": time.time()}
+                if goal:
+                    assignment["goal"] = True
+                state.tasks.append(assignment)
                 if not state.stop and not any(command["command"] != "/compact" for command in state.commands):
                     state.retired = False
                     if not target.requires_tool_review:
@@ -387,7 +391,7 @@ class Work:
             self.engine.compact(parent, checkpoint, self.engine.snapshot(parent), reason=reason)
         self.save({target.path for target, *_ in targets} if structured else None)
         if structured:
-            for target, _, _, operation in targets:
+            for target, _, _, operation, _ in targets:
                 if operation == "decommission" and self.retired(target.path):
                     self.engine.release_retired_lock(target)
         self.deliver()
@@ -529,7 +533,7 @@ class Work:
             self.kill_attempts = {attempt for attempt in self.kill_attempts if attempt[0] != stop["id"]}
             self.save((agent.path,))
 
-    def finish_subset(self, agent, task_ids, cutoff, summary, snapshot, reason):
+    def finish_selected(self, agent, task_ids, cutoff, summary, snapshot, reason, *, single_call):
         if not isinstance(task_ids, list) or not task_ids or any(type(task_id) is not int for task_id in task_ids):
             raise ToolError("Provide distinct active assignment IDs to complete.")
         selected = set(task_ids)
@@ -537,7 +541,18 @@ class Work:
         visible = {task["id"] for task in snapshot["work"]["tasks"] if task["id"] <= cutoff}
         if not state or state.stop or len(selected) != len(task_ids) or not selected <= visible:
             raise ToolError("Complete only distinct assignments visible in this turn.")
-        if len(selected) == len(state.tasks):
+        includes_goal = any(task.get("goal") and task["id"] in selected for task in state.tasks)
+        all_finished = len(selected) == len(state.tasks)
+        if includes_goal:
+            if not all_finished:
+                raise ToolError("Keep the goal open until every open assignment is ready.")
+            if (not single_call or state.commands or self.dependencies(agent)
+                    or any(entry.get("priority") == "high" for entry in agent.pending)):
+                raise ToolError("Deliver the full goal on its own after all dependencies and incoming work have settled.")
+            snapshot["work"]["tasks"] = []
+            self.finish(agent, "delivered", cutoff, summary, snapshot, reason=reason)
+            return True
+        if all_finished:
             raise ToolError("Use normal delivery when every assignment is complete.")
         snapshot["work"]["tasks"] = [task for task in snapshot["work"]["tasks"] if task["id"] not in selected]
         self.finish(agent, "delivered", cutoff, summary, snapshot, selected=selected, reason=reason)

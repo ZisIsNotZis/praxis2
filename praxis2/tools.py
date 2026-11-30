@@ -69,6 +69,7 @@ class Assignment(TypedDict):
     task: NotRequired[str]
     reason: NotRequired[BriefReason]
     state: NotRequired[Literal["run", "compact", "decommission", "withdraw"]]
+    goal: NotRequired[Annotated[bool, {"description": "Use for the complete outcome of an ongoing project. It stays open across slice deliveries and needs explicit final delivery."}]]
     brief_only: NotRequired[Annotated[bool, {"description": "Set true for a blind review in a fresh directory. Keeps upstream working memory out even when reuse_memory is set."}]]
 
 
@@ -361,8 +362,9 @@ def tree_layer(layer, scopes, *, per_directory=False):
 
 
 class WorkspaceTools:
-    def __init__(self, engine, agent, *, task_cutoff=None):
+    def __init__(self, engine, agent, *, task_cutoff=None, single_call=True):
         self.task_cutoff = task_cutoff
+        self.single_call = single_call
         self.engine = engine
         self.agent = agent
         self.base = agent.directory
@@ -1521,7 +1523,7 @@ class WorkspaceTools:
         The reviewer sees task and reason. Keep expected results out of both and out of review materials.
         Workspace files remain readable.
         Put each child's specific outcome in its task. When a child owns an ongoing project,
-        keep the full outcome as an open assignment and close verified slices separately.
+        set goal=true for the full outcome and close verified slices separately.
         Give parallel writers their own output directories. Let one owner integrate shared results.
         Identify children by path. Use IDs from dispatch receipts or live status with history(task_id=...).
         Leave the active assignment list to the harness.
@@ -1593,8 +1595,10 @@ class WorkspaceTools:
         you can reopen them. Repeated input costs attention and tokens even with a cache.
         The harness carries active tasks, notes, timers and processes. Peers can read the saved
         checkpoint. Use a message or task update when a peer needs to act on a change.
-        Use completed_task_ids to deliver a verified subset with its acceptance evidence while
-        keeping at least one assignment open. If a dependency owns your next move, set
+        Use completed_task_ids to deliver verified slices with their acceptance evidence.
+        To finish a goal assignment, use this tool alone with every open ID and the verified
+        final handoff after the remaining work and dependencies have settled.
+        If a dependency owns your next move, set
         wait_for_event=true. An open assignment continues from the saved checkpoint when there is
         no runnable child, timer, pending process timeout reminder or other scheduled wake. A preview
         can stay open while you continue. Use process status with wait_for_event for a finite command.
@@ -1608,7 +1612,8 @@ class WorkspaceTools:
                 self.engine.compact(self.agent, summary, snapshot, reason=reason)
             else:
                 cutoff = self.engine.work.sequence if self.task_cutoff is None else self.task_cutoff
-                self.engine.work.finish_subset(self.agent, completed_task_ids, cutoff, summary, snapshot, reason)
+                return self.engine.work.finish_selected(self.agent, completed_task_ids, cutoff, summary, snapshot,
+                                                        reason, single_call=self.single_call)
 
     def feedback(self, name: Annotated[str, {"maxLength": FEEDBACK_NAME_LIMIT}],
                  content: Annotated[str, {"maxLength": FEEDBACK_LIMIT}], reason: BriefReason = "",

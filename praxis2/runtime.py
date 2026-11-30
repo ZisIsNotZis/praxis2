@@ -1845,8 +1845,11 @@ class Harness:
                         suffix.append("paused for operator review" if child.requires_tool_review else
                                       "paused; parent can resume with a fresh assignment")
                     if child_work := self.work.states.get(child.path):
+                        for task in child_work.tasks:
+                            if task["issuer"] == agent.path and task.get("goal"):
+                                suffix.append(f"goal #{task['id']}")
                         latest = next((task["id"] for task in reversed(child_work.tasks)
-                                       if task["issuer"] == agent.path), None)
+                                       if task["issuer"] == agent.path and not task.get("goal")), None)
                         if latest is not None:
                             suffix.append(f"assignment #{latest}")
                     detail = f" ({'; '.join(suffix)})" if suffix else ""
@@ -1917,20 +1920,23 @@ class Harness:
                         raise ToolError(f'Save your own working memory to start an assignment for "{label}". '
                                         "Use own_memory in the tasks tool or compact in the dispatch API, "
                                         "or set reuse_memory=true if your saved checkpoint still applies.")
+                goal = item.get("goal", False)
+                if type(goal) is not bool or (goal and (not structured or operation != "run" or brief_only)):
+                    raise ToolError('Use goal=true on a project outcome with state="run".')
                 locations[path] = location
-                prepared.append((path, task or None, self.check_reason(item.get("reason", reason)), operation))
-            if any(op == "withdraw" for _, _, _, op in prepared):
-                if any(op != "withdraw" for _, _, _, op in prepared):
+                prepared.append((path, task or None, self.check_reason(item.get("reason", reason)), operation, goal))
+            if any(op == "withdraw" for _, _, _, op, _ in prepared):
+                if any(op != "withdraw" for _, _, _, op, _ in prepared):
                     raise ToolError("Send withdrawals in a separate batch from other task changes.")
                 if compact is not None or reuse_memory or wait_for_event:
                     raise ToolError("Omit the checkpoint, reuse_memory and wait_for_event when withdrawing assignments.")
                 if len(locations) != len(prepared):
                     raise ToolError("Provide each child once in a withdrawal batch.")
-                return self.work.withdraw(agent, [(self.agents[path], why) for path, _, why, _ in prepared])
-            if reuse_memory and not any(op == "run" for _, _, _, op in prepared):
+                return self.work.withdraw(agent, [(self.agents[path], why) for path, _, why, _, _ in prepared])
+            if reuse_memory and not any(op == "run" for _, _, _, op, _ in prepared):
                 raise ToolError("Use reuse_memory only when dispatching at least one assignment.")
             if structured and any(op == "decommission" and sum(p == path for p, *_ in prepared) > 1
-                                  for path, _, _, op in prepared):
+                                  for path, _, _, op, _ in prepared):
                 raise ToolError("A decommission entry cannot be combined with other entries for the same Agent.")
             if any(a != b and a.is_relative_to(b) for a in locations.values() for b in locations.values()):
                 raise ToolError("Dispatch direct children in one batch. Their paths cannot overlap.")
@@ -1960,10 +1966,10 @@ class Harness:
                         reparented = True
                 if reparented:
                     self.save_agents()
-                targets = [(self.agents[path], task, why, op) if structured else (self.agents[path], task, why)
-                           for path, task, why, op in prepared]
+                targets = [(self.agents[path], task, why, op, goal) if structured else (self.agents[path], task, why)
+                           for path, task, why, op, goal in prepared]
                 checkpoint = (compact.strip() if compact is not None and
-                              (not structured or any(op == "run" for _, _, _, op in prepared)) else None)
+                              (not structured or any(op == "run" for _, _, _, op, _ in prepared)) else None)
                 accepted = self.work.append_batch(agent, targets, structured=structured,
                                                   checkpoint=checkpoint, reason=reason, brief_paths=brief_paths)
             except BaseException:
@@ -1977,7 +1983,7 @@ class Harness:
             if structured:
                 self.bind_context(agent)
                 results = []
-                for (path, _, version), (_, _, _, operation) in zip(accepted, prepared, strict=True):
+                for (path, _, version), (_, _, _, operation, goal) in zip(accepted, prepared, strict=True):
                     label = self.relative_agent_path(agent, path)
                     if operation != "decommission" and self.agents[path].requires_tool_review:
                         kind = "Checkpoint request" if operation == "compact" else "Assignment"
@@ -1988,8 +1994,8 @@ class Harness:
                     elif operation == "decommission":
                         results.append(f"Decommissioned idle Agent {label}")
                     else:
-                        context = ""
-                        if path in new_paths:
+                        context = " (full goal)" if goal else ""
+                        if path in new_paths and not goal:
                             context = " (brief only)" if path in brief_paths else " (upstream memory allowed)"
                         results.append(f"{label} #{version} assignment pending delivery{context}")
                 result = "Accepted: " + ", ".join(results) + "."
@@ -2553,7 +2559,7 @@ class Harness:
                 self.append(agent, [row("_meta", planned, kind="tools_started")])
         retained = []
         result = []
-        workspace = WorkspaceTools(self, agent, task_cutoff=cutoff)
+        workspace = WorkspaceTools(self, agent, task_cutoff=cutoff, single_call=len(calls) == 1)
         ratio = (usage.get("prompt_tokens") or 0) / usage.get("context_window", self.model.window)
         result_budget = min(self.max_result_chars, 7000) if ratio >= self.hard else self.max_result_chars
         remaining = result_budget
@@ -2581,7 +2587,7 @@ class Harness:
                 tool_failed = True
             else:
                 if name == "compact":
-                    checkpoint_wait |= args.get("wait_for_event") is True
+                    checkpoint_wait |= response is True or args.get("wait_for_event") is True
                     continue
                 child_wait |= name == "tasks" and args.get("wait_for_event") is True
                 wait_for_event |= ((name == "process" and args.get("wait_for_event") is True) or
@@ -2763,7 +2769,8 @@ class Harness:
             agent.stop_confirmation = None
             return follow
         dependencies = self.work.dependencies(agent)
-        confirmation = "wait" if dependencies else "deliver"
+        goal_ids = [task["id"] for task in state.tasks if task.get("goal")]
+        confirmation = "wait" if dependencies else "goal" if goal_ids else "deliver"
         if dependencies.keys() == {"paused_subagents"}:
             confirmation = "blocked"
         if agent.stop_confirmation != confirmation:
@@ -2792,6 +2799,14 @@ class Harness:
                 prompt += ("If there is useful work, call a tool. Otherwise put your updated working memory in the "
                            "reply itself and use no tools, including compact or memory. Your assignments and other "
                            "active Harness-held items stay open.")
+            elif confirmation == "goal":
+                assignment_ids = ", ".join(f"#{task['id']}" for task in state.tasks)
+                goals = ", ".join(f"#{goal}" for goal in goal_ids)
+                prompt = (f"Your full goal ({goals}) stays open. Check the actual outcome before closing it. "
+                          f"To deliver the verified whole result, use only compact with all open IDs ({assignment_ids}) "
+                          "and give the entry point, evidence, and consequential limits. "
+                          "To deliver slices, select their IDs and continue the goal. "
+                          "If useful work remains, take the next concrete step.")
             else:
                 assignment_ids = ", ".join(f"#{task['id']}" for task in state.tasks)
                 first, *updates = state.tasks
@@ -2828,7 +2843,7 @@ class Harness:
         agent.stop_confirmation = None
         text = assistant["content"].strip()
         snapshot = self.snapshot(agent)
-        if dependencies:
+        if dependencies or confirmation == "goal":
             self.compact(agent, text, snapshot)
             return False
         snapshot["work"]["tasks"] = []
@@ -3158,7 +3173,10 @@ class Harness:
                     agent.resume()
                 elif not forced and (exc.output_limited or exc.empty_reply) and agent.faults == 1:
                     agent.short_retry = True
-                    if agent.stop_confirmation:
+                    if agent.stop_confirmation == "goal":
+                        next_step = ("Continue the goal, or use compact with all open assignment IDs "
+                                     "and a short verified final handoff.")
+                    elif agent.stop_confirmation:
                         next_step = ("Your pending confirmation still applies. If ready to wait or deliver, "
                                      "write a shorter working checkpoint in your reply without tools. "
                                      "If useful work remains, take one concrete step.")
