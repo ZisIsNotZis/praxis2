@@ -13,6 +13,8 @@ from .routing import QuotaWindow
 
 REASONING_ROUTE = "_reasoning_route"
 LOG = logging.getLogger(__name__)
+ROUTE_WAIT_RECHECK_S = 60
+KNOWN_ROUTE_WAIT_RECHECK_S = 900
 
 
 class RoutedModel:
@@ -135,7 +137,10 @@ class RoutedModel:
 
     @staticmethod
     def waiting(selection, attempts):
-        recheck_at = time.time() + 60
+        # Known holds can sleep longer. An earlier route-specific deadline still
+        # wins, including one for a different route with an unknown quota.
+        recheck_s = KNOWN_ROUTE_WAIT_RECHECK_S if selection.available_at is not None else ROUTE_WAIT_RECHECK_S
+        recheck_at = time.time() + recheck_s
         return RoutesWaiting(min(selection.retry_at or recheck_at, recheck_at), attempts,
                              available_at=selection.available_at)
 

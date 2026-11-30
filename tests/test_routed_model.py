@@ -9,7 +9,7 @@ from unittest.mock import Mock, patch
 from praxis2.deepseek_tariff import BEIJING
 from praxis2.model import InsufficientBalance, Model, ModelError, RESPONSES_REPLAY, RoutesWaiting
 from praxis2.routed_model import REASONING_ROUTE, RoutedModel
-from praxis2.routing import QuotaWindow, Route, Router
+from praxis2.routing import QuotaWindow, Route, Router, Selection
 
 
 def model(*results, native=False):
@@ -94,12 +94,22 @@ class RoutedModelTests(TestCase):
         router.observe("fallback", [QuotaWindow(0, now + 3600, now, "weekly")])
         with self.assertRaises(RoutesWaiting) as error:
             switcher.complete([], [])
-        self.assertAlmostEqual(error.exception.retry_at, now + 60, delta=1)
+        self.assertAlmostEqual(error.exception.retry_at, now + 900, delta=1)
         self.assertEqual(router.select("/").retry_at, now + 3600)
 
         Router(self.state, routes).observe("fallback", [QuotaWindow(40, now + 3600, now + 1, "weekly")])
         self.assertEqual(switcher.complete([], [])[1]["route"], "fallback")
         primary.complete.assert_not_called()
+
+    def test_local_recheck_leaves_earlier_route_deadlines_in_place(self):
+        now = 1000
+        with patch("praxis2.routed_model.time") as clock:
+            clock.time.return_value = now
+            unknown = RoutedModel.waiting(Selection(None, now + 3600), [])
+            soon = RoutedModel.waiting(Selection(None, now + 10, available_at=now + 3600), [])
+        self.assertEqual(unknown.retry_at, now + 60)
+        self.assertEqual(soon.retry_at, now + 10)
+        self.assertEqual(soon.available_at, now + 3600)
 
     def test_peak_boundary_during_credential_lookup_defers_the_request(self):
         peak = datetime(2026, 11, 27, 14, tzinfo=BEIJING).timestamp()
@@ -204,7 +214,7 @@ class RoutedModelTests(TestCase):
 
         with self.assertRaises(RoutesWaiting) as error:
             switcher.complete([], [])
-        self.assertAlmostEqual(error.exception.retry_at, now + 60, delta=1)
+        self.assertAlmostEqual(error.exception.retry_at, now + 900, delta=1)
         self.assertEqual(router.select("/").retry_at, now + 3600)
         primary.complete.assert_not_called()
 
