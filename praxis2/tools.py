@@ -1488,8 +1488,9 @@ class WorkspaceTools:
         Check that the dispatch receipt says "brief only" before relying on an independent reading.
         The reviewer sees task and reason. Keep expected results out of both and out of review materials.
         Workspace files remain readable.
-        Put each child's specific outcome in its task. Give parallel writers distinct output directories,
-        normally their own. Let one owner integrate their results into shared files.
+        Put each child's specific outcome in its task. When a child owns an ongoing project,
+        keep the full outcome as an open assignment and close verified slices separately.
+        Give parallel writers their own output directories. Let one owner integrate shared results.
         Identify children by path. Use IDs from dispatch receipts or live status with history(task_id=...).
         Leave the active assignment list to the harness.
         For a child-specific update, put the decision, constraint, or correction in its task.
