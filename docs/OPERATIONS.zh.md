@@ -65,4 +65,6 @@ GitHub 连接超时先从受管命令验证。同机交互终端的代理未必�
 
 核对公开交付时，用 `git ls-remote --exit-code origin refs/heads/BRANCH` 取远端 SHA。相同 SHA 在本地有对象时可直接检查。确认本地缺对象而 GitHub SSH 拉取超时后，可在仓库的 `.tmp/` 新建临时裸仓，配置同一公共仓库的 HTTPS remote，用有时限的 `git -c http.version=HTTP/1.1 fetch --no-tags --depth=1 --filter=blob:none origin refs/heads/BRANCH:refs/heads/snapshot` 取回。核对 SHA 和验收入口可读再清理临时仓。预期提交变化时先确认发布版本。
 
+过滤拉取后如果要实际检出，用 `GIT_NO_LAZY_FETCH=1 git rev-list --objects --missing=print SHA` 列出以 `?` 开头的缺失对象。GitHub 可用同一条 HTTPS `git -c http.version=HTTP/1.1 fetch --no-tags --no-write-fetch-head URL OID...` 一批取回已确认的对象 ID，避免逐文件触发网络请求。取回后重查缺失对象，确认归零再使用该快照。
+
 完成标记写清交付范围、验收入口、证据、结案理由及依赖。操作者通过交付检查后，核对远端真实提交和可恢复证据，再更新索引和移除 gitlink。确认本地没有独有内容、未归档证据和运行中的使用者后清理项目副本。远端无法读回或证据只在本地时保留副本。历史记录入口见 [归档索引](archive/INDEX.zh.md)。
