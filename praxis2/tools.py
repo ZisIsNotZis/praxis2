@@ -1498,7 +1498,8 @@ class WorkspaceTools:
         Create a new child directory within your own and name it for its outcome, such as
         settlement-review. Add a date for another independent pass. Keep assignment IDs in receipts.
         A status check is tasks: []. Use it when you need live status to decide what to assign or review.
-        Wait means a named child or process can wake this work. A dispatch receipt confirms the assignment was recorded.
+        Wait identifies the child or managed command (with its PID) that can wake this work.
+        Use this current status before acting on a remembered process. A dispatch receipt confirms the assignment was recorded.
         When children can proceed and your next decision needs their results, set wait_for_event=true on
         the dispatch or use tasks: [], wait_for_event: true to wait on open children.
         A batch with a runnable child yields until an event, such as delivery or new input.

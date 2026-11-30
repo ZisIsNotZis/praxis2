@@ -1819,8 +1819,13 @@ class Harness:
                 for child in children:
                     details = states[child.path]
                     status = details["status"]
-                    suffix = [self.relative_agent_path(child, dep["path"]) if dep["kind"] == "agent"
-                              else dep["name"] or str(dep["pid"]) for dep in details["waiting_for"]]
+                    suffix = []
+                    for dep in details["waiting_for"]:
+                        if dep["kind"] == "agent":
+                            suffix.append(self.relative_agent_path(child, dep["path"]))
+                        else:
+                            handle = f"pid {dep['pid']}"
+                            suffix.append(f"{dep['name']} ({handle})" if dep["name"] else handle)
                     if suffix:
                         suffix = ["waiting for " + ", ".join(suffix)]
                     elif details["status_reason"] in {"scope", "held", "unscheduled", "missing_records"}:

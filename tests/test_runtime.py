@@ -6959,12 +6959,16 @@ sys.exit(7)
             self.assertEqual(waits["project/work"], [])
         self.wait_for(lambda: engine.status(worker) == "done")
         with engine.changed:
-            engine.processes.running[123] = {"agent": worker.path, "started_at": "2026-11-19T00:00:00+00:00"}
+            engine.processes.running[123] = {"agent": worker.path, "started_at": "2026-11-19T00:00:00+00:00",
+                                             "pid": 123, "name": "verification"}
             self.assertEqual([engine.status(member) for member in (root, project, worker)],
                              ["wait", "wait", "wait"])
+            tools = WorkspaceTools(engine, project)
+            self.assertIn("work: wait (waiting for verification (pid 123))", tools.tasks([]))
             engine.processes.running.clear()
             self.assertEqual([engine.status(member) for member in (root, project, worker)],
                              ["pause", "done", "done"])
+            self.assertNotIn("pid 123", tools.tasks([]))
 
     def test_projection_keeps_latest_unread_summary_without_rewriting_sent_context(self):
         engine = self.harness()
