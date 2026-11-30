@@ -38,20 +38,24 @@ def managed_temp(directory):
     return directory / ".tmp" / "praxis2"
 
 
-def child_environment(directory):
+def create_command_scratch(directory):
+    base = managed_temp(directory).resolve()
+    if not base.is_relative_to(directory / ".tmp"):
+        raise ToolError("The managed temporary directory must stay inside your repository's .tmp directory.")
+    base.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with suppress(FileExistsError):
+        with (base / ".gitignore").open("x", encoding="utf-8") as ignore:
+            ignore.write("*\n")
+    return Path(tempfile.mkdtemp(dir=base, prefix="run-"))
+
+
+def child_environment(scratch):
     env = {key: value for key, value in os.environ.items()
            if not any(word in key.upper() for word in ("API_KEY", "PASSWORD", "SECRET", "TOKEN"))}
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
     env["GIT_TERMINAL_PROMPT"] = "0"
-    # Keep each owner's managed scratch stable across restarts.
-    temporary = managed_temp(directory)
-    temporary.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with suppress(FileExistsError):
-        with (temporary / ".gitignore").open("x", encoding="utf-8") as ignore:
-            ignore.write("*\n")
-    # Pass the physical path when the operator chooses a separate filesystem.
-    location = str(temporary.resolve())
+    location = str(scratch)
     env.update(TMPDIR=location, TEMP=location, TMP=location)
     return env
 
@@ -212,8 +216,11 @@ class Processes:
         label = re.sub(r"[^\w.-]+", "-", name or "process")[:48].strip(".-") or "process"
         output = logs / f"run-{label}.txt"
         windows = os.name == "nt"
-        source = tempfile.TemporaryFile() if input_bytes is not None else nullcontext(subprocess.DEVNULL)
-        with source as input_stream, ExitStack() as log_stack:
+        with ExitStack() as launch_scope, ExitStack() as log_stack:
+            scratch = create_command_scratch(agent.directory)
+            launch_scope.callback(shutil.rmtree, scratch, ignore_errors=True)
+            source = tempfile.TemporaryFile(dir=scratch) if input_bytes is not None else nullcontext(subprocess.DEVNULL)
+            input_stream = log_stack.enter_context(source)
             try:
                 stream = log_stack.enter_context(open(output, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)))
             except FileExistsError:
@@ -224,7 +231,7 @@ class Processes:
                 input_stream.write(input_bytes)
                 input_stream.seek(0)
             try:
-                environment = child_environment(agent.directory)
+                environment = child_environment(scratch)
                 receipt = {}
                 stdout = stream if capture_output else subprocess.DEVNULL
                 if windows:
@@ -236,16 +243,20 @@ class Processes:
                 else:
                     process, receipt = process_exit.launch(launch_argv, cwd=workdir, stdin=input_stream,
                                                            output=output, stream=stdout, env=environment,
-                                                           hard_timeout_s=hard_timeout_s)
+                                                           scratch=scratch, hard_timeout_s=hard_timeout_s)
             except (OSError, ValueError) as exc:
-                with suppress(OSError):
-                    stream.close()
-                    output.unlink()
+                if isinstance(exc, process_exit.UnconfirmedStartup):
+                    launch_scope.pop_all()
+                else:
+                    with suppress(OSError):
+                        stream.close()
+                        output.unlink()
                 hint = "Check the installed executable path."
                 if (isinstance(exc, FileNotFoundError) and launch_argv[0] == "python"
                         and shutil.which("python3", path=os.pathsep.join(os.get_exec_path(environment)))):
                     hint = "Use 'python3' if the script supports the installed Python 3 interpreter."
                 raise ToolError(f"Cannot start {argv[0]!r} from {str(workdir)!r}. {hint} {exc}") from None
+            launch_scope.pop_all()
         try:
             created = psutil.Process(process.pid).create_time()
         except psutil.NoSuchProcess:
@@ -253,7 +264,7 @@ class Processes:
         record = {"agent": agent.path, "pid": process.pid, "created": created, "started_at": date.isoformat(),
                   "argv": argv, "cwd": str(workdir), "output": str(output), "call_id": call_id,
                   "interval": interval, "deadline": deadline, "cursor": 0, "warned": False, "reason": reason}
-        record.update(receipt, spawn_path=cwd, stdin=stdin)
+        record.update(receipt, spawn_path=cwd, stdin=stdin, temporary=str(scratch))
         if soft_timeout_s is None and "PRAXIS2_PROCESS_SOFT_TIMEOUT_S" not in os.environ:
             record["uses_default_deadline"] = True
         if hard_timeout_s:
@@ -600,6 +611,8 @@ class Processes:
             content += f"\nThe command reached its hard timeout of {record['hard_timeout_s']} seconds."
         if task_limit is not None:
             content += f"\nThe command reached its limit of {task_limit} tasks (processes and threads)."
+        if (temporary := record.get("temporary")) and os.path.lexists(temporary):
+            content += f"\nTemporary files remain at {self.log_label(owner, temporary)}."
         if output:
             content += f"\n{output}"
         work.emit(owner.path, content + self.release(record), "process", "process", event_id=event_id,

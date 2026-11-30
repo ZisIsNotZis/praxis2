@@ -3,6 +3,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import signal
 import subprocess
 import sys
@@ -19,14 +20,18 @@ COMMAND_POOL = "praxis2-commands"
 C_GROUP_ROOT = Path("/sys/fs/cgroup")
 
 
-def launch(argv, *, cwd, stdin, output, stream, env, hard_timeout_s=0):
+class UnconfirmedStartup(OSError):
+    """The supervisor may have started the command before losing its receipt."""
+
+
+def launch(argv, *, cwd, stdin, output, stream, env, scratch, hard_timeout_s=0):
     receipt = output.with_suffix(".exit.json")
     token = uuid4().hex
     reader, writer = os.pipe()
     try:
         process = subprocess.Popen(
             [sys.executable, "-I", str(Path(__file__).resolve()), str(writer), str(receipt), token,
-             str(hard_timeout_s), *argv],
+             str(hard_timeout_s), str(scratch), *argv],
             cwd=cwd, stdin=stdin, stdout=stream, stderr=subprocess.STDOUT, env=env,
             start_new_session=True, pass_fds=(writer,),
         )
@@ -36,7 +41,10 @@ def launch(argv, *, cwd, stdin, output, stream, env, hard_timeout_s=0):
     finally:
         os.close(writer)
     with os.fdopen(reader, "rb") as response:
-        startup = json.load(response)
+        try:
+            startup = json.load(response)
+        except (OSError, ValueError) as error:
+            raise UnconfirmedStartup(f"Startup could not be confirmed. Temporary files retained at {scratch}.") from error
     if "errno" in startup:
         process.wait()
         raise OSError(startup["errno"], startup["message"])
@@ -216,7 +224,7 @@ def wait_for_worker(worker):
         os.waitpid(pid, 0)
 
 
-def supervise(startup_fd, receipt, token, hard_timeout_s, argv):
+def supervise(startup_fd, receipt, token, hard_timeout_s, scratch, argv):
     # The worker inherits the process group, but exec restores default handlers.
     # Keep this supervisor alive long enough to observe an interrupted worker.
     def ignore_group_signal(_signum, _frame):
@@ -251,6 +259,8 @@ def supervise(startup_fd, receipt, token, hard_timeout_s, argv):
                 children = adopt_descendants()
                 if hard_timeout_s and children is None:
                     raise ValueError("A hard timeout requires Linux process-tree supervision.")
+                scratch_path = Path(scratch)
+                scratch_stat = scratch_path.stat(follow_symlinks=False)
                 worker = subprocess.Popen(argv)
             except (OSError, ValueError) as error:
                 json.dump({"errno": getattr(error, "errno", None), "message": str(error)}, startup)
@@ -279,6 +289,16 @@ def supervise(startup_fd, receipt, token, hard_timeout_s, argv):
             # Retain failures even on ordinary exits, including when the log preview is empty.
             if code < 0 or not reaped:
                 result["descendants_reaped"] = reaped
+            if reaped:
+                try:
+                    current = scratch_path.stat(follow_symlinks=False)
+                    if not os.path.samestat(scratch_stat, current) or scratch_path.resolve() != scratch_path:
+                        raise OSError("the original temporary directory was replaced")
+                    shutil.rmtree(scratch_path)
+                except FileNotFoundError:
+                    pass
+                except OSError as error:
+                    print(f"Praxis2 retained the command's temporary directory: {error}", file=sys.stderr)
         if task_limit_reached(group):
             result["task_limit_reached"] = limit
     target = NamedTemporaryFile(mode="w", encoding="utf-8", dir=Path(receipt).parent,
@@ -295,4 +315,4 @@ def supervise(startup_fd, receipt, token, hard_timeout_s, argv):
 
 
 if __name__ == "__main__":
-    sys.exit(supervise(*sys.argv[1:4], int(sys.argv[4]), sys.argv[5:]))
+    sys.exit(supervise(*sys.argv[1:4], int(sys.argv[4]), sys.argv[5], sys.argv[6:]))

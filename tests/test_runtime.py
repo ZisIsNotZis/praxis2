@@ -26,7 +26,7 @@ from urllib.request import Request, urlopen
 
 from praxis2.migrate import adopt
 from praxis2.model import ConcurrencyLimit, CredentialsUnavailable, InsufficientBalance, Model, ModelError, ModelTransportError, context_parts, usage_record
-from praxis2.processes import Processes, child_environment
+from praxis2.processes import Processes, child_environment, create_command_scratch
 from praxis2.routed_model import RoutesWaiting
 from praxis2.runtime import Agent, Harness, acquire_lock, row
 from praxis2.server import Handler, Server
@@ -3582,6 +3582,7 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(launch.call_count, 1)
         self.assertEqual(launch.call_args.args[0][-2:], ["python", "-V"])
         self.assertFalse(engine.processes.running)
+        self.assertEqual(list((agent.directory / ".tmp" / "praxis2").glob("run-*")), [])
 
     def test_process_exit_starts_a_follow_up_turn_and_log_is_readable(self):
         process = call("p", "process", name="verification", path="verify-cwd",
@@ -4344,7 +4345,7 @@ class RuntimeTest(unittest.TestCase):
                 tools.process("preview", action="check", call_id="unknown-action")
             start.assert_not_called()
 
-    def test_process_temporary_directories_stay_with_their_agent_through_restart(self):
+    def test_process_temporary_directories_are_owned_by_each_run(self):
         engine = self.harness(hold=True)
         root = engine.agents["/"]
         (root.directory / "review").mkdir()
@@ -4373,16 +4374,19 @@ Path(sys.argv[1] + '.json').write_text(json.dumps({
         first = verify(root, "first", "parent")
         peer = verify(child, "peer", "child")
         for agent, result in ((root, first), (child, peer)):
-            temporary = agent.directory / ".tmp" / "praxis2"
-            self.assertEqual(Path(result["temporary"]), temporary)
+            base = agent.directory / ".tmp" / "praxis2"
+            temporary = Path(result["temporary"])
+            self.assertEqual(temporary.parent, base)
             self.assertEqual(result["env"], [str(temporary)] * 3)
-            self.assertEqual((temporary / ".gitignore").read_text(), "*\n")
+            self.assertEqual((base / ".gitignore").read_text(), "*\n")
+            if sys.platform.startswith("linux") and Path("/proc/thread-self/children").is_file():
+                self.assertFalse(temporary.exists())
             self.assertIsNone(result["previous"])
         engine.close()
         engine = self.harness(hold=True)
         recovered = verify(engine.agents["/"], "recovered", "parent again")
-        self.assertEqual(first["temporary"], recovered["temporary"])
-        self.assertEqual(recovered["previous"], "parent")
+        self.assertNotEqual(first["temporary"], recovered["temporary"])
+        self.assertIsNone(recovered["previous"])
 
     @unittest.skipIf(os.name == "nt", "Creating a directory symlink may require administrator rights")
     def test_managed_temp_resolves_an_explicit_backing_directory(self):
@@ -4391,10 +4395,20 @@ Path(sys.argv[1] + '.json').write_text(json.dumps({
             (root / ".tmp").mkdir()
             backing = root / "backing"
             backing.mkdir()
-            (root / ".tmp" / "praxis2").symlink_to(backing, target_is_directory=True)
-            env = child_environment(root)
-            self.assertEqual([env[key] for key in ("TMPDIR", "TEMP", "TMP")], [str(backing)] * 3)
-            self.assertEqual((backing / ".gitignore").read_text(), "*\n")
+            link = root / ".tmp" / "praxis2"
+            link.symlink_to(backing, target_is_directory=True)
+            with self.assertRaisesRegex(ToolError, "inside your repository"):
+                create_command_scratch(root)
+            self.assertEqual(list(backing.iterdir()), [])
+            link.unlink()
+            inside = root / ".tmp" / "backing"
+            inside.mkdir()
+            link.symlink_to(inside, target_is_directory=True)
+            scratch = create_command_scratch(root)
+            env = child_environment(scratch)
+            self.assertEqual(scratch.parent, inside)
+            self.assertEqual([env[key] for key in ("TMPDIR", "TEMP", "TMP")], [str(scratch)] * 3)
+            self.assertEqual((inside / ".gitignore").read_text(), "*\n")
 
     def test_unnamed_process_returns_pid_and_exit_result(self):
         launch = {"role": "assistant", "content": "", "tool_calls": [
@@ -5167,9 +5181,10 @@ Path(sys.argv[1] + '.json').write_text(json.dumps({
         root = first.agents["/"]
         tools = WorkspaceTools(first, root)
         worker = """
-import subprocess, sys, time
+import subprocess, sys, tempfile, time
 from pathlib import Path
 child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(15)"], start_new_session=True)
+Path(tempfile.gettempdir(), "fixture").write_text("recover after exit")
 Path("child-pid").write_text(str(child.pid))
 time.sleep(15)
 """
@@ -5193,9 +5208,15 @@ time.sleep(15)
         self.wait_for(lambda: marker.is_file() and marker.read_text().isdigit())
         child = Path("/proc") / marker.read_text()
         self.assertTrue(child.exists())
+        scratch = Path(record["temporary"])
+        self.assertTrue((scratch / "fixture").is_file())
+        with self.assertRaisesRegex(ToolError, "still uses it"):
+            tools.check_move(scratch)
         first.close()
+        self.assertTrue(scratch.is_dir())
         self.assertEqual(handles[0].wait(timeout=8), 137)
         self.assertFalse(child.exists())
+        self.assertFalse(scratch.exists())
 
         recovered = self.harness({"role": "assistant", "content": "observed"})
         self.assertNotIn(pid, recovered.processes.running)

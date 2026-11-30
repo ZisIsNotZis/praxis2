@@ -1278,6 +1278,8 @@ class WorkspaceTools:
                     protected.append(owner.log_file.parent / "processes.json")
                 if receipt := process.get("exit_receipt"):
                     protected.append(Path(receipt))
+                if temporary := process.get("temporary"):
+                    protected.append(Path(temporary))
                 if any(location.is_relative_to(path) for location in protected):
                     name = process.get("name", process["pid"])
                     raise ToolError(f'Cannot {action} {path}: process "{name}" still uses it. '
@@ -1410,8 +1412,8 @@ class WorkspaceTools:
         At spawn, choose a short name or use the process ID returned in the receipt.
         Give that name or ID for report, interrupt, kill or handoff.
         Spawn takes argv without a shell and path as cwd (default .).
-        The default temporary directory belongs to this Agent and persists across commands. For a run,
-        create a uniquely named directory there and clean up only that directory.
+        Each command gets its own temporary directory. Linux removes it on verified exit.
+        Put results you need afterwards in your project and include their paths in the receipt.
         Start previews in the foreground. On Linux, the supervisor reaps adopted children during the run
         and cleans up remaining descendants on exit.
         Status updates default to 300s. A spawn with wait_for_event defaults to a 180s reminder.
