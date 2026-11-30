@@ -356,7 +356,7 @@ class Processes:
                 space.append(f"{label} {available}")
             capacity = []
             for label, current, maximum, rejected in process_exit.task_capacity():
-                count = f", rejected forks since group creation {rejected}" if rejected is not None else ""
+                count = f", local rejected forks in current counter {rejected}" if rejected is not None else ""
                 capacity.append(f"{label} {current} / {maximum}{count}")
             limits = f" Linux processes and threads: {'; '.join(capacity)}." if capacity else ""
             return (f"Host resources: {memory.available / 2**30:.1f} / {memory.total / 2**30:.1f} GiB RAM available. "
@@ -393,7 +393,7 @@ class Processes:
                     current, maximum, rejected = capacity
                     status += f"\nLinux command processes and threads: {current} / {maximum}"
                     if rejected is not None:
-                        status += f", rejected forks since group creation {rejected}"
+                        status += f", local rejected forks in current counter {rejected}"
                     status += "."
                 return status
             if action == "spawn":

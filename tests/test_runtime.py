@@ -4538,9 +4538,9 @@ Path(sys.argv[1] + '.json').write_text(json.dumps({
                 patch.dict(os.environ, {"PRAXIS2_PROCESS_TASK_POOL_LIMIT": "12"}):
             result = WorkspaceTools(engine, root).process(call_id="capacity", action="resources")
 
-        self.assertIn("service 13 / 20, rejected forks since group creation 1", result)
-        self.assertIn("shared command pool 10 / 12, rejected forks since group creation 4", result)
-        self.assertNotIn("rejected forks since group creation 100", result)
+        self.assertIn("service 13 / 20, local rejected forks in current counter 1", result)
+        self.assertIn("shared command pool 10 / 12, local rejected forks in current counter 4", result)
+        self.assertNotIn("local rejected forks in current counter 100", result)
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux cgroup resource check")
     def test_named_process_status_reports_only_its_own_cgroup_capacity(self):
@@ -4573,8 +4573,8 @@ Path(sys.argv[1] + '.json').write_text(json.dumps({
             with patch("praxis2.process_exit.cgroup_membership", return_value=group.parent / "other-group"):
                 unrelated = tools.process("preview", action="status", call_id="stale")
 
-        self.assertIn("Linux command processes and threads: 80 / 192, rejected forks since group creation 7.", status)
-        self.assertNotIn("rejected forks since group creation 100", status)
+        self.assertIn("Linux command processes and threads: 80 / 192, local rejected forks in current counter 7.", status)
+        self.assertNotIn("local rejected forks in current counter 100", status)
         self.assertNotIn("Linux command processes and threads", listing)
         self.assertNotIn("Linux command processes and threads", unrelated)
 
