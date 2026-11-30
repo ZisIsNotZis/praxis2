@@ -190,6 +190,7 @@ class Agent:
     last_model_route: str | None = None
     last_delivery_row: int | None = None
     own_delivery_row: int | None = None
+    project_completion_commit: str | None = None
     work_outcome: str | None = None
     orphan_wake: tuple[int, float, int] | None = None
     last_agent_message_row: int | None = None
@@ -277,6 +278,8 @@ class Agent:
         if (delivery := entry.get("delivery")) and entry["role"] == "compact":
             self.last_delivery_row = index
             self.own_delivery_row = index
+            if isinstance(delivery, dict) and (commit := delivery.get("completion_commit")):
+                self.project_completion_commit = commit
             if not isinstance(delivery, dict) or not delivery.get("partial"):
                 self.work_outcome = "delivered"
         if entry.get("model_capacity_wait") or entry.get("route_wait"):
@@ -1123,8 +1126,11 @@ class Harness:
             work = self.work.states.get(path)
             open_work = self.work.active(path)
             timer = work and any(memory["due"] is not None for memory in work.memories.values())
-            completed = agent.work_outcome == "delivered" or (
+            work_delivered = agent.work_outcome == "delivered" or (
                 agent.work_outcome is None and agent.last_assistant is not None)
+            goal_required = (self.project_requires_goal(agent)
+                             and (work_delivered or agent.work_outcome == "closed"))
+            completed = work_delivered and not goal_required
             if self.work.retired(path):
                 status, reason = ("done" if completed else "pause"), "retired"
             elif agent.active or agent.turn_started_ms is not None:
@@ -1137,7 +1143,7 @@ class Harness:
                 if completed:
                     status, reason = "done", "delivered"
                 else:
-                    status, reason = "pause", agent.work_outcome or "unassigned"
+                    status, reason = "pause", "goal_required" if goal_required else agent.work_outcome or "unassigned"
             elif self.hold or self.turn_draining(path) or not self.in_scheduling_scope(path):
                 status, reason = "pause", "scope" if not self.in_scheduling_scope(path) else "held"
             elif agent.wake_at is not None:
@@ -2134,6 +2140,9 @@ class Harness:
         return (self.require_project_completion_marker and self.project_scope_state is not None
                 and agent.path.count("/") == 1 and agent.parent == "/")
 
+    def project_requires_goal(self, agent):
+        return self.requires_project_completion(agent) and agent.project_completion_commit is None
+
     def tool_specs(self, agent, *, inspect=False):
         specs = INSPECTION_SPECS if inspect else SPECS
         result = []
@@ -2848,6 +2857,8 @@ class Harness:
                           "A child's report is evidence for your work. Before you close your own assignment, "
                           "check what a person can now do or see because of the work and what remains open. "
                           "Deliver this way only when every listed assignment is resolved. ")
+                if self.project_requires_goal(agent):
+                    prompt += "These are slice assignments. The project needs a recorded full goal to finish. "
                 if len(state.tasks) > 1:
                     prompt += ('If only some assignments are ready, call compact with completed_task_ids '
                                'for those IDs and include their acceptance evidence. ')

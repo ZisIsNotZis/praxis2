@@ -1967,6 +1967,39 @@ class RuntimeTest(unittest.TestCase):
             self.assertEqual(engine.status(child), "done")
             self.assertTrue(any(r.get("delivery", {}).get("completion_commit") == commit for r in child.rows))
             self.assertTrue(any(r.get("kind") == "task_delivery" and commit in r["content"] for r in root.rows))
+        engine.close()
+        with patch.dict(os.environ, {"PRAXIS2_REQUIRE_PROJECT_COMPLETION_MARKER": "1"}):
+            with closing(Harness(self.folder.name, ScriptedModel(()), hold=True, resume_project_scope=True)) as restored:
+                self.assertEqual(restored.status(restored.agents["/project"]), "done")
+
+    def test_portfolio_slice_cannot_mark_a_project_without_a_full_goal_done(self):
+        (Path(self.folder.name) / "project").mkdir()
+        settings = dict(hold=True, projects=(".", "project"), resume_project_scope=True)
+        reply = {"role": "assistant", "content": "The first slice is verified."}
+        with patch.dict(os.environ, {"PRAXIS2_REQUIRE_PROJECT_COMPLETION_MARKER": "1"}):
+            with closing(Harness(self.folder.name, ScriptedModel((reply, reply)), **settings)) as engine:
+                root = engine.agents["/"]
+                WorkspaceTools(engine, root).tasks([
+                    {"path": "project", "task": "Review the first slice."},
+                ], own_memory="Review the first result.")
+                child = engine.agents["/project"]
+                cutoff = engine.work.sequence
+                with engine.changed:
+                    child.due = child.grace_due = None
+                    self.assertTrue(engine.perform_turn(child, engine.messages(child), len(child.rows), cutoff=cutoff))
+                    confirmation, = [r for r in child.rows if r.get("kind") == "work_confirm"]
+                    self.assertIn("The project needs a recorded full goal", confirmation["content"])
+                    child.due = child.grace_due = None
+                    self.assertFalse(engine.perform_turn(child, engine.messages(child), len(child.rows), cutoff=cutoff))
+                    self.assertFalse(engine.work.active(child.path))
+                    self.assertEqual(engine.agent_states()[child.path]["status_reason"], "goal_required")
+                    receipt, = [entry for entry in root.rows if entry.get("kind") == "task_delivery"]
+                    self.assertTrue(receipt["partial_delivery"])
+                    self.assertIn("Record the full project goal", receipt["content"])
+            with closing(Harness(self.folder.name, ScriptedModel(()), **settings)) as restored:
+                child = restored.agents["/project"]
+                self.assertEqual(restored.status(child), "pause")
+                self.assertEqual(restored.agent_states()[child.path]["status_reason"], "goal_required")
 
     def test_only_first_project_goal_is_protected_and_old_duplicate_stays_an_assignment(self):
         engine = self.harness(hold=True)

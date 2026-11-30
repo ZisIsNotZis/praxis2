@@ -605,10 +605,13 @@ class Work:
         if released:
             snapshot["work"]["memories"] = []
         delivery = {"id": uuid4().hex, "tasks": [task["id"] for task in tasks]} if status == "delivered" else None
-        if selected is not None:
-            delivery["partial"] = True
-        if completion_commit is not None:
-            delivery["completion_commit"] = completion_commit
+        if delivery:
+            if completion_commit is not None:
+                delivery["completion_commit"] = completion_commit
+            elif selected is not None:
+                delivery["partial"] = True
+            elif self.engine.project_requires_goal(agent):
+                delivery.update(partial=True, goal_required=True)
         self.engine.compact(agent, summary, snapshot, reason=reason, delivered_to=issuers, released_memories=released,
                             delivery=delivery, wait_started_ms=(round(tasks[0]["time"] * 1000)
                                                                 if tasks and selected is None else None))
@@ -656,6 +659,8 @@ class Work:
             headline = f"Agent {label} {status} selected assignments." if partial else f"Agent {label} {status}."
             if delivery and delivery.get("completion_commit"):
                 headline += f" Completion commit: {delivery['completion_commit']}."
+            if delivery and delivery.get("goal_required"):
+                headline += " Record the full project goal before the project can finish."
             memory = "working memory" if partial else "final working memory"
             prefix = (f"{headline} Your original assignments:\n{descriptions}\n\n"
                       f"{label}'s {memory}:\n")
