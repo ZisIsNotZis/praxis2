@@ -1966,7 +1966,10 @@ class RuntimeTest(unittest.TestCase):
             self.assertFalse(engine.perform_turn(child, engine.messages(child), len(child.rows), cutoff=partial))
             self.assertEqual(engine.status(child), "done")
             self.assertTrue(any(r.get("delivery", {}).get("completion_commit") == commit for r in child.rows))
-            self.assertTrue(any(r.get("kind") == "task_delivery" and commit in r["content"] for r in root.rows))
+            receipt, = [r for r in root.rows if r.get("kind") == "task_delivery"
+                        and r.get("completion_commit") == commit]
+            self.assertIn(f"Completion candidate: {commit}", receipt["content"])
+            self.assertIn("before archiving", receipt["content"])
         engine.close()
         with patch.dict(os.environ, {"PRAXIS2_REQUIRE_PROJECT_COMPLETION_MARKER": "1"}):
             with closing(Harness(self.folder.name, ScriptedModel(()), hold=True, resume_project_scope=True)) as restored:

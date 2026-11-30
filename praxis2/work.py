@@ -657,8 +657,11 @@ class Work:
             label = Path(os.path.relpath(agent.directory, recipient_dir)).as_posix()
             partial = bool(delivery and delivery.get("partial"))
             headline = f"Agent {label} {status} selected assignments." if partial else f"Agent {label} {status}."
-            if delivery and delivery.get("completion_commit"):
-                headline += f" Completion commit: {delivery['completion_commit']}."
+            receipt_fields = {"partial_delivery": True} if partial else {}
+            if delivery and (commit := delivery.get("completion_commit")):
+                receipt_fields["completion_commit"] = commit
+                headline += (f" Completion candidate: {commit}. "
+                             "Review the published result against the full assignment before archiving.")
             if delivery and delivery.get("goal_required"):
                 headline += " Record the full project goal before the project can finish."
             memory = "working memory" if partial else "final working memory"
@@ -668,7 +671,7 @@ class Work:
                       "task_delivery", agent.path, source_relative=label,
                       event_id=f"{delivery['id']}:{sent[0]['id']}" if delivery else None,
                       task_status=status, task_ids=[task["id"] for task in sent], memory_offset=len(prefix),
-                      **({"partial_delivery": True} if partial else {}))
+                      **receipt_fields)
 
     def start_stop(self, agent, command):
         stopping = [agent, *(child for child in self.engine.agents.values()
