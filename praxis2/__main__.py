@@ -9,6 +9,7 @@ import logging
 import os
 from pathlib import Path
 import sys
+import webbrowser
 from time import sleep
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
@@ -143,6 +144,15 @@ def observe_portfolio(port, root, state_file):
         snapshot = event
 
 
+def release_version():
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return f"Praxis2 {version('praxis2')}"
+    except PackageNotFoundError:
+        return "Praxis2 (source checkout)"
+
+
 def main():
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
@@ -150,14 +160,16 @@ def main():
     parser = argparse.ArgumentParser(prog="praxis2")
     parser.add_argument("--port", type=int, default=setting("PORT", 8787, int),
                         help="Local HTTP port. Use 0 with serve to let the OS choose a free port for isolation.")
+    parser.add_argument("--version", action="version", version=release_version())
     sub = parser.add_subparsers(dest="command", required=True)
     serve = sub.add_parser("serve")
     serve.add_argument("--provider", choices=PROVIDERS,
-                       default=setting("MODEL_PROVIDER", "auto"),
+                       default=None,
                        help="Select a model service for this run.")
     serve.add_argument("--reasoning-effort", help="Send this effort if the selected protocol supports it.")
     serve.add_argument("--pi-auth-entry", action="append", help="Select a Coding Plan account by its Pi auth.json entry name.")
     serve.add_argument("--root", type=Path, default=Path.cwd())
+    serve.add_argument("--open", action="store_true", help="Open the workbench in your browser.")
     serve.add_argument("--project", action="append", default=[],
                        help="Schedule only this workspace project and its children. Repeat to select multiple projects.")
     serve.add_argument("--resume-project-scope", action="store_true",
@@ -240,7 +252,7 @@ def main():
         if name == "tail":
             item.add_argument("--limit", type=int, default=30)
             item.add_argument("--json", action="store_true")
-    args = parser.parse_args()
+    args = parser.parse_args(sys.argv[1:] or ["serve", "--open"])
     if args.command == "chatgpt-login":
         from .chatgpt_auth import ChatGPTAuthError, login
 
@@ -261,8 +273,18 @@ def main():
         if args.entry_skill_root and not args.entry_skill:
             parser.error("--entry-skill-root requires --entry-skill NAME")
         try:
-            routes = provider_routes(args.provider, pi_auth_entries=args.pi_auth_entry or (),
-                                     effort=args.reasoning_effort)
+            from .settings import build_route, load_settings
+
+            saved_route = None
+            if args.provider is None and not setting("MODEL_PROVIDER", ""):
+                saved_route = build_route(load_settings())
+            args.provider = args.provider or setting("MODEL_PROVIDER", "auto")
+            if saved_route is not None and not args.pi_auth_entry and not args.reasoning_effort:
+                routes = (saved_route,)
+                args.provider = "saved"
+            else:
+                routes = provider_routes(args.provider, pi_auth_entries=args.pi_auth_entry or (),
+                                         effort=args.reasoning_effort)
             model = routes[0].model
             quota_status = None
             if args.provider in {"auto", "chatgpt"}:
@@ -304,6 +326,8 @@ def main():
                           f"shadowed (different bytes): {paths}", flush=True)
                 print(f"Praxis2: http://127.0.0.1:{server.server_port}/ · {engine.root}", flush=True)
                 try:
+                    if args.open:
+                        webbrowser.open(f"http://127.0.0.1:{server.server_port}/")
                     server.serve_forever()
                 except KeyboardInterrupt:
                     pass

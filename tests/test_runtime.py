@@ -413,7 +413,7 @@ class RuntimeTest(unittest.TestCase):
         settings = {"PRAXIS2_AUTH_FILE": "", "PRAXIS2_MODEL_API_KEY": "",
                     "PRAXIS2_MODEL_BASE_URL": "https://api.deepseek.com"}
         with patch.dict(os.environ, settings), patch("pathlib.Path.home", return_value=home), \
-                patch("pathlib.os.path.expanduser", return_value=str(home)) as expanded:
+                patch("os.path.expanduser", return_value=str(home)) as expanded:
             self.assertEqual(Model().key(), "default-fixture")
             expanded.assert_not_called()
             os.environ["PRAXIS2_AUTH_FILE"] = "~/other.json"
@@ -6115,6 +6115,8 @@ sys.exit(7)
                                     compact="Shared plan.")
             task_id = previous.work.states["/project"].tasks[0]["id"]
             trace = previous.agents["/project"].log_file
+            self.wait_for(lambda: task_id in previous.agents["/project"].task_rows
+                          and ("/project", task_id) not in previous.work.pending_assignments())
         original = trace.read_bytes()
         replacement = next(line.decode("utf-8") for line in original.splitlines(keepends=True)
                            if json.loads(line).get("kind") == "context_binding")

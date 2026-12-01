@@ -1,4 +1,2 @@
-psutil>=6
-PyYAML>=6
-PyJWT[crypto]>=2.10
-Pillow>=11
+# Install the project and its dependencies from pyproject.toml.
+-e .

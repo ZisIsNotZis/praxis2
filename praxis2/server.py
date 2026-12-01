@@ -7,9 +7,11 @@ import logging
 from math import isfinite
 from pathlib import Path
 import socket
+from threading import Thread
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
+from .settings import public_settings, save_settings
 from .metrics import Activity
 from .tools import ToolError, write_atomic
 
@@ -17,7 +19,8 @@ from .tools import ToolError, write_atomic
 LOG = logging.getLogger(__name__)
 MAX_WAIT_SECONDS = 45
 WEB = Path(__file__).parent / "web"
-STATIC = {"/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+STATIC = {"/logo.svg": ("logo.svg", "image/svg+xml"),
+          "/settings.js": ("settings.js", "text/javascript; charset=utf-8"), "/": ("index.html", "text/html; charset=utf-8"), "/app.js": ("app.js", "text/javascript; charset=utf-8"),
           "/render.js": ("render.js", "text/javascript; charset=utf-8"),
           "/style.css": ("style.css", "text/css; charset=utf-8")}
 for asset in ("marked.js", "purify.js", "highlight.js", "mermaid.js", "highlight-light.css", "highlight-dark.css"):
@@ -59,6 +62,7 @@ class Server(ThreadingHTTPServer):
         self.inspect_root = inspect_root
         self.track_root_tasks = track_root_tasks
         self.instance_id = uuid4().hex
+        self.login_status = ""
         if engine is not None:
             self.attach_engine(engine)
 
@@ -144,6 +148,9 @@ class Handler(BaseHTTPRequestHandler):
                     agent = engine.workspace_agent(requested) if requested is not None else None
                     path = agent.path if agent is not None else "/"
                 self.send_json(engine.account_balance(path))
+                return
+            if url.path == "/api/settings":
+                self.send_json({**public_settings(), "login_status": self.server.login_status})
                 return
             if url.path == "/api/feedback":
                 with engine.changed:
@@ -258,10 +265,20 @@ class Handler(BaseHTTPRequestHandler):
                 value["paths"] = sorted(agent.path.lstrip("/") or "." for agent in agents)
             return value
 
+    def login_chatgpt(self):
+        from .chatgpt_auth import ChatGPTAuthError, login
+
+        try:
+            login()
+        except (ChatGPTAuthError, OSError, ValueError):
+            self.server.login_status = "failed"
+        else:
+            self.server.login_status = "connected"
+
     def do_POST(self):
         if not self.allowed():
             return
-        if self.path not in {"/api/input", "/api/recover", "/api/dispatch", "/api/stop", "/api/reload-instructions",
+        if self.path not in {"/api/chatgpt-login", "/api/settings", "/api/input", "/api/recover", "/api/dispatch", "/api/stop", "/api/reload-instructions",
                              "/api/review", "/api/routes", "/api/set-projects"}:
             self.send_json({"error": "Not found."}, 404)
             return
@@ -276,6 +293,18 @@ class Handler(BaseHTTPRequestHandler):
             if not isinstance(body, dict):
                 raise ToolError("Expected a JSON object.")
             engine = self.server.engine
+            if self.path == "/api/chatgpt-login":
+                with engine.changed:
+                    if self.server.login_status != "pending":
+                        self.server.login_status = "pending"
+                        Thread(target=self.login_chatgpt, daemon=True).start()
+                self.send_json({"status": self.server.login_status})
+                return
+            if self.path == "/api/settings":
+                with engine.changed:
+                    result = save_settings(body)
+                self.send_json(result)
+                return
             path = body.get("path", ".")
             if self.path != "/api/stop" and not engine.work.storage_available():
                 self.send_json({"error": "Workspace storage is temporarily unavailable. Input was not recorded."}, 503)

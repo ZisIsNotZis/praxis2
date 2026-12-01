@@ -146,3 +146,35 @@ textarea { display: block; width: 100%; min-height: 26px; max-height: 32dvh; bac
   aside { max-height: 24dvh; border-right: 0; border-bottom: 1px solid var(--stroke); }
   .logs { padding: 0 6px; }
 }
+
+#connection-settings {
+  inline-size: min(32rem, calc(100vw - 3rem));
+  max-block-size: calc(100vh - 3rem);
+  border: 1px solid GrayText;
+  border-radius: .65rem;
+  padding: 1rem 1.25rem;
+  color: CanvasText;
+  background: Canvas;
+}
+
+#connection-settings::backdrop {
+  background: rgb(0 0 0 / 45%);
+}
+
+#connection-settings label {
+  display: grid;
+  gap: .3rem;
+  margin-block: .7rem;
+}
+
+#connection-settings input,
+#connection-settings select {
+  font: inherit;
+  padding: .35rem;
+}
+
+.settings-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: .5rem;
+}

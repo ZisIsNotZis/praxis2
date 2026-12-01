@@ -35,6 +35,9 @@ from .work import COMMANDS, DIRECTORY_CHECK_S, RELEASE, Work, display_time, task
 
 LOG = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parent.parent
+PACKAGED_RESOURCES = Path(__file__).resolve().parent / "resources"
+if PACKAGED_RESOURCES.is_dir():
+    ROOT = PACKAGED_RESOURCES
 MODEL_FIELDS = {"role", "content", "tool_calls", "tool_call_id", "reasoning_content"}
 METHODS = {spec["function"]["name"]: spec["function"]["parameters"] for spec in SPECS}
 LEGACY_TOOL_NAMES = {"message": "message_parent"}
@@ -2940,7 +2943,7 @@ class Harness:
                     continue
                 if self.balance_retry_at is not None:
                     if self.balance_retry_at > now:
-                        self.changed.wait(self.balance_retry_at - now)
+                        self.changed.wait(min(3600, self.balance_retry_at - now))
                         continue
                     free = 1
                 started, next_due = self.schedule_ready_turns(now, free)

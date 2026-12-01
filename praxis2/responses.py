@@ -138,6 +138,7 @@ def assistant_message(output):
 class ResponsesModel:
     chatgpt = True
     official = False
+    endpoint = ENDPOINT
     mode = "strip"
 
     def __init__(self, auth, *, effort=None, route_scope=None):
@@ -246,9 +247,10 @@ class ResponsesModel:
         }
         if scope:
             body["include"] = ["reasoning.encrypted_content"]
-        request = Request(ENDPOINT, data=json.dumps(body, ensure_ascii=False).encode(),
+        request = Request(self.endpoint, data=json.dumps(body, ensure_ascii=False).encode(),
                           headers={"Content-Type": "application/json", "Accept": "text/event-stream"})
-        request.add_unredirected_header("Authorization", f"Bearer {key}")
+        if key:
+            request.add_unredirected_header("Authorization", f"Bearer {key}")
         started = time.monotonic()
         telemetry = {}
         try:

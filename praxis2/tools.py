@@ -22,7 +22,7 @@ import subprocess
 import tempfile
 import textwrap
 from types import UnionType
-from typing import Annotated, Literal, NotRequired, TypedDict, Unpack, get_args, get_origin, is_typeddict
+from typing import Annotated, Literal, NotRequired, TypedDict, Union, Unpack, get_args, get_origin, is_typeddict
 import yaml
 
 from .model import setting
@@ -1681,7 +1681,7 @@ def annotation_schema(annotation):
     if get_origin(annotation) is Annotated:
         value, constraints = get_args(annotation)
         return {**annotation_schema(value), **constraints}
-    if get_origin(annotation) is UnionType:
+    if get_origin(annotation) in (UnionType, Union):
         members = [annotation_schema(member) for member in get_args(annotation)]
         types = [member["type"] for member in members]
         result = {**members[0], "type": types}

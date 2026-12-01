@@ -23,7 +23,7 @@ class ProviderConfigTest(TestCase):
     def setUp(self):
         directory = self.enterContext(TemporaryDirectory())
         self.auth = Path(directory) / "auth.json"
-        self.env = {"PRAXIS2_PI_AUTH_FILE": str(self.auth)}
+        self.env = {"PRAXIS2_PI_AUTH_FILE": str(self.auth), "PRAXIS2_AUTO_DEEPSEEK": "1"}
         self.set_entries({
             "volcengine10": {"key": "fixture-ten"},
             "volcengine4": {"key": ["unusable"]},
@@ -172,8 +172,8 @@ class ProviderConfigTest(TestCase):
         self.assertEqual(len(routes), 2)
         self.assertEqual(routes[0].label, "ChatGPT")
 
-    def test_auto_can_exclude_the_official_deepseek_route(self):
-        with patch.dict("os.environ", {**self.env, "PRAXIS2_AUTO_DEEPSEEK": "0"}, clear=True):
+    def test_auto_excludes_the_official_deepseek_route_by_default(self):
+        with patch.dict("os.environ", {"PRAXIS2_PI_AUTH_FILE": str(self.auth)}, clear=True):
             routes = provider_routes(pi_auth_entries=("volcengine2",))
             self.assertEqual([route.label for route in routes], ["ChatGPT", "Volcengine (volcengine2)"])
             self.assertEqual(provider_routes("deepseek")[0].label, "DeepSeek")
