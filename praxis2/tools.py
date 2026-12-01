@@ -361,6 +361,21 @@ def tree_layer(layer, scopes, *, per_directory=False):
     return candidates, ignored
 
 
+def ignored_copy_entries(source):
+    excluded = set()
+    directories = [source]
+    scopes = {}
+    while directories:
+        layer = [(directory, 0, True) for directory in directories]
+        candidates, ignored = tree_layer(layer, scopes)
+        excluded.update(Path(path) for path in ignored)
+        directories = [
+            entry for entries in candidates.values() for entry in entries
+            if entry not in excluded and not entry.is_symlink() and entry.is_dir()
+        ]
+    return excluded
+
+
 class WorkspaceTools:
     def __init__(self, engine, agent, *, task_cutoff=None, single_call=True):
         self.task_cutoff = task_cutoff
@@ -1376,9 +1391,12 @@ class WorkspaceTools:
                 if target.exists() and not overwrite and not (source.is_dir() and target.is_dir() and recursive):
                     raise ToolError(f"destination exists: {self.relative(target)}")
                 if source.is_dir():
+                    excluded = ignored_copy_entries(source) if not moving and not ignored else set()
                     for directory, dirs, files in os.walk(source):
-                        names = dirs + files
-                        dirs[:] = [name for name in dirs if name.casefold() != ".praxis2"]
+                        parent = Path(directory)
+                        names = [name for name in dirs + files if parent / name not in excluded]
+                        dirs[:] = [name for name in dirs if parent / name not in excluded
+                                   and name.casefold() != ".praxis2"]
                         for name in names:
                             if name.casefold() == ".praxis2":
                                 if moving and target.exists():
@@ -1395,8 +1413,9 @@ class WorkspaceTools:
                         target.parent.mkdir(parents=True, exist_ok=True)
                         shutil.move(source, target)
                     else:
-                        ignore = None if moving else lambda _directory, names: [
-                            name for name in names if name.casefold() == ".praxis2"]
+                        ignore = None if moving else lambda directory, names: [
+                            name for name in names
+                            if name.casefold() == ".praxis2" or Path(directory) / name in excluded]
                         shutil.copytree(source, target, dirs_exist_ok=recursive, symlinks=True, ignore=ignore)
                         if moving:
                             shutil.rmtree(source)
@@ -1418,7 +1437,9 @@ class WorkspaceTools:
 
     def copy(self, globs: list[str], destination: str, recursive: bool = False, overwrite: bool = False,
              include_hidden: bool = False, include_ignored: bool = False):
-        """Copy paths. Wildcards cross directories only as **. End destination with / to copy into a directory."""
+        """Copy paths. Directory copies skip Git-ignored entries unless include_ignored is true.
+        Wildcards cross directories only as **. End destination with / to copy into a directory.
+        """
         return self.transfer(globs, destination, recursive, overwrite, include_hidden, include_ignored, False)
 
 

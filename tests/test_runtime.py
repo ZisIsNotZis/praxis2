@@ -7898,6 +7898,35 @@ sys.exit(7)
         self.assertFalse(temporary.exists())
         self.assertTrue((shared / "installed.txt").exists())
 
+    def test_directory_copy_omits_ignored_artifacts_unless_requested(self):
+        engine = self.harness(hold=True)
+        agent = engine.agents["/"]
+        tools = WorkspaceTools(engine, agent)
+        subprocess.run(["git", "init", "-q"], cwd=agent.directory, check=True)
+        source = agent.directory / "source"
+        source.mkdir()
+        (source / ".gitignore").write_text(".tmp/\n*.trace\ncache/\n", encoding="utf-8")
+        (source / "entry.txt").touch()
+        (source / "build.trace").touch()
+        (source / "assets/cache").mkdir(parents=True)
+        (source / "assets/cache/large.bin").touch()
+        (source / "assets/visible.txt").touch()
+        (source / ".tmp").mkdir()
+        (source / ".tmp" / "result.txt").touch()
+        subprocess.run(["git", "add", "-f", "source/.tmp/result.txt"], cwd=agent.directory, check=True)
+        (source / ".tmp" / "scratch.txt").touch()
+        self.assertIn("copied source", tools.copy(["source"], "review"))
+        review = agent.directory / "review"
+        self.assertTrue((review / "entry.txt").is_file())
+        self.assertTrue((review / ".gitignore").is_file())
+        self.assertTrue((review / ".tmp/result.txt").is_file())
+        self.assertFalse((review / ".tmp/scratch.txt").exists())
+        self.assertFalse((review / "build.trace").exists())
+        self.assertTrue((review / "assets/visible.txt").is_file())
+        self.assertFalse((review / "assets/cache").exists())
+        self.assertIn("copied source", tools.copy(["source"], "full", include_ignored=True))
+        self.assertTrue((agent.directory / "full" / ".tmp/scratch.txt").is_file())
+
     def test_delete_preflights_hidden_and_ignored_descendants(self):
         engine = self.harness()
         agent = engine.agents["/"]
