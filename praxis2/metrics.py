@@ -17,6 +17,70 @@ def milliseconds(value):
     return round(datetime.fromisoformat(value).timestamp() * 1000)
 
 
+ROUTE_TOKEN_FIELDS = ("prompt_tokens", "completion_tokens", "cache_hit_tokens")
+
+
+@dataclass(frozen=True, slots=True)
+class FailedRouteAttempt:
+    route: str
+    reason: str | None
+    duration: int | None
+    tokens: tuple[int | None, ...]
+
+    @classmethod
+    def from_usage(cls, usage):
+        records = usage.get("route_attempts")
+        if not records:
+            return ()
+        attempts = []
+        for attempt in records:
+            route = attempt.get("route")
+            if not isinstance(route, str) or not route:
+                continue
+            reason = attempt.get("transport_reason") or attempt.get("code")
+            status = attempt.get("status")
+            if not reason and type(status) is int and 400 <= status <= 599:
+                reason = f"HTTP {status}"
+            reason = reason or attempt.get("error_type")
+            duration = attempt.get("duration_ms")
+            tokens = attempt.get("usage") or {}
+            attempts.append(cls(route, reason if isinstance(reason, str) and reason else None,
+                                duration if isinstance(duration, int) else None,
+                                tuple(tokens.get(key) for key in ROUTE_TOKEN_FIELDS)))
+        return tuple(attempts)
+
+
+class RouteFailures:
+    def __init__(self):
+        self.totals = defaultdict(Counter)
+        self.reasons = defaultdict(Counter)
+        self.reason_durations = defaultdict(Counter)
+
+    def extend(self, attempts):
+        for attempt in attempts:
+            totals = self.totals[attempt.route]
+            totals["attempts"] += 1
+            if attempt.reason is not None:
+                self.reasons[attempt.route][attempt.reason] += 1
+            if attempt.duration is not None:
+                totals["duration_ms"] += attempt.duration
+                if attempt.reason is not None:
+                    self.reason_durations[attempt.route][attempt.reason] += attempt.duration
+            if not any(isinstance(value, int) for value in attempt.tokens[:2]):
+                totals["unmeasured_attempts"] += 1
+            for key, value in zip(ROUTE_TOKEN_FIELDS, attempt.tokens):
+                if isinstance(value, int):
+                    totals[key] += value
+
+    def view(self):
+        failures = {route: dict(totals) for route, totals in self.totals.items()}
+        for route, reasons in self.reasons.items():
+            failures[route]["reasons"] = dict(reasons)
+        for route, durations in self.reason_durations.items():
+            failures[route]["reason_duration_ms"] = dict(durations)
+        return failures
+
+
 class RequestStats:
     """Lifetime diagnostics for one Agent, accumulated as requests are committed."""
 
@@ -31,40 +95,16 @@ class RequestStats:
         self.counts = Counter()
         self.sums = Counter()
         self.failed_model_usage = Counter()
-        self.failed_routes = {}
-        self.route_failure_reasons = {}
-        self.route_failure_duration_ms = {}
+        self.failed_routes = RouteFailures()
 
-    def record(self, usage, *, failed=False):
+    def record(self, usage, *, failed=False, attempts=()):
         self.latest = usage
         self.counts["requests"] += 1
         if failed:
             for key in self.FAILED_FIELDS:
                 if isinstance(usage.get(key), int):
                     self.failed_model_usage[key] += usage[key]
-        for attempt in usage.get("route_attempts") or ():
-            route = attempt.get("route")
-            if not route:
-                continue
-            totals = self.failed_routes.setdefault(route, Counter())
-            totals["attempts"] += 1
-            reason = attempt.get("transport_reason") or attempt.get("code")
-            status = attempt.get("status")
-            if not reason and type(status) is int and 400 <= status <= 599:
-                reason = f"HTTP {status}"
-            reason = reason or attempt.get("error_type")
-            if isinstance(reason, str) and reason:
-                self.route_failure_reasons.setdefault(route, Counter())[reason] += 1
-            if isinstance(attempt.get("duration_ms"), int):
-                totals["duration_ms"] += attempt["duration_ms"]
-                if isinstance(reason, str) and reason:
-                    self.route_failure_duration_ms.setdefault(route, Counter())[reason] += attempt["duration_ms"]
-            tokens = attempt.get("usage") or {}
-            if not any(isinstance(tokens.get(key), int) for key in ("prompt_tokens", "completion_tokens")):
-                totals["unmeasured_attempts"] += 1
-            for key in ("prompt_tokens", "completion_tokens", "cache_hit_tokens"):
-                if isinstance(tokens.get(key), int):
-                    totals[key] += tokens[key]
+        self.failed_routes.extend(attempts)
         replay_items = usage.get("native_replay_items")
         if type(replay_items) is int and replay_items >= 0:
             self.counts["native_replay_measured_requests"] += 1
@@ -101,12 +141,7 @@ class RequestStats:
         result.update(self.counts)
         result.update(requests=self.counts["requests"], latest=self.latest,
                       failed_model_usage=dict(self.failed_model_usage))
-        if self.failed_routes:
-            failed_routes = {route: dict(totals) for route, totals in self.failed_routes.items()}
-            for route, reasons in self.route_failure_reasons.items():
-                failed_routes[route]["reasons"] = dict(reasons)
-            for route, durations in self.route_failure_duration_ms.items():
-                failed_routes[route]["reason_duration_ms"] = dict(durations)
+        if failed_routes := self.failed_routes.view():
             result["failed_routes"] = failed_routes
         if self.counts["native_replay_retries"]:
             result["native_replay_rejected_usage"] = {
@@ -142,14 +177,15 @@ class Sample:
     failed: bool = False
     thinking_enabled: bool | None = None
     tool_calls: int | None = None
+    failed_attempts: tuple[FailedRouteAttempt, ...] = ()
 
     @classmethod
-    def from_usage(cls, usage, start, end, *, failed):
+    def from_usage(cls, usage, start, end, *, failed, attempts):
         identity = (usage.get(key) for key in ("route", "model", "reasoning_effort"))
         model_key = model_identity(*(value if type(value) is str else None for value in identity))
         return cls(start, usage.get("prompt_tokens"), usage.get("cache_hit_tokens"), token_cost(usage, start, end),
                    model_key, usage.get("completion_tokens"), usage.get("reasoning_tokens"),
-                   usage.get("compacted"), failed, usage.get("thinking_enabled"), usage.get("tool_calls"))
+                   usage.get("compacted"), failed, usage.get("thinking_enabled"), usage.get("tool_calls"), attempts)
 
     def totals(self):
         measured = isinstance(self.prompt, int) and isinstance(self.hit, int)
@@ -182,7 +218,8 @@ class Activity:
         if entry["role"] == "compact":
             self.compact_ms = milliseconds(entry["time"])
         if usage:
-            self.requests.record(usage, failed=kind == "error")
+            attempts = FailedRouteAttempt.from_usage(usage)
+            self.requests.record(usage, failed=kind == "error", attempts=attempts)
             end = milliseconds(entry["time"])
             work = usage.get("work_ms", usage.get("duration_ms"))
             start = usage.get("started_at_ms")
@@ -190,7 +227,7 @@ class Activity:
                 start = end - (work if isinstance(work, int) else 0)
                 if usage.get("compacted") and self.compact_ms is not None:
                     start = min(start, self.compact_ms - 1)
-            self.add_sample(Sample.from_usage(usage, start, end, failed=kind == "error"))
+            self.add_sample(Sample.from_usage(usage, start, end, failed=kind == "error", attempts=attempts))
             if run_start is None and isinstance(work, int) and work > 0:
                 run_start = end - work
         elif "billing_nano" in entry:
@@ -231,11 +268,14 @@ class Activity:
         """Keep model telemetry and the billing interval on the same request time basis."""
         totals = EMPTY_TOTALS
         groups = defaultdict(Counter)
+        failures = RouteFailures()
         for activity in activities:
             for sample in activity.samples:
                 if (start is not None and sample.time < start) or (end is not None and sample.time >= end):
                     continue
                 totals = add_totals(totals, sample.totals())
+                if sample.failed_attempts:
+                    failures.extend(sample.failed_attempts)
                 if sample.model_key is None:
                     continue
                 group = groups[sample.model_key]
@@ -261,7 +301,7 @@ class Activity:
         model_usage = [{"route": route, "model": model, "reasoning_effort": effort, **group}
                        for (route, model, effort), group in sorted(
                            groups.items(), key=lambda item: tuple(value or "" for value in item[0]))]
-        return {"billing": UsageIndex.view(totals), "model_usage": model_usage}
+        return {"billing": UsageIndex.view(totals), "model_usage": model_usage, "failed_routes": failures.view()}
 
     @staticmethod
     def workspace_view(activities, *, scope="workspace"):

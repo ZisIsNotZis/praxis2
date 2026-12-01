@@ -9014,7 +9014,13 @@ sys.exit(7)
             child.activity.record(child.path, row("_meta", "", time="2026-11-25T03:20:00Z", kind="error",
                                                   usage={"prompt_tokens": 200, "cache_hit_tokens": 80,
                                                          "route": "fixture", "model": "model-a",
-                                                         "reasoning_effort": "medium", "completion_tokens": 7}))
+                                                         "reasoning_effort": "medium", "completion_tokens": 7,
+                                                         "route_attempts": [
+                                                             {"route": "ChatGPT", "duration_ms": 7,
+                                                              "code": "subscription_sharing_usage_limit_exceeded"},
+                                                             {"route": "fixture", "status": 503, "duration_ms": 11,
+                                                              "usage": {"completion_tokens": 7}},
+                                                         ]}))
 
         with Server(("127.0.0.1", 0), engine) as server:
             serving = threading.Thread(target=server.serve_forever, daemon=True)
@@ -9042,6 +9048,16 @@ sys.exit(7)
                 self.assertEqual((billing["prompt_tokens"], billing["cache_hit_tokens"]), (300, 140))
                 direct = stats(path="child", since=start, until=end)
                 self.assertEqual(direct["billing"], billing)
+                failures = {
+                    "ChatGPT": {"attempts": 1, "duration_ms": 7, "unmeasured_attempts": 1,
+                                "reasons": {"subscription_sharing_usage_limit_exceeded": 1},
+                                "reason_duration_ms": {"subscription_sharing_usage_limit_exceeded": 7}},
+                    "fixture": {"attempts": 1, "duration_ms": 11, "completion_tokens": 7,
+                                "reasons": {"HTTP 503": 1}, "reason_duration_ms": {"HTTP 503": 11}},
+                }
+                self.assertEqual(scheduled["failed_routes"], failures)
+                self.assertEqual(direct["failed_routes"], failures)
+                self.assertEqual(stats(scope="workspace", since=end)["failed_routes"], {})
                 group, = scheduled["model_usage"]
                 self.assertEqual(direct["model_usage"], [group])
                 self.assertEqual((group["route"], group["model"], group["reasoning_effort"]),
