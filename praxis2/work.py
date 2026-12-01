@@ -1,0 +1,943 @@
+"""Durable assignments, reminders and lifecycle commands owned by the harness."""
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import sqlite3
+from stat import S_ISDIR
+import threading
+import time
+from uuid import uuid4
+
+from .tools import ToolError, command, write_atomic
+from .work_store import WorkStore
+
+
+LOG = logging.getLogger(__name__)
+COMMANDS = {"/compact", "/idle", "/decommission"}
+RELEASE = "This item is now yours to remember. The harness no longer tracks it for you."
+DIRECTORY_CHECK_S = 30
+
+
+def display_time(value, *, short=False):
+    when = datetime.fromisoformat(value) if isinstance(value, str) else datetime.fromtimestamp(value)
+    if short:
+        return when.astimezone().strftime("%m-%d %H:%M")
+    return when.astimezone().strftime("%Y-%m-%d %H:%M:%S.%f")[:-3]
+
+
+def task_text(task, *, include_time=True):
+    prefix = f"task update {display_time(task['time'])}: " if include_time and task.get("time") else ""
+    reason = f"\nReason: {task['reason']}" if task.get("reason") else ""
+    scope = "Full goal: " if task.get("goal") else ""
+    return prefix + scope + task["task"] + reason
+
+
+def timer_started_at(memory):
+    return memory.get("updated_at", memory["due"] - memory["period"])
+
+
+@dataclass
+class WorkState:
+    tasks: list = field(default_factory=list)
+    memories: dict = field(default_factory=dict)
+    commands: list = field(default_factory=list)
+    stop: dict | None = None
+    retired: bool = False
+    directory_missing: bool = False
+    brief_only: bool = False
+
+    def __post_init__(self):
+        # The first release allowed multiple goal markers in a directory.
+        # Preserve their assignments while protecting just the original goal.
+        goal = self.goal
+        for task in self.tasks:
+            if task is not goal:
+                task.pop("goal", None)
+
+    @property
+    def goal(self):
+        return next((task for task in self.tasks if task.get("goal")), None)
+
+
+class Work:
+    def __init__(self, engine):
+        self.engine = engine
+        mount = engine.internal / "work-root.json"
+        relative = json.loads(mount.read_bytes()) if mount.exists() else "."
+        if not isinstance(relative, str) or (relative != "." and set(Path(relative).parts) != {".."}):
+            raise ToolError(f"Invalid work journal location: {mount}")
+        self.anchor = (engine.root / relative).resolve()
+        if self.anchor != engine.root:
+            if not (self.anchor / ".praxis2" / "children.json").is_file():
+                raise ToolError(f"Work journal owner is missing: {self.anchor}")
+            engine.take_directory_lock(self.anchor)
+        self.store = WorkStore(self.anchor / ".praxis2")
+        try:
+            data = self.store.load()
+            self.sequence = data["sequence"]
+            self.states = {self.from_journal(path): WorkState(**self.map_state(value, self.from_journal))
+                           for path, value in data["states"].items()}
+            self.outbox = [self.map_event(event, self.from_journal) for event in data["outbox"]]
+        except BaseException:
+            self.store.close()
+            raise
+        self.reminders = {}
+        self.thread = None
+        self.kill_attempts = set()
+        self.next_directory_check = 0
+
+    @staticmethod
+    def path_key(directory, base):
+        relative = Path(os.path.relpath(directory, base)).as_posix()
+        if relative == ".":
+            return "/"
+        return relative if relative == ".." or relative.startswith("../") else "/" + relative
+
+    def from_journal(self, key):
+        return key if self.anchor == self.engine.root else self.path_key(self.anchor / key.lstrip("/"), self.engine.root)
+
+    def to_journal(self, key):
+        return key if self.anchor == self.engine.root else self.path_key(self.engine.root / key.lstrip("/"), self.anchor)
+
+    @staticmethod
+    def map_state(value, key):
+        tasks = [{**item, "issuer": key(item["issuer"]) if item["issuer"] is not None else None}
+                 for item in value.get("tasks", [])]
+        commands = [{**item, "issuer": key(item["issuer"])} for item in value.get("commands", [])]
+        stop = value.get("stop")
+        if stop:
+            stop = {**stop, "root": key(stop["root"]), "issuer": key(stop["issuer"])}
+        return {**value, "tasks": tasks, "commands": commands, "stop": stop}
+
+    @staticmethod
+    def map_event(event, key):
+        source = event["source"]
+        if source.startswith("/") or source == ".." or source.startswith("../"):
+            source = key(source)
+        return {**event, "path": key(event["path"]), "source": source}
+
+    def mount_record(self, agent):
+        mount = agent.log_file.parent / "work-root.json"
+        relative = Path(os.path.relpath(self.anchor, agent.directory)).as_posix()
+        data = json.dumps(relative).encode()
+        if mount.exists() and mount.read_bytes() == data:
+            return
+        local = agent.log_file.parent
+        if self.store.path.parent != local:
+            state = WorkStore.read_existing(local)
+            if state.get("outbox") or any(item.get("tasks") or item.get("commands") or item.get("stop")
+                                         or item.get("retired") for item in state.get("states", {}).values()):
+                raise ToolError(f"{agent.directory} has a separate journal with work still in flight.")
+        return mount, data
+
+    def save(self, paths=None):
+        """Commit affected states and the pending events under the harness lock."""
+        states = {}
+        deleted = set()
+        for name in self.states if paths is None else paths:
+            key = self.to_journal(name)
+            state = self.states.get(name)
+            if state is None:
+                deleted.add(key)
+                continue
+            data = vars(state).copy()
+            if name in self.engine.agents:
+                data.pop("memories")
+            if not (state.tasks and state.directory_missing):
+                data.pop("directory_missing")
+            if not state.brief_only:
+                data.pop("brief_only")
+            states[key] = data if self.anchor == self.engine.root else self.map_state(data, self.to_journal)
+        if paths is None:
+            deleted = self.store.state_keys - states.keys()
+        outbox = self.outbox if self.anchor == self.engine.root else [self.map_event(event, self.to_journal)
+                                                                       for event in self.outbox]
+        self.store.save(self.sequence, states, deleted, outbox)
+        self.engine.revision += 1
+        self.engine.changed.notify_all()
+
+    def load_memory(self, agent):
+        path = agent.log_file.parent / "memory.json"
+        state = self.states.get(agent.path)
+        if path.exists():
+            data = json.loads(path.read_bytes())
+            memories = data["memories"]
+            if agent.memory_release_version > data.get("released_through", 0):
+                memories = {}
+                self.save_memory(agent, memories=memories, reminders=data["reminders"])
+            if state is not None or memories:
+                self.states.setdefault(agent.path, WorkState()).memories = memories
+            if data["reminders"]:
+                self.reminders[agent.path] = data["reminders"]
+        elif state and state.memories:
+            self.save_memory(agent)
+
+    def save_memory(self, agent, memories=None, reminders=None):
+        if memories is None:
+            state = self.states.get(agent.path)
+            memories = state.memories if state else {}
+        if reminders is None:
+            reminders = self.reminders.get(agent.path, [])
+        data = {"memories": memories, "reminders": reminders, "released_through": agent.memory_release_version}
+        write_atomic(agent.log_file.parent / "memory.json",
+                     json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode())
+        self.engine.revision += 1
+        self.engine.changed.notify_all()
+
+    def update_memories(self, agent, state, memories, reminders, now):
+        ended = [timer_started_at(memory) for name, memory in state.memories.items()
+                 if memory["due"] is not None and
+                 (name not in memories or memories[name]["due"] is None
+                  or timer_started_at(memories[name]) != timer_started_at(memory))]
+        if ended:
+            event = {"id": uuid4().hex, "kind": "wait_time", "wait_started_ms": round(min(ended) * 1000),
+                     "ended_at": datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="milliseconds")}
+            reminders = [*reminders, event]
+        self.save_memory(agent, memories, reminders)
+        state.memories = memories
+        if reminders:
+            self.reminders[agent.path] = reminders
+        else:
+            self.reminders.pop(agent.path, None)
+        if ended:
+            self.deliver_event(agent, event)
+
+    def next_id(self):
+        self.sequence += 1
+        return self.sequence
+
+    def retired(self, path):
+        state = self.states.get(path)
+        return bool(state and state.retired)
+
+    def active(self, path):
+        state = self.states.get(path)
+        return bool(state and (state.tasks or state.stop or state.commands))
+
+    def children(self, agent):
+        return [child for child in self.engine.visible_descendants(agent, 1) if not self.retired(child.path)]
+
+    def processes(self, agent):
+        return [process for process in self.engine.processes.running.values() if process["agent"] == agent.path]
+
+    def child_is_paused(self, child):
+        return (child.paused or self.assignment_directory_unavailable(child.path)
+                or not self.engine.in_scheduling_scope(child.path))
+
+    def dependencies(self, agent):
+        state = self.states.get(agent.path)
+        children, paused = [], []
+        for child in self.children(agent):
+            if self.active(child.path):
+                group = paused if self.child_is_paused(child) else children
+                group.append(self.engine.relative_agent_path(agent, child.path))
+        processes = [str(process.get("name") or process["pid"]) for process in self.processes(agent)
+                     if not process.get("background")]
+        timers = [name for name, memory in state.memories.items() if memory["due"] is not None] if state else []
+        return {kind: values for kind, values in (("subagents", children), ("paused_subagents", paused),
+                                                  ("processes", processes), ("timers", timers)) if values}
+
+    def can_wait(self, agent):
+        dependencies = self.dependencies(agent)
+        return bool(dependencies.keys() - {"paused_subagents", "processes"}) or any(
+            self.engine.processes.has_wait_deadline(process) for process in self.processes(agent)
+        )
+
+    def note(self, agent, name):
+        state = self.states.get(agent.path)
+        if not state or name not in state.memories:
+            raise ToolError("This note is no longer available.")
+        return state.memories[name].copy()
+
+    def view(self, agent, children=None, *, details=True, note_text=True):
+        state = self.states.get(agent.path)
+        memories = list(state.memories.values()) if state else []
+        if not note_text:
+            memories = [{"name": note["name"], "characters": len(note["content"]),
+                         "due": note["due"], "remaining": note["remaining"],
+                         "forever": note.get("forever", note["due"] is not None and note["remaining"] is None)}
+                        for note in memories]
+        if not details:
+            return {"memories": memories}
+        if children is None:
+            children = self.children(agent)
+        return {"tasks": state.tasks if state else [], "memories": memories,
+                "subagents": [{"path": child.path, "tasks": self.states[child.path].tasks}
+                              for child in children if self.active(child.path)]}
+
+    def assignment_text(self, agent, task_id):
+        work = self.view(agent)
+        for task in work["tasks"]:
+            if task["id"] == task_id:
+                return f"Your active assignment #{task_id}\n" + task_text(task)
+        for child in work["subagents"]:
+            for task in child["tasks"]:
+                if task["id"] == task_id and task["issuer"] == agent.path:
+                    label = self.engine.relative_agent_path(agent, child["path"])
+                    return f"Your active assignment #{task_id} to {label}\n" + task_text(task)
+        if (index := agent.task_rows.get(task_id)) is not None:
+            entry = agent.rows[index]
+            if entry.get("kind") == "input":
+                when = entry.get("task_time", entry["time"])
+                return f"Your assignment #{task_id}\n" + task_text({"task": entry["content"], "time": when})
+            return entry["content"]
+        for path, state in self.states.items():
+            if state.directory_missing or path not in self.engine.agents:
+                for task in state.tasks:
+                    if task["id"] == task_id and task["issuer"] == agent.path:
+                        return f"Your assignment #{task_id}\n" + task_text(task)
+        raise ToolError(f"Assignment #{task_id} is unavailable. Search your trajectory with history for past work.")
+
+    def emit(self, path, content, kind, source="harness", *, priority="high", event_id=None, **meta):
+        self.outbox.append({"id": event_id or uuid4().hex, "path": path, "content": content, "kind": kind,
+                            "source": source, "priority": priority, **meta})
+
+    def deliver(self):
+        pending = []
+        deferred = set()
+        for event in self.outbox:
+            agent = self.engine.agents.get(event["path"])
+            if agent is not None and event["id"] in agent.work_receipts:
+                continue
+            pending.append(event)
+            if agent is not None and not self.retired(agent.path):
+                self.deliver_when_available(agent, event, deferred)
+        if len(pending) != len(self.outbox):
+            self.outbox = pending
+            self.save(())
+        for path, events in list(self.reminders.items()):
+            agent = self.engine.agents.get(path)
+            if agent is None or self.retired(path) or path in deferred:
+                continue
+            pending = [event for event in events if event["id"] not in agent.work_receipts]
+            for event in pending:
+                self.deliver_when_available(agent, event, deferred)
+            if len(pending) != len(events):
+                try:
+                    self.save_memory(agent, reminders=pending)
+                except OSError:
+                    LOG.debug("Could not clear delivered reminders for %s; will retry.", path, exc_info=True)
+                    continue
+                if pending:
+                    self.reminders[path] = pending
+                else:
+                    del self.reminders[path]
+
+    def deliver_when_available(self, agent, event, deferred):
+        if agent.path in deferred:
+            return
+        try:
+            if (not self.assignment_directory_unavailable(agent.path)
+                    and self.directory_is_missing(agent.log_file.parent) is False):
+                self.deliver_event(agent, event)
+                return
+        except OSError:
+            LOG.debug("Could not write an event for %s; will retry.", agent.path, exc_info=True)
+        # Preserve order for this recipient while other directories keep receiving work.
+        deferred.add(agent.path)
+
+    def deliver_event(self, agent, event):
+        if any(entry.get("work_id") == event["id"] for entry in agent.pending):
+            return
+        if event["kind"] == "wait_time":
+            self.engine.record_wait(agent, event["wait_started_ms"], event["ended_at"], event["id"])
+            return
+        fields = {key: value for key, value in event.items()
+                  if key not in {"id", "path", "content", "source", "priority"}}
+        self.engine.receive(agent, event["content"], event.get("priority", "high"), event["source"],
+                            work_id=event["id"], **fields)
+
+    def append_batch(self, parent, targets, *, checkpoint=None, reason="", structured=False, brief_paths=()):
+        accepted = []
+        for item in targets:
+            target, task, task_reason, *operation = item
+            operation, goal = operation if operation else (None, False)
+            state = self.states.setdefault(target.path, WorkState())
+            if operation == "compact":
+                queued = next((entry for entry in state.commands
+                               if entry.get("requested") and entry["issuer"] == parent.path), None)
+                if queued is not None:
+                    accepted.append((target.path, operation, queued["id"]))
+                    continue
+            version = self.next_id()
+            accepted.append((target.path, task if task is not None else operation, version))
+            if operation == "decommission":
+                state.retired = True
+                self.engine.publish(target, lambda label: f"Agent {label} was decommissioned.",
+                                    kind="related_agent", exclude=(parent.path,))
+            elif operation == "compact" or (not structured and task in COMMANDS):
+                if operation == "compact":
+                    state.commands.append({"id": version, "command": "/compact", "issuer": parent.path,
+                                           "reason": task_reason, "requested": True})
+                    continue
+                command = {"id": version, "command": task, "issuer": parent.path, "reason": task_reason}
+                label = self.engine.relative_agent_path(target, parent.path)
+                self.emit(target.path, f"Lifecycle command #{version} from {label}: {task}",
+                          "work_control", parent.path, priority=None, control_id=version, source_relative=label)
+                if task == "/compact" or state.commands or state.stop or not self.start_stop(target, command):
+                    state.commands.append(command)
+                    if (task == "/compact" and state.commands[0] is command and not state.stop
+                            and not target.paused and target.forced is None):
+                        target.forced = "work_compact"
+                        self.engine.schedule(target, 0)
+            else:
+                if target.path in brief_paths:
+                    state.brief_only = True
+                if not state.tasks:
+                    state.directory_missing = False
+                assignment = {"id": version, "task": task, "issuer": parent.path,
+                              "reason": task_reason, "time": time.time()}
+                if goal:
+                    assignment["goal"] = True
+                state.tasks.append(assignment)
+                if not state.stop and not any(command["command"] != "/compact" for command in state.commands):
+                    state.retired = False
+                    if not target.requires_tool_review:
+                        target.resume()
+                    self.task_input(target, state.tasks[-1])
+        if checkpoint:
+            self.engine.compact(parent, checkpoint, self.engine.snapshot(parent), reason=reason)
+        self.save({target.path for target, *_ in targets} if structured else None)
+        if structured:
+            for target, _, _, operation, _ in targets:
+                if operation == "decommission" and self.retired(target.path):
+                    self.engine.release_retired_lock(target)
+        self.deliver()
+        return accepted
+
+    def task_input(self, target, task):
+        label = self.engine.relative_agent_path(target, task["issuer"])
+        self.emit(target.path, f"Task #{task['id']} from {label}:\n{task_text(task)}",
+                  "task_assignment", task["issuer"], task_id=task["id"], source_relative=label)
+
+    def withdraw(self, parent, requests):
+        _, busy = self.engine.live_state(time.time_ns() // 1_000_000)
+        selected = []
+        receipts = []
+        for target, reason in requests:
+            label = self.engine.relative_agent_path(parent, target.path)
+            if not reason:
+                raise ToolError(f'Give a reason for withdrawing assignments from "{label}".')
+            state = self.states.get(target.path)
+            if state is None or not state.tasks:
+                receipts.append(f"{label} has no open assignments")
+                continue
+            if any(task["issuer"] != parent.path for task in state.tasks):
+                raise ToolError(f'"{label}" also has assignments from another issuer. Leave those open and '
+                                "coordinate with their issuer before withdrawing this child.")
+            if target.requires_tool_review:
+                raise ToolError(f'"{label}" has unresolved tool effects. Review those effects before withdrawal.')
+            scheduled = target.wake_at is not None and not target.paused
+            if target.active or target.turn_started_ms is not None or scheduled:
+                raise ToolError(f'"{label}" has a running or scheduled turn. Wait for it to settle before withdrawal.')
+            if state.commands or state.stop or target.forced:
+                raise ToolError(f'"{label}" has an open lifecycle command. Resolve it before withdrawal.')
+            if (self.processes(target) or any(note["due"] is not None for note in state.memories.values())
+                    or any(child.path in busy and child.directory.is_relative_to(target.directory)
+                           for child in self.engine.agents.values() if child is not target)):
+                raise ToolError(f'"{label}" has dependent work. Resolve its subagents, processes or timers first.')
+            task_ids = [task["id"] for task in state.tasks]
+            if (target.pending or any(self.interrupts_withdrawal(event, target, task_ids) for event in self.outbox)
+                    or any(event["kind"] == "memory_timer" and event["id"] not in target.work_receipts
+                           for event in self.reminders.get(target.path, ()))):
+                raise ToolError(f'"{label}" has pending input. Let it settle before withdrawal.')
+            ids = ", ".join(f"#{task_id}" for task_id in task_ids)
+            selected.append((target, reason, label, state.tasks, task_ids, ids))
+            receipts.append(f"Withdrew assignments {ids} from {label}")
+        if not selected:
+            return "; ".join(receipts) + "."
+
+        previous_outbox = self.outbox
+        invalidated = {(target.path, task_id) for target, _, _, _, task_ids, _ in selected for task_id in task_ids}
+        self.outbox = [event for event in previous_outbox if event["kind"] != "task_assignment"
+                       or (event["path"], event.get("task_id")) not in invalidated]
+        for target, reason, label, _, task_ids, ids in selected:
+            self.states[target.path].tasks = []
+            self.emit(parent.path, f"Withdrew assignments {ids} from {label}.\nReason: {reason}",
+                      "task_withdrawn", task_ids=task_ids)
+            parent_label = self.engine.relative_agent_path(target, parent.path)
+            self.emit(target.path, f"{parent_label} withdrew assignments {ids}.\nReason: {reason}",
+                      "work_withdrawn", parent.path, priority=None, source_relative=parent_label)
+        try:
+            self.save(target.path for target, *_ in selected)
+        except BaseException:
+            for target, _, _, tasks, _, _ in selected:
+                self.states[target.path].tasks = tasks
+            self.outbox = previous_outbox
+            raise
+        for target, *_ in selected:
+            target.stop_confirmation = None
+            target.due = target.grace_due = None
+            target.queued_started_ms = target.grace_started_ms = None
+        self.deliver()
+        return "; ".join(receipts) + "."
+
+    @staticmethod
+    def interrupts_withdrawal(event, target, task_ids):
+        return (event["path"] == target.path and event["id"] not in target.work_receipts
+                and event["priority"] in {"high", "low"}
+                and not (event["kind"] == "task_assignment" and event.get("task_id") in task_ids))
+
+    def user_task(self, agent, content, source, supersedes=None):
+        state = self.states.setdefault(agent.path, WorkState())
+        if supersedes is not None:
+            if (not isinstance(supersedes, list) or not supersedes
+                    or any(type(identifier) is not int for identifier in supersedes)
+                    or len(supersedes) != len(set(supersedes))):
+                raise ToolError("Provide distinct open root assignment IDs to supersede.")
+            owned = {task["id"] for task in state.tasks if task["issuer"] is None
+                     and task["id"] in agent.task_rows}
+            if not set(supersedes) <= owned:
+                raise ToolError("Supersede only recorded, open root assignments.")
+        previous = state.tasks, state.directory_missing, self.sequence, len(self.outbox)
+        identifier = self.next_id()
+        remaining = state.tasks if supersedes is None else [task for task in state.tasks if task["id"] not in supersedes]
+        if not state.tasks:
+            state.directory_missing = False
+        state.tasks = [*remaining, {"id": identifier, "task": content, "issuer": None, "source": source,
+                                   "time": time.time(), "reason": ""}]
+        if supersedes is not None:
+            ids = ", ".join(f"#{item}" for item in supersedes)
+            self.emit(agent.path, f"Assignment #{identifier} superseded open root assignments {ids}.",
+                      "work_superseded", source, priority=None, task_ids=supersedes, replacement_id=identifier)
+        self.emit(agent.path, content, "input", source, task_id=identifier, task_time=state.tasks[-1]["time"])
+        try:
+            self.save((agent.path,))
+        except BaseException:
+            state.tasks, state.directory_missing, self.sequence, outbox_size = previous
+            del self.outbox[outbox_size:]
+            raise
+        self.deliver()
+
+    def memory(self, agent, name, content, timer_period_s, timer_count, reason):
+        state = self.states.setdefault(agent.path, WorkState())
+        memories = state.memories.copy()
+        now = time.time()
+        removed = None
+        if not content:
+            removed = memories.pop(name, None)
+        else:
+            memories[name] = {"name": name, "content": content, "reason": reason, "period": timer_period_s,
+                              "updated_at": now,
+                              "remaining": timer_count or None,
+                              "forever": bool(timer_period_s and not timer_count),
+                              "due": now + timer_period_s if timer_period_s else None}
+        self.update_memories(agent, state, memories, self.reminders.get(agent.path, ()), now)
+        return self.memory_release(removed) if removed else ""
+
+    @staticmethod
+    def memory_release(memory):
+        args = {"name": memory["name"], "content": memory["content"], "timer_period_s": memory["period"],
+                "forever": memory.get("forever", bool(memory["period"] and memory["remaining"] is None))}
+        return ("\nCreated with: " + json.dumps(args, ensure_ascii=False)
+                + (f"\nReason: {memory['reason']}" if memory.get("reason") else "") + "\n" + RELEASE)
+
+    def resume_stop(self, agent):
+        state = self.states.get(agent.path)
+        if state and state.stop:
+            stop = state.stop
+            if stop["phase"] == "blocked":
+                stop["phase"] = "drain"
+            self.kill_attempts = {attempt for attempt in self.kill_attempts if attempt[0] != stop["id"]}
+            self.save((agent.path,))
+
+    def verify_project_completion(self, agent, commit):
+        if not isinstance(commit, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit):
+            raise ToolError("Provide completion_commit as the full Git commit ID containing COMPLETION.md.")
+        options = {"timeout": 3, "env": {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1"}}
+        try:
+            root = command(["git", "rev-parse", "--show-toplevel"], agent.directory, **options).rstrip("\n")
+            if Path(root).resolve() != agent.directory:
+                raise ToolError("The project needs its own Git repository.")
+            resolved = command(["git", "rev-parse", "--verify", f"{commit}^{{commit}}"], agent.directory, **options)
+            if resolved.strip() != commit:
+                raise ToolError("The ID must identify a commit object.")
+            marker = command(["git", "ls-tree", commit, "--", "COMPLETION.md"], agent.directory, **options)
+            if not marker.startswith(("100644 blob ", "100755 blob ")):
+                raise ToolError("The cited project commit needs a regular COMPLETION.md file at its root.")
+            published = command(["git", "for-each-ref", "--count=1", "--format=%(refname)",
+                                 f"--contains={commit}", "refs/remotes/"], agent.directory, **options)
+        except ToolError as exc:
+            raise ToolError(f"Could not verify the project completion commit. {exc}") from exc
+        if not published.strip():
+            raise ToolError("Publish the completion commit and confirm it is reachable from a local remote-tracking branch.")
+
+    def finish_selected(self, agent, task_ids, cutoff, summary, snapshot, reason, *, single_call,
+                        completion_commit=None):
+        if not isinstance(task_ids, list) or not task_ids or any(type(task_id) is not int for task_id in task_ids):
+            raise ToolError("Provide distinct active assignment IDs to complete.")
+        selected = set(task_ids)
+        state = self.states.get(agent.path)
+        visible = {task["id"] for task in snapshot["work"]["tasks"] if task["id"] <= cutoff}
+        if not state or state.stop or len(selected) != len(task_ids) or not selected <= visible:
+            raise ToolError("Complete only distinct assignments visible in this turn.")
+        goal = state.goal
+        all_finished = len(selected) == len(state.tasks)
+        if goal is not None and goal["id"] in selected:
+            if not all_finished:
+                raise ToolError("Keep the goal open until every open assignment is ready.")
+            if (not single_call or state.commands or self.dependencies(agent)
+                    or any(entry.get("priority") == "high" for entry in agent.pending)):
+                raise ToolError("Deliver the full goal on its own after all dependencies and incoming work have settled.")
+            if self.engine.requires_project_completion(agent):
+                self.verify_project_completion(agent, completion_commit)
+            elif completion_commit is not None:
+                raise ToolError("completion_commit is only used for portfolio goals with a required completion marker.")
+            snapshot["work"]["tasks"] = []
+            self.finish(agent, "delivered", cutoff, summary, snapshot, reason=reason,
+                        completion_commit=completion_commit)
+            return True
+        if completion_commit is not None:
+            raise ToolError("Omit completion_commit when delivering a slice.")
+        if all_finished:
+            raise ToolError("Use normal delivery when every assignment is complete.")
+        snapshot["work"]["tasks"] = [task for task in snapshot["work"]["tasks"] if task["id"] not in selected]
+        self.finish(agent, "delivered", cutoff, summary, snapshot, selected=selected, reason=reason)
+
+    def finish(self, agent, status, cutoff, summary, snapshot, *, commit=True, selected=None, reason="",
+               completion_commit=None):
+        state = self.states[agent.path]
+        tasks = [task for task in state.tasks if task["id"] <= cutoff
+                 and (selected is None or task["id"] in selected)]
+        issuers = {task["issuer"] for task in tasks if task["issuer"] is not None}
+        released = list(state.memories.values()) if len(tasks) == len(state.tasks) else []
+        if released:
+            snapshot["work"]["memories"] = []
+        delivery = {"id": uuid4().hex, "tasks": [task["id"] for task in tasks]} if status == "delivered" else None
+        if delivery:
+            if completion_commit is not None:
+                delivery["completion_commit"] = completion_commit
+            elif selected is not None:
+                delivery["partial"] = True
+            elif self.engine.project_requires_goal(agent):
+                delivery.update(partial=True, goal_required=True)
+        self.engine.compact(agent, summary, snapshot, reason=reason, delivered_to=issuers, released_memories=released,
+                            delivery=delivery, wait_started_ms=(round(tasks[0]["time"] * 1000)
+                                                                if tasks and selected is None else None))
+        self.settle_delivery(agent, status, tasks, summary, delivery)
+        if commit:
+            self.save((agent.path,))
+            self.deliver()
+
+    def recover_deliveries(self):
+        changed = set()
+        for path, state in self.states.items():
+            agent = self.engine.agents.get(path)
+            if not state.tasks or agent is None or not agent.summary_version:
+                continue
+            checkpoint = agent.rows[agent.summary_version - 1]
+            delivery = checkpoint.get("delivery")
+            if not delivery:
+                continue
+            completed = set(delivery["tasks"])
+            if tasks := [task for task in state.tasks if task["id"] in completed]:
+                self.settle_delivery(agent, "delivered", tasks, checkpoint["content"], delivery)
+                changed.add(path)
+        if changed:
+            self.save(changed)
+
+    def settle_delivery(self, agent, status, tasks, summary, delivery):
+        state = self.states[agent.path]
+        done = {task["id"] for task in tasks}
+        state.tasks = [task for task in state.tasks if task["id"] not in done]
+        if not state.tasks and state.memories:
+            self.update_memories(agent, state, {}, self.reminders.get(agent.path, ()), time.time())
+        if not self.active(agent.path):
+            agent.due = None
+        release = "Finished assignments:\n" + "\n".join(task_text(task) for task in tasks) + "\n" + RELEASE
+        if delivery:
+            self.emit(agent.path, release, "work_release", priority=None, event_id=delivery["id"])
+        else:
+            self.engine.receive(agent, release, None, "harness", kind="work_release")
+        for issuer in dict.fromkeys(task["issuer"] for task in tasks if task["issuer"] is not None):
+            sent = [task for task in tasks if task["issuer"] == issuer]
+            descriptions = "\n".join(f"- #{task['id']} {task_text(task)}" for task in sent)
+            recipient_dir = self.engine.root / issuer.lstrip("/")
+            label = Path(os.path.relpath(agent.directory, recipient_dir)).as_posix()
+            partial = bool(delivery and delivery.get("partial"))
+            headline = f"Agent {label} {status} selected assignments." if partial else f"Agent {label} {status}."
+            receipt_fields = {"partial_delivery": True} if partial else {}
+            if delivery and (commit := delivery.get("completion_commit")):
+                receipt_fields["completion_commit"] = commit
+                headline += (f" Completion candidate: {commit}. "
+                             "Review the published result against the full assignment before archiving.")
+            if delivery and delivery.get("goal_required"):
+                headline += " Record the full project goal before the project can finish."
+            memory = "working memory" if partial else "final working memory"
+            prefix = (f"{headline} Your original assignments:\n{descriptions}\n\n"
+                      f"{label}'s {memory}:\n")
+            self.emit(issuer, prefix + f"{summary}\n\n{RELEASE}",
+                      "task_delivery", agent.path, source_relative=label,
+                      event_id=f"{delivery['id']}:{sent[0]['id']}" if delivery else None,
+                      task_status=status, task_ids=[task["id"] for task in sent], memory_offset=len(prefix),
+                      **receipt_fields)
+
+    def start_stop(self, agent, command):
+        stopping = [agent, *(child for child in self.engine.agents.values()
+                             if child is not agent and child.directory.is_relative_to(agent.directory)
+                             and not self.retired(child.path))]
+        if any(self.states.get(child.path) and self.states[child.path].stop for child in stopping):
+            return False
+        for child in stopping:
+            state = self.states.setdefault(child.path, WorkState())
+            state.stop = {**command, "root": agent.path, "phase": "drain"}
+            child.stop_confirmation = None
+            child.forced = None
+        return True
+
+    def ready_stop(self, agent, node):
+        return (not self.processes(agent) and all(child.stop is None or child.stop["id"] != node.stop["id"]
+                or child.stop["phase"] == "done" for path, child in self.states.items()
+                if path != agent.path and path.startswith(agent.path.rstrip("/") + "/")))
+
+    def finish_stop(self, agent, summary, snapshot):
+        state = self.states[agent.path]
+        stop = state.stop
+        state.stop["phase"] = "done"
+        self.finish(agent, "stopped", stop["id"], summary, snapshot, commit=False)
+        retired = []
+        if stop["root"] == agent.path:
+            self.kill_attempts = {attempt for attempt in self.kill_attempts if attempt[0] != stop["id"]}
+            for path, member in self.states.items():
+                if not member.stop or member.stop["id"] != stop["id"]:
+                    continue
+                member.stop = None
+                member.commands = [command for command in member.commands if command["id"] > stop["id"]]
+                if stop["command"] == "/decommission":
+                    member.retired = True
+                    if path in self.engine.agents:
+                        retired.append(self.engine.agents[path])
+            # Work received during the old stop starts after all old ownership is settled.
+            for child in sorted(self.engine.agents.values(), key=lambda a: len(a.directory.parts)):
+                if child is not agent and not child.directory.is_relative_to(agent.directory):
+                    continue
+                member = self.states.get(child.path)
+                if member and member.tasks:
+                    member.retired = False
+                    if not child.requires_tool_review:
+                        child.resume()
+                    for task in member.tasks:
+                        if task["id"] > stop["id"]:
+                            self.task_input(child, task)
+        self.save()
+        self.deliver()
+        for member in retired:
+            if self.retired(member.path):
+                self.engine.flush(member)
+                self.engine.release_retired_lock(member)
+
+    def open_directory_assignment(self, path):
+        if path != "/" and path.startswith("/"):
+            state = self.states.get(path)
+            if state and state.tasks and not state.retired:
+                return state
+
+    def assignment_directory_unavailable(self, path):
+        state = self.states.get(path)
+        return bool(state and state.tasks and state.directory_missing)
+
+    @staticmethod
+    def directory_is_missing(directory):
+        try:
+            return not S_ISDIR(directory.stat().st_mode)
+        except (FileNotFoundError, NotADirectoryError):
+            return True
+        except OSError:
+            return None
+
+    def storage_available(self):
+        return all(self.directory_is_missing(path) is False for path in {self.engine.root, self.anchor})
+
+    def record_assignment_directory(self, path, missing):
+        state = self.open_directory_assignment(path)
+        if state is None or missing is None or missing == state.directory_missing:
+            return False
+        state.directory_missing = missing
+        root = self.engine.root
+        directory = root / path.lstrip("/")
+        owners = {task["issuer"] for task in state.tasks if task["issuer"] is not None}
+        for issuer in sorted(owners):
+            recipient = root / issuer.lstrip("/")
+            label = Path(os.path.relpath(directory, recipient)).as_posix()
+            ids = ", ".join(f"#{task['id']}" for task in state.tasks if task["issuer"] == issuer)
+            if missing:
+                body = (f"Agent {label}'s directory or work records are unavailable. "
+                        f"Open assignments {ids} still need resolution. "
+                        "Check what was archived or restore the work records before resuming.")
+            else:
+                body = f"Agent {label}'s directory is available again. Check its open assignments {ids}."
+            self.emit(issuer, body, "assignment_directory", path, source_relative=label)
+        return True
+
+    def pending_assignments(self):
+        return {(event["path"], event["task_id"]) for event in self.outbox
+                if event["kind"] in {"task_assignment", "input"} and "task_id" in event}
+
+    @staticmethod
+    def assignment_receipts_missing(agent, state, pending):
+        # A stop can hold new assignments until its prior work is settled.
+        if agent is None or state.stop or any(command["command"] != "/compact" for command in state.commands):
+            return False
+        # A durable outbox event may still legitimately deliver an open assignment.
+        return any(task["id"] not in agent.task_rows and (agent.path, task["id"]) not in pending
+                   for task in state.tasks)
+
+    def check_assignment_directories(self):
+        engine = self.engine
+        with engine.changed:
+            if engine.stop_event.is_set() or engine.draining:
+                return
+            self.next_directory_check = time.monotonic() + DIRECTORY_CHECK_S
+            pending = self.pending_assignments()
+            checks = []
+            for path in self.states:
+                if (state := self.open_directory_assignment(path)) is not None:
+                    task_ids = tuple(task["id"] for task in state.tasks)
+                    unavailable = self.assignment_receipts_missing(engine.agents.get(path), state, pending)
+                    checks.append((path, state, task_ids, state.directory_missing, unavailable))
+        updates = []
+        for path, state, task_ids, before, unavailable in checks:
+            directory = engine.root / path.lstrip("/")
+            missing = self.directory_is_missing(directory)
+            if missing is False:
+                missing = self.directory_is_missing(directory / ".praxis2")
+            if missing is False and unavailable:
+                missing = True
+            if missing is not None and missing != before:
+                updates.append((path, state, task_ids, before, missing))
+        with engine.changed:
+            if engine.stop_event.is_set() or engine.draining:
+                return
+            changed = {}
+            outbox_size = len(self.outbox)
+            for path, state, task_ids, before, missing in updates:
+                if (self.open_directory_assignment(path) is state and state.directory_missing == before
+                        and tuple(task["id"] for task in state.tasks) == task_ids
+                        and self.record_assignment_directory(path, missing)):
+                    changed[path] = before
+            if changed:
+                try:
+                    self.save(changed)
+                except (OSError, sqlite3.OperationalError):
+                    for path, before in changed.items():
+                        self.states[path].directory_missing = before
+                    del self.outbox[outbox_size:]
+                    LOG.exception("Could not save assignment directory checks; retrying.")
+
+    def tick(self):
+        now = time.time()
+        dirty = False
+        kill = []
+        for path, state in list(self.states.items()):
+            if not (state.commands or state.stop or any(
+                    memory["due"] is not None and memory["due"] <= now for memory in state.memories.values())):
+                continue
+            agent = self.engine.agents.get(path)
+            if agent is None or self.directory_is_missing(agent.log_file.parent) is not False:
+                continue
+            if state.retired:
+                if state.commands:
+                    state.commands.clear()
+                    dirty = True
+                continue
+            if not state.stop and state.commands:
+                command = state.commands[0]
+                if command["command"] == "/compact":
+                    if agent.forced is None and not agent.active and not agent.paused:
+                        agent.forced = "work_compact"
+                        self.engine.schedule(agent, 0)
+                elif self.start_stop(agent, command):
+                    state.commands.pop(0)
+                    dirty = True
+            self.update_timers(agent, state, now)
+            if state.stop and state.stop["phase"] == "drain":
+                for record in self.processes(agent):
+                    identity = (state.stop["id"], record["pid"], record["created"])
+                    if identity not in self.kill_attempts:
+                        self.kill_attempts.add(identity)
+                        kill.append((agent, record["pid"], record["created"]))
+                if not agent.active and agent.forced is None and self.ready_stop(agent, state):
+                    agent.forced = "stop"
+                    agent.paused = False
+                    self.engine.schedule(agent, 0)
+        if dirty:
+            self.save()
+        self.deliver()
+        return kill
+
+    def update_timers(self, agent, state, now):
+        due = [(name, memory) for name, memory in state.memories.items()
+               if memory["due"] is not None and (state.stop or memory["due"] <= now)]
+        if not due:
+            return
+        memories = state.memories.copy()
+        reminders = self.reminders.get(agent.path, []).copy()
+        for name, memory in due:
+            if state.stop:
+                del memories[name]
+                continue
+            remaining = memory["remaining"]
+            content = f"Memory reminder {name}:\n{memory['content']}"
+            if remaining == 1:
+                del memories[name]
+                content += self.memory_release(memory)
+            else:
+                memories[name] = {**memory, "due": now + memory["period"],
+                                  "remaining": remaining - 1 if remaining is not None else None}
+            reminders.append({"id": uuid4().hex, "content": content, "kind": "memory_timer", "source": "harness"})
+        self.update_memories(agent, state, memories, reminders, now)
+
+    def next_timer(self):
+        due = None
+        for path, state in self.states.items():
+            if state.retired or not state.memories:
+                continue
+            deadline = min((memory["due"] for memory in state.memories.values() if memory["due"] is not None),
+                           default=None)
+            if deadline is not None and (due is None or deadline < due):
+                agent = self.engine.agents.get(path)
+                if agent is not None and self.directory_is_missing(agent.log_file.parent) is False:
+                    due = deadline
+        return due
+
+    def run(self):
+        while not self.engine.stop_event.is_set():
+            if not self.storage_available():
+                with self.engine.changed:
+                    self.engine.changed.wait_for(self.engine.stop_event.is_set, DIRECTORY_CHECK_S)
+                continue
+            if time.monotonic() >= self.next_directory_check:
+                self.check_assignment_directories()
+            with self.engine.changed:
+                if self.engine.stop_event.is_set():
+                    return
+                if self.engine.draining:
+                    self.engine.changed.wait()
+                    continue
+                kills = self.tick()
+                if not kills:
+                    due = self.next_timer()
+                    timeout = max(0, self.next_directory_check - time.monotonic())
+                    if due is not None:
+                        timeout = min(timeout, max(0, due - time.time()))
+                    self.engine.changed.wait(timeout)
+            for agent, pid, created in kills:
+                try:
+                    self.engine.processes.kill(agent, pid, expected_created=created)
+                except ToolError as exc:
+                    with self.engine.changed:
+                        if not self.engine.stop_event.is_set() and pid in self.engine.processes.running:
+                            path = self.engine.owner_parent(agent) or agent.path
+                            label = self.engine.relative_agent_path(self.engine.agents[path], agent.path)
+                            self.emit(path, f"Stopping {label}: {exc}", "agent_paused", agent.path)
+                            self.save(())
+
+    def start(self):
+        if self.thread is None:
+            self.thread = threading.Thread(target=self.run, name="work", daemon=True)
+            self.thread.start()

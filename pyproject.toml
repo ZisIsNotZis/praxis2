@@ -1,0 +1,36 @@
+[build-system]
+requires = ["hatchling>=1.27"]
+build-backend = "hatchling.build"
+
+[project]
+name = "praxis2"
+version = "0.1.0"
+description = "A local workspace for AI teams that keep working across sessions"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "AGPL-3.0-only"
+license-files = ["LICENSE", "praxis2/web/vendor/*.LICENSE"]
+dependencies = ["psutil>=6", "PyYAML>=6", "PyJWT[crypto]>=2.10", "Pillow>=11"]
+
+[project.scripts]
+praxis2 = "praxis2.__main__:main"
+
+[project.urls]
+Repository = "https://github.com/ZisIsNotZis/praxis2"
+Issues = "https://github.com/ZisIsNotZis/praxis2/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["praxis2"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"AGENTS.md" = "praxis2/resources/AGENTS.md"
+"docs/COLLABORATION.zh.md" = "praxis2/resources/docs/COLLABORATION.zh.md"
+"docs/DESIGN.zh.md" = "praxis2/resources/docs/DESIGN.zh.md"
+"docs/OPERATIONS.zh.md" = "praxis2/resources/docs/OPERATIONS.zh.md"
+"docs/INDEX.zh.md" = "praxis2/resources/docs/INDEX.zh.md"
+"docs/PROVIDERS.zh.md" = "praxis2/resources/docs/PROVIDERS.zh.md"
+"docs/PROVIDER-REPLAY-DESIGN.zh.md" = "praxis2/resources/docs/PROVIDER-REPLAY-DESIGN.zh.md"
+
+[tool.hatch.build.targets.sdist]
+include = ["/praxis2", "/AGENTS.md", "/docs", "/README.md", "/LICENSE", "/pyproject.toml"]
+exclude = ["/docs/archive"]

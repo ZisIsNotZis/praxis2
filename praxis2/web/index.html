@@ -1,0 +1,97 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Praxis2</title>
+  <link rel="icon" href="/logo.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/vendor/highlight-light.css" media="(prefers-color-scheme: light)">
+  <link rel="stylesheet" href="/vendor/highlight-dark.css" media="(prefers-color-scheme: dark)">
+  <link rel="stylesheet" href="/style.css">
+  <script src="/vendor/marked.js" defer></script>
+  <script src="/vendor/purify.js" defer></script>
+  <script src="/vendor/highlight.js" defer></script>
+  <script src="/render.js" defer></script>
+  <script src="/app.js" defer></script>
+  <script src="/settings.js" defer></script>
+</head>
+<body>
+  <main>
+    <aside aria-label="Agent">
+      <div id="cards" class="cards"></div>
+    </aside>
+    <div id="sidebar-divider" role="separator" aria-label="Resize sidebar"
+         aria-orientation="vertical" tabindex="0"></div>
+    <section class="conversation" aria-label="Conversation and input">
+      <header class="conversation-bar">
+        <span id="conversation-name"></span>
+        <button id="open-settings" type="button">Settings</button>
+        <span id="scheduling-hold" hidden>Scheduling held</span>
+        <div class="instruction">
+          <button type="button" aria-controls="system-prompt">Sys</button>
+          <pre id="system-prompt" class="instruction-preview" tabindex="0" aria-label="System prompt"></pre>
+        </div>
+        <div class="instruction">
+          <button type="button" aria-controls="tool-list">Tools</button>
+          <pre id="tool-list" class="instruction-preview" tabindex="0" aria-label="Tools"></pre>
+        </div>
+        <details id="feedback-panel" class="feedback-panel">
+          <summary>Feedback</summary>
+          <div id="feedback-list"></div>
+        </details>
+        <details id="review-panel" class="feedback-panel" hidden>
+          <summary>Ready for review</summary>
+          <div id="review-request"></div>
+        </details>
+        <time id="conversation-clock"></time>
+        <span id="account-balance" hidden></span>
+      </header>
+      <div id="logs" class="logs" tabindex="0" aria-label="Trajectory"></div>
+      <button id="latest" class="latest" type="button" hidden>↓ Latest</button>
+      <form id="composer">
+        <textarea id="input" rows="1" aria-label="Message" placeholder="Enter to send · Ctrl+Enter for newline" required></textarea>
+        <div id="send-status" class="send-status" role="status" hidden></div>
+      </form>
+    </section>
+  </main>
+  <dialog id="connection-settings" aria-labelledby="settings-title">
+    <form id="connection-form">
+      <h2 id="settings-title">Model connection</h2>
+      <p>Saved connections are used the next time Praxis2 starts. Requests may consume quota or cost money.</p>
+      <label>Connection
+        <select name="kind">
+          <option value="auto">Automatic · subscription routes</option>
+          <option value="volcengine">Volcengine Coding Plan</option>
+          <option value="deepseek">DeepSeek · pay as you go, off-peak only</option>
+          <option value="custom">Custom or local server</option>
+        </select>
+      </label>
+      <section id="automatic-connection">
+        <p id="chatgpt-connection"></p>
+        <button id="chatgpt-login" type="button">Sign in to ChatGPT</button>
+        <p>The automatic policy prefers ChatGPT, then configured Coding Plan accounts. Official DeepSeek requires explicit opt-in via the CLI environment.</p>
+      </section>
+      <section id="connection-fields" hidden>
+        <div id="custom-connection" hidden>
+          <label>Protocol
+            <select name="protocol">
+              <option value="chat">Chat Completions</option>
+              <option value="responses">Responses</option>
+            </select>
+          </label>
+          <label>Base URL <input name="base_url" type="url" placeholder="http://127.0.0.1:8080/v1"></label>
+        </div>
+        <label>Model <input name="model" type="text"></label>
+        <label>Reasoning effort <input name="effort" type="text" placeholder="Provider default"></label>
+        <label>API key <input name="token" type="password" autocomplete="off"></label>
+      </section>
+      <p id="settings-result" role="status"></p>
+      <div class="settings-actions">
+        <button id="stop-workbench" type="button">Stop Praxis2</button>
+        <button id="close-settings" type="button">Close</button>
+        <button type="submit">Save connection</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

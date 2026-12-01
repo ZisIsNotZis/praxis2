@@ -1,0 +1,5 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="72" height="72" viewBox="0 0 72 72" role="img" aria-label="Praxis2">
+  <rect x="2" y="2" width="68" height="68" rx="16" fill="#132626"/>
+  <path d="M22 51V24h16a9 9 0 0 1 0 18H29" fill="none" stroke="#90eed1" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="m43 48 5 5 10-11" fill="none" stroke="#f4d392" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>
