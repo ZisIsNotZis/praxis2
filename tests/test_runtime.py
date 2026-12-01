@@ -7697,7 +7697,8 @@ sys.exit(7)
         nested.write_text("needle nested\n", encoding="utf-8")
         unrestricted = {"path": "src", "pattern": "needle"}
         directory_matches = engine.invoke(root, tools, "directory-search", "grep", unrestricted)
-        self.assertEqual(directory_matches, "src/api.py:1:needle here\nsrc/detail/extra.py:1:needle nested")
+        self.assertEqual(directory_matches.splitlines(),
+                         ["src/api.py:1:needle here", "src/detail/extra.py:1:needle nested"])
         self.assertEqual(engine.invoke(root, tools, "directory-search-with-empty-globs", "grep",
                                        {**unrestricted, "globs": []}), directory_matches)
         self.assertEqual(tools.grep("needle", ["**/*"], path="src"), directory_matches)
