@@ -302,7 +302,7 @@ class ResponsesModel:
                 "completion_tokens_details": raw_usage.get("output_tokens_details"),
             }}, self.model, time.monotonic() - started, self.replay, messages)
             usage.update(telemetry)
-            usage["reasoning_effort"] = body["reasoning"]["effort"]
+            usage["reasoning_effort"] = body.get("reasoning", {}).get("effort")
             usage["replayed_reasoning_chars"] = 0
             if fingerprint is not None:
                 usage["native_replay_items"] = len(replayed)
@@ -316,7 +316,7 @@ class ResponsesModel:
                 for item in response["output"]
             )
             usage["returned_reasoning_chars"] = len(reply.get("reasoning_content", ""))
-            usage["thinking_enabled"] = True
+            usage["thinking_enabled"] = "reasoning" in body or bool(reply.get("reasoning_content"))
             if event["type"] == "response.incomplete":
                 reason = (response.get("incomplete_details") or {}).get("reason", "unknown reason")
                 raise ModelError(f"Responses output was incomplete ({reason}).",

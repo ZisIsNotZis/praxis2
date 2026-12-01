@@ -58,7 +58,10 @@ def main():
         root = Path(directory)
         env["XDG_CONFIG_HOME"] = str(root / "config")
         if len(sys.argv) == 3:
-            launch_command = [str(Path(sys.argv[2]).resolve()), "-m", "praxis2"]
+            launcher = Path(sys.argv[2]).resolve()
+            launch_command = [str(launcher)]
+            if launcher.name == "python.exe":
+                launch_command += ["-m", "praxis2"]
         else:
             subprocess.run(["uv", "venv", "--python", sys.executable, str(root / "venv")], check=True, env=env)
             os_bin, binary = ("Scripts", "praxis2.exe") if os.name == "nt" else ("bin", "praxis2")
