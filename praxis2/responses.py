@@ -139,6 +139,7 @@ class ResponsesModel:
     chatgpt = True
     official = False
     endpoint = ENDPOINT
+    public_api = False
     mode = "strip"
 
     def __init__(self, auth, *, effort=None, route_scope=None):
@@ -235,16 +236,24 @@ class ResponsesModel:
         return reply, usage
 
     def request(self, messages, tools, key, scope, short_retry, *, reset=False):
-        identity = [1, ENDPOINT, self.model, scope]
+        identity = [1, self.endpoint, self.model, scope]
         if self.route_scope is not None:
             identity.append(self.route_scope)
         fingerprint = sha256(json.dumps(identity).encode() + b"\n") if scope else None
         replayed = []
+        input_tools = [] if self.public_api else tools
         body = {
-            "model": self.model, "input": responses_input(messages, tools, fingerprint=fingerprint, replayed=replayed, reset=reset),
+            "model": self.model, "input": responses_input(messages, input_tools, fingerprint=fingerprint,
+                                                          replayed=replayed, reset=reset),
             "reasoning": {"effort": "low" if short_retry else self.effort, "summary": "auto"},
             "store": False, "stream": True,
         }
+        if self.public_api:
+            if tools:
+                body["tools"] = [{"type": "function", **tool["function"], "strict": False} for tool in tools]
+            body["reasoning"].pop("summary")
+            if not body["reasoning"]["effort"]:
+                body.pop("reasoning")
         if scope:
             body["include"] = ["reasoning.encrypted_content"]
         request = Request(self.endpoint, data=json.dumps(body, ensure_ascii=False).encode(),

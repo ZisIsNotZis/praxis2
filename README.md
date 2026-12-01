@@ -18,7 +18,15 @@ uvx praxis2
 
 Praxis2 opens the local workbench in your browser. The browser tab can close while the process continues. Stop it with Ctrl+C in the terminal, then launch it in the same project directory to return to your work.
 
-See [Releases](https://github.com/ZisIsNotZis/praxis2/releases) for platform downloads and the verification status for each build. [Provider setup](docs/PROVIDERS.zh.md#本机配置) covers ChatGPT sign-in, Coding Plan accounts, and OpenAI-compatible endpoints. Requests made with your account can consume its quota or incur charges.
+[Download from GitHub Releases](https://github.com/ZisIsNotZis/praxis2/releases/latest) if you prefer a bundled runtime.
+
+- **Windows x64.** Run the user-level Setup executable and open Praxis2 from Start. The workspace is `Praxis2` in Documents. The preview installer is unsigned.
+- **Linux x64.** Extract the archive, then run its `praxis2` launcher with the working directory set to your project.
+- **macOS arm64.** The portable archive is a preview. Extract it and run its launcher from your project directory.
+
+The launcher uses your regular browser. For the `uvx` route, add Git and ripgrep to your system when your projects need version control and fast file search.
+
+Open **Settings** to sign in to ChatGPT, add a Volcengine or DeepSeek key, or connect an OpenAI-compatible server. The first run opens this panel when no connection is discovered. For llama.cpp, choose **Custom or local server**, choose **Chat Completions**, and enter the server’s `/v1` base URL and model ID. Choose **Test connection** to check tool support, then **Save connection** and reopen Praxis2. Testing and running may use quota or incur charges. [Provider configuration](docs/PROVIDERS.zh.md#本机配置)
 
 ![Praxis2 connection settings with a local model endpoint](docs/media/connection.png)
 

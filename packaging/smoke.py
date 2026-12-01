@@ -18,7 +18,10 @@ def local_model():
         def do_POST(self):
             incoming = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             assert self.path == "/v1/responses" and incoming["model"] == "fixture"
-            if any(item.get("type") == "function_call_output" for item in incoming["input"]):
+            if any(tool.get("name") == "connection_check" for tool in incoming.get("tools", ())):
+                output = [{"type": "function_call", "call_id": "call_check",
+                           "name": "connection_check", "arguments": "{}"}]
+            elif any(item.get("type") == "function_call_output" for item in incoming["input"]):
                 output = [{"type": "message", "content": [{"type": "output_text",
                            "text": "Open index.html to see the note index."}]}]
             else:
@@ -54,17 +57,21 @@ def main():
           local_model() as endpoint):
         root = Path(directory)
         env["XDG_CONFIG_HOME"] = str(root / "config")
-        subprocess.run(["uv", "venv", "--python", sys.executable, str(root / "venv")], check=True, env=env)
-        os_bin, binary = ("Scripts", "praxis2.exe") if os.name == "nt" else ("bin", "praxis2")
-        executable = root / "venv" / os_bin / binary
-        interpreter = executable.with_name("python.exe" if os.name == "nt" else "python")
-        subprocess.run(["uv", "pip", "install", "--python", str(interpreter), str(wheel)], check=True, env=env)
+        if len(sys.argv) == 3:
+            launch_command = [str(Path(sys.argv[2]).resolve()), "-m", "praxis2"]
+        else:
+            subprocess.run(["uv", "venv", "--python", sys.executable, str(root / "venv")], check=True, env=env)
+            os_bin, binary = ("Scripts", "praxis2.exe") if os.name == "nt" else ("bin", "praxis2")
+            executable = root / "venv" / os_bin / binary
+            interpreter = executable.with_name("python.exe" if os.name == "nt" else "python")
+            subprocess.run(["uv", "pip", "install", "--python", str(interpreter), str(wheel)], check=True, env=env)
+            launch_command = [str(executable)]
         workspace = root / "project with spaces"
         workspace.mkdir()
 
         for launch in range(2):
             process = subprocess.Popen(
-                [str(executable), "--port", "0", "serve", "--turns", "--root", str(workspace)],
+                [*launch_command, "--port", "0", "serve", "--turns", "--root", str(workspace)],
                 cwd=workspace, stdout=subprocess.PIPE, text=True, encoding="utf-8", env=env,
             )
             try:
@@ -77,10 +84,12 @@ def main():
                     assert response.read()
                 settings = address + "api/settings"
                 if launch == 0:
-                    assert post(address, "api/settings", {
+                    config = {
                         "kind": "custom", "base_url": endpoint, "protocol": "responses",
                         "model": "fixture", "token": "test-key-not-a-credential",
-                    })["has_token"]
+                    }
+                    assert post(address, "api/test-connection", config)["ok"]
+                    assert post(address, "api/settings", config)["has_token"]
                 else:
                     with urlopen(settings, timeout=10) as response:
                         config = json.load(response)
@@ -91,7 +100,7 @@ def main():
                         assert json.load(response)["idle"]
                     assert "<h1>Note index</h1>" in (workspace / "index.html").read_text()
                 subprocess.run(
-                    [str(executable), "--port", address.split(":")[2].strip("/"), "stop", "--root", str(workspace)],
+                    [*launch_command, "--port", address.split(":")[2].strip("/"), "stop", "--root", str(workspace)],
                     check=True, env=env, timeout=15,
                 )
                 assert process.wait(timeout=15) == 0

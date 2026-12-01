@@ -18,7 +18,15 @@ uvx praxis2
 
 Praxis2 会在浏览器打开本地工作台。关闭标签页后进程仍可继续工作。需要停止时在终端按 Ctrl+C。下次在同一个项目目录启动，就能看到原来的工作。
 
-平台安装包和验证范围见 [Releases](https://github.com/ZisIsNotZis/praxis2/releases)。[供应商配置](docs/PROVIDERS.zh.md#本机配置)涵盖 ChatGPT 登录、Coding Plan 账号和 OpenAI 兼容端点。使用你的账号发出请求可能消耗额度或产生费用。
+也可以从 [GitHub Releases](https://github.com/ZisIsNotZis/praxis2/releases/latest) 下载自带运行时的包。
+
+- **Windows x64** 双击用户级 Setup 安装器，再从开始菜单打开 Praxis2。工作区是「文档」中的 `Praxis2` 文件夹。预览版安装器未签名。
+- **Linux x64** 解压后，以你的项目为当前目录运行包里的 `praxis2` 启动器。
+- **macOS arm64** 便携包为预览。解压后在项目目录运行启动器。
+
+工作台使用系统浏览器。如果走 `uvx` 路径，项目需要版本管理或快速文件搜索时，请在系统安装 Git 和 ripgrep。
+
+在工作台打开 **Settings** 登录 ChatGPT、填写火山引擎或 DeepSeek 的 key，或连接兼容端点。首次启动检测不到连接时会打开这个面板。用 llama.cpp 时选 **Custom or local server** 和 **Chat Completions**，填写服务的 `/v1` 地址及模型 ID。点 **Test connection** 验证工具能力，再点 **Save connection** 并重开。测试和使用可能消耗额度或产生费用。 [供应商配置](docs/PROVIDERS.zh.md#本机配置)
 
 ![Praxis2 的本地模型连接设置](docs/media/connection.png)
 

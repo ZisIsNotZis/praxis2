@@ -2594,6 +2594,7 @@ class RuntimeTest(unittest.TestCase):
                 self.assertEqual(engine.work.tick(), [])
             self.assertEqual(engine.work.next_timer(), deadline)
 
+    @unittest.skipIf(os.name == "nt", "Windows prevents moving directories with open locks")
     def test_work_delivery_isolates_a_recipient_with_unavailable_storage(self):
         engine = self.harness(hold=True)
         root = engine.agents["/"]
@@ -6289,6 +6290,7 @@ sys.exit(7)
                 server.shutdown()
                 serving.join(3)
 
+    @unittest.skipIf(os.name == "nt", "Windows prevents moving directories with open locks")
     def test_failed_directory_scan_save_rolls_back_in_memory_flags_and_outbox(self):
         engine = self.harness(hold=True)
         root = engine.agents["/"]
@@ -6586,7 +6588,7 @@ sys.exit(7)
             self.assertGreater(engine.agents["/first"].rows.hot_bytes, 0)
 
     def test_idle_delegate_under_a_scheduled_project_releases_trajectory_cache(self):
-        workspace = Path(self.folder.name)
+        workspace = Path(self.folder.name).resolve()
         delegate_path = workspace / "project" / "delegate"
         delegate_path.mkdir(parents=True)
         with closing(Harness(workspace, ScriptedModel(()), hold=True, projects=("project",))) as engine:
