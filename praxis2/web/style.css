@@ -178,3 +178,8 @@ textarea { display: block; width: 100%; min-height: 26px; max-height: 32dvh; bac
   justify-content: flex-end;
   gap: .5rem;
 }
+
+#connection-settings .settings-checkbox {
+  display: flex;
+  align-items: start;
+}

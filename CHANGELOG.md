@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.1
+
+- First public preview. The Windows x64 installer and Linux x64 and macOS arm64 portable builds include Python and ripgrep.
+- Add first-run connection setup, a tool-call connection test, ChatGPT quota reserve and explicit paid DeepSeek opt-in.
+- Re-launching the same workspace can open an already-running workbench.
+- macOS portable builds are previews pending desktop verification. The Windows installer is unsigned.
+
 ## 0.1.0
 
 - Initial packaged preview of the local workbench and CLI.

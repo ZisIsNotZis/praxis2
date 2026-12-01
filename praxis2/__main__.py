@@ -154,6 +154,9 @@ def release_version():
 
 
 def main():
+    bundled_tools = Path(sys.executable).parent / "tools"
+    if (bundled_tools / "rg.exe").is_file():
+        os.environ["PATH"] = str(bundled_tools) + os.pathsep + os.environ.get("PATH", "")
     if hasattr(sys.stdout, "reconfigure"):
         sys.stdout.reconfigure(encoding="utf-8")
         sys.stderr.reconfigure(encoding="utf-8")
@@ -276,15 +279,17 @@ def main():
             from .settings import build_route, load_settings
 
             saved_route = None
+            saved_settings = {}
             if args.provider is None and not setting("MODEL_PROVIDER", ""):
-                saved_route = build_route(load_settings())
+                saved_settings = load_settings()
+                saved_route = build_route(saved_settings)
             args.provider = args.provider or setting("MODEL_PROVIDER", "auto")
             if saved_route is not None and not args.pi_auth_entry and not args.reasoning_effort:
                 routes = (saved_route,)
                 args.provider = "saved"
             else:
                 routes = provider_routes(args.provider, pi_auth_entries=args.pi_auth_entry or (),
-                                         effort=args.reasoning_effort)
+                                         effort=args.reasoning_effort, policy=saved_settings)
             model = routes[0].model
             quota_status = None
             if args.provider in {"auto", "chatgpt"}:
@@ -305,6 +310,16 @@ def main():
             parser.error(str(exc))
         logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                             format="%(asctime)s %(levelname)s %(name)s %(message)s")
+        if args.open and args.port:
+            try:
+                existing = client(args.port, "status", timeout=1)
+            except (InstanceUnavailable, HTTPResponseError, ValueError):
+                pass
+            else:
+                if (isinstance(existing, dict) and isinstance(existing.get("workspace"), str)
+                        and Path(existing["workspace"]).resolve() == args.root.resolve()):
+                    webbrowser.open(f"http://127.0.0.1:{args.port}/")
+                    return
         try:
             server = Server(("127.0.0.1", args.port), inspect_root=args.inspect, track_root_tasks=not args.turns)
         except OSError as exc:

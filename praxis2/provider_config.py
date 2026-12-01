@@ -66,10 +66,11 @@ def enabled(name, default=""):
     raise ValueError(f"PRAXIS2_{name} must be true or false.")
 
 
-def chatgpt_route(effort, *, automatic):
+def chatgpt_route(effort, *, automatic, reserve=None):
     model = ResponsesModel(ChatGPTAuth(), effort=effort)
     model.provider = "chatgpt"
-    reserve = setting("CHATGPT_RESERVE_PERCENT", 15, int) if automatic else 0
+    if reserve is None:
+        reserve = setting("CHATGPT_RESERVE_PERCENT", 15, int) if automatic else 0
     if not 0 <= reserve <= 100:
         raise ValueError("PRAXIS2_CHATGPT_RESERVE_PERCENT must be between 0 and 100.")
     return Route("ChatGPT", model, reserve=reserve, automatic=automatic,
@@ -120,7 +121,7 @@ def local_route(effort, priority):
     return Route("Local", model, priority=priority, tier=2)
 
 
-def provider_routes(provider="auto", *, pi_auth_entries=(), effort=None):
+def provider_routes(provider="auto", *, pi_auth_entries=(), effort=None, policy=None):
     if provider not in PROVIDERS:
         raise ValueError("Unknown model provider.")
     if pi_auth_entries and provider not in {"auto", "volcengine"}:
@@ -145,13 +146,14 @@ def provider_routes(provider="auto", *, pi_auth_entries=(), effort=None):
             raise ValueError("Volcengine mode requires one Pi auth entry.")
         return (coding_plan_route(path, pi_auth_entries[0], 1, effort, automatic=False),)
 
-    routes = [chatgpt_route(effort, automatic=True)]
+    policy = policy or {}
+    routes = [chatgpt_route(effort, automatic=True, reserve=policy.get("reserve"))]
     entries = pi_auth_entries or discover_coding_plan_entries(path)
     routes.extend(coding_plan_route(path, entry, number, effort, automatic=True)
                   for number, entry in enumerate(entries, start=1))
     if enabled("AUTO_LOCAL"):
         routes.append(local_route(effort, len(routes)))
-    if enabled("AUTO_DEEPSEEK"):
+    if policy.get("allow_paid", enabled("AUTO_DEEPSEEK")):
         model = Model(base_url="https://api.deepseek.com", effort=effort, off_peak_only=True)
         routes.append(Route("DeepSeek", model, priority=len(routes), tier=3, off_peak_only=model.off_peak_only))
     return tuple(routes)

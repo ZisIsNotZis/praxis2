@@ -11,7 +11,7 @@ from threading import Thread
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
-from .settings import public_settings, save_settings
+from .settings import public_settings, save_settings, test_connection
 from .metrics import Activity
 from .tools import ToolError, write_atomic
 
@@ -278,7 +278,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         if not self.allowed():
             return
-        if self.path not in {"/api/chatgpt-login", "/api/settings", "/api/input", "/api/recover", "/api/dispatch", "/api/stop", "/api/reload-instructions",
+        if self.path not in {"/api/chatgpt-login", "/api/test-connection", "/api/settings", "/api/input", "/api/recover", "/api/dispatch", "/api/stop", "/api/reload-instructions",
                              "/api/review", "/api/routes", "/api/set-projects"}:
             self.send_json({"error": "Not found."}, 404)
             return
@@ -299,6 +299,9 @@ class Handler(BaseHTTPRequestHandler):
                         self.server.login_status = "pending"
                         Thread(target=self.login_chatgpt, daemon=True).start()
                 self.send_json({"status": self.server.login_status})
+                return
+            if self.path == "/api/test-connection":
+                self.send_json(test_connection(body))
                 return
             if self.path == "/api/settings":
                 with engine.changed:

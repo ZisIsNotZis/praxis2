@@ -69,7 +69,13 @@
       <section id="automatic-connection">
         <p id="chatgpt-connection"></p>
         <button id="chatgpt-login" type="button">Sign in to ChatGPT</button>
-        <p>The automatic policy prefers ChatGPT, then configured Coding Plan accounts. Official DeepSeek requires explicit opt-in via the CLI environment.</p>
+        <p>Automatic order: ChatGPT → Coding Plan → optional local fallback → optional official DeepSeek.</p>
+        <label>ChatGPT weekly quota to keep available (%)
+          <input name="reserve" type="number" min="0" max="100" step="1" value="15">
+        </label>
+        <label class="settings-checkbox"><input name="allow_paid" type="checkbox">
+          Allow official DeepSeek as a paid, off-peak fallback
+        </label>
       </section>
       <section id="connection-fields" hidden>
         <div id="custom-connection" hidden>
@@ -87,6 +93,7 @@
       </section>
       <p id="settings-result" role="status"></p>
       <div class="settings-actions">
+        <button id="test-connection" type="button" hidden>Test connection</button>
         <button id="stop-workbench" type="button">Stop Praxis2</button>
         <button id="close-settings" type="button">Close</button>
         <button type="submit">Save connection</button>

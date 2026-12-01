@@ -10,10 +10,12 @@ function showConnectionFields() {
   document.getElementById("custom-connection").hidden = kind !== "custom";
   settingFields.base_url.disabled = kind !== "custom";
   settingFields.protocol.disabled = kind !== "custom";
+  settingFields.reserve.disabled = kind !== "auto";
+  document.getElementById("test-connection").hidden = kind === "auto";
 }
 
-async function connectionSettings(options) {
-  const response = await fetch("/api/settings", options);
+async function connectionSettings(options, path = "settings") {
+  const response = await fetch("/api/" + path, options);
   const config = await response.json();
   if (!response.ok) throw new Error(config.error || "Could not read the connection.");
   return config;
@@ -23,6 +25,8 @@ function populateConnection(config) {
   for (const field of ["kind", "model", "effort", "base_url", "protocol"]) {
     settingFields[field].value = config[field] || (field === "protocol" ? "chat" : "");
   }
+  settingFields.reserve.value = config.reserve ?? 15;
+  settingFields.allow_paid.checked = config.allow_paid === true;
   settingFields.token.value = "";
   settingFields.token.placeholder = config.has_token ? "Leave blank to keep saved key" : "";
   document.getElementById("chatgpt-connection").textContent = config.chatgpt_signed_in
@@ -31,17 +35,17 @@ function populateConnection(config) {
   showConnectionFields();
 }
 
-async function openConnectionSettings() {
+async function openConnectionSettings(config) {
   settingsResult.textContent = "";
   settingsDialog.showModal();
   try {
-    populateConnection(await connectionSettings());
+    populateConnection(config || await connectionSettings());
   } catch (error) {
     settingsResult.textContent = error.message;
   }
 }
 
-document.getElementById("open-settings").addEventListener("click", openConnectionSettings);
+document.getElementById("open-settings").addEventListener("click", () => openConnectionSettings());
 document.getElementById("close-settings").addEventListener("click", () => settingsDialog.close());
 settingsDialog.addEventListener("close", () => { settingFields.token.value = ""; });
 settingFields.kind.addEventListener("change", () => {
@@ -49,6 +53,12 @@ settingFields.kind.addEventListener("change", () => {
   settingFields.token.placeholder = "";
   showConnectionFields();
 });
+function connectionBody() {
+  const values = Object.fromEntries(new FormData(connectionForm));
+  values.allow_paid = settingFields.allow_paid.checked;
+  return values;
+}
+
 connectionForm.addEventListener("submit", async (event) => {
   event.preventDefault();
   const button = connectionForm.querySelector('button[type="submit"]');
@@ -57,7 +67,7 @@ connectionForm.addEventListener("submit", async (event) => {
     const config = await connectionSettings({
       method: "POST",
       headers: {"Content-Type": "application/json"},
-      body: JSON.stringify(Object.fromEntries(new FormData(connectionForm))),
+      body: JSON.stringify(connectionBody()),
     });
     populateConnection(config);
     settingsResult.textContent = "Saved. Stop and reopen Praxis2 to use this connection.";
@@ -111,3 +121,29 @@ document.getElementById("stop-workbench").addEventListener("click", async () => 
     settingsResult.textContent = error.message;
   }
 });
+
+document.getElementById("test-connection").addEventListener("click", async (event) => {
+  if (!connectionForm.reportValidity()) return;
+  if (!confirm("Send a small test request? It may use quota or incur a charge.")) return;
+  const button = event.currentTarget;
+  button.disabled = true;
+  settingsResult.textContent = "Testing a tool call…";
+  try {
+    await connectionSettings({
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify(connectionBody()),
+    }, "test-connection");
+    settingsResult.textContent = "Connection and tool call verified. Save to use this model.";
+  } catch (error) {
+    settingsResult.textContent = error.message;
+  } finally {
+    button.disabled = false;
+  }
+});
+
+connectionSettings().then(config => {
+  if (!config.setup_needed || sessionStorage.getItem("setup-shown") || settingsDialog.open) return;
+  sessionStorage.setItem("setup-shown", "yes");
+  openConnectionSettings(config);
+}).catch(() => {});

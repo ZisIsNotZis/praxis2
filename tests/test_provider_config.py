@@ -22,6 +22,7 @@ from praxis2.routing import QuotaWindow, Router
 class ProviderConfigTest(TestCase):
     def setUp(self):
         directory = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch("pathlib.Path.home", return_value=Path(directory)))
         self.auth = Path(directory) / "auth.json"
         self.env = {"PRAXIS2_PI_AUTH_FILE": str(self.auth), "PRAXIS2_AUTO_DEEPSEEK": "1"}
         self.set_entries({
