@@ -36,6 +36,15 @@ Open **Settings** to sign in to ChatGPT, add a Volcengine or DeepSeek key, or co
 
 Use a workspace with a few non-sensitive Markdown notes. Send the goal, then open the HTML file the team hands back and follow one of its source links. Return to the same directory to review the saved trajectory, outcomes, and remaining work.
 
+<details>
+<summary>See a first result without connecting an account</summary>
+
+This is a recorded run of the packaged workbench against a scripted local model. Praxis2 received a goal, executed a file-write tool, and returned an artifact you can open. [Inspect the resulting HTML](docs/media/note-index.html).
+
+![A goal, tool call, and verifiable handoff](docs/media/first-result.png)
+
+</details>
+
 ## How it works
 
 - A directory owns its context and work history. Teammates can inspect shared evidence and independently review results.

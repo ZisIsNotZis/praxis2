@@ -44,6 +44,8 @@ def public_settings():
 
 
 class CompatibleResponses(ResponsesModel):
+    chatgpt = False
+    provider = "compatible"
     public_api = True
 
     def __init__(self, base_url, model, effort, token):

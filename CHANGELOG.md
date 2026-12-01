@@ -1,8 +1,13 @@
 # Changelog
 
+## 0.1.2
+
+- Fix the Responses tool-call check for endpoints that use their default reasoning settings.
+- Verify the relocated Unix builds and the installed Windows payload through the same first-run smoke test.
+
 ## 0.1.1
 
-- First public preview. The Windows x64 installer and Linux x64 and macOS arm64 portable builds include Python and ripgrep.
+- Distribution preview. The Windows x64 installer and Linux x64 and macOS arm64 portable builds include Python and ripgrep.
 - Add first-run connection setup, a tool-call connection test, ChatGPT quota reserve and explicit paid DeepSeek opt-in.
 - Re-launching the same workspace can open an already-running workbench.
 - macOS portable builds are previews pending desktop verification. The Windows installer is unsigned.

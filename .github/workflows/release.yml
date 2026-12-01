@@ -38,6 +38,11 @@ jobs:
       - uses: astral-sh/setup-uv@v6
       - run: uv build --out-dir .tmp/release
       - run: bash packaging/unix.sh .tmp/release/*.whl
+      - shell: bash
+        run: |
+          mkdir -p ".tmp/relocated portable"
+          tar -xzf .tmp/release/Praxis2-*.tar.gz -C ".tmp/relocated portable"
+          uv run --no-project --python 3.13 python packaging/smoke.py .tmp/release/*.whl ".tmp/relocated portable/praxis2"
       - uses: actions/upload-artifact@v4
         with:
           name: preview-${{ matrix.os }}
