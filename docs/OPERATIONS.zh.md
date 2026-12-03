@@ -4,18 +4,22 @@
 
 ## 启动、暂停与恢复
 
-在 Praxis2 仓库使用 Python 3.11+、Git 和 ripgrep。启动前按所需线路配置凭据。同一工作区由一个写入实例持有。
+在 Praxis2 仓库使用 Python 3.11+、Git 和 ripgrep。启动前按所需线路配置凭据。同一个 Harness 根目录由一个进程服务；多个 Harness 可以同时运行，但子树不能重叠，启动时会检查 `.praxis2/running`。同根或被已有实例覆盖时，打印并打开对方页面后退出；覆盖已有实例时，先停掉旧进程，再接管其子树和仍存活的受管命令。命令按原始 PID 与启动时间收养，不重跑；找不到就报告它已消失。
 
 ```sh
 python -m pip install -r requirements.txt
 python -m praxis2 serve --provider auto --root /path/to/workspace
-python -m praxis2 --port 8787 stop --root /path/to/workspace --drain-seconds 60
+python -m praxis2 stop --drain-seconds 60   # 在 Harness 根目录或其子目录运行
 ```
 
 `stop` 停止接入新轮次，让在途动作写完。原主进程退出后确认监听端口关闭。仅保留界面时用原根目录和 `serve --hold`，继续时移除该开关。常规启动用前台命令。恢复使用原工作区，核对任务、调度范围、观察游标和仍存活的受管 PID。API 刚启动未应答时复查同一主进程。用 `wait --seconds 1` 返回预期工作区判定就绪。
 
 
-后台服务使用自己的 PATH。工具找不到时，从受管命令核对版本与路径。应用入口可用 `serve --entry-skill NAME`。绑定工作区根的 `SKILL.md` 时加 `--entry-skill-root`。有效入口和冲突来源见 `/api/overview`。轮次边界可用 `reload-instructions --root ROOT --drain-seconds 30` 重读常驻指令。它保留任务、观察与进程。技能目录和 Python 代码目前随服务启动加载。
+### 读写边界
+
+读取工具可以读文件系统任意位置，包括 Harness 根之外；`.praxis2` 和 `.git` 的内部记录仍按原有规则保护。写入只能从当前 Agent 目录向下，遇到任何已登记 Agent 的目录即停止，不跨过别人的边界。多个 Harness 的子树不能重叠；同根或被覆盖时打开对方页面并退出，覆盖别人时停掉旧进程并接管其子树。
+
+后台服务使用自己的 PATH。工具找不到时，从受管命令核对版本与路径。应用入口可用 `serve --entry-skill NAME`。绑定工作区根的 `SKILL.md` 时加 `--entry-skill-root`。有效入口和冲突来源见 `/api/overview`。轮次边界可用 `reload-instructions --root ROOT --drain-seconds 30` 重读常驻指令。它保留任务、观察与进程。技能描述、技能正文、工具说明和提示文件在每次使用时重新读取，修改后下一回合生效；插件工具在描述哈希变化后由普通 `importlib.reload` 更新。核心状态和需要重启才能安全替换的代码仍按蓝绿方式切换。
 
 ## 观察与调度
 
@@ -39,7 +43,7 @@ python -m praxis2 --port 8787 stop --root /path/to/workspace --drain-seconds 60
 
 短读先定位再选行，已知内容只查变化时用 `read(fingerprint=true)`。局部读图用 `read(file="plate.png", image_region=[x,y,w,h,scale])`，回执给出原图和局部摘要。区分有效输出和长日志，日志指针可以替代全文进入上下文。若旧摘要占用过高，`PRAXIS2_MEMORY_INDEX_IDLE=1` 可让新检查点索引空闲后代的记忆版本，用 `history(agent_path=..., checkpoint_version=...)` 回读。
 
-维护者从真实症状截取最小可重放事件，用所属仓库的忽略目录建隔离工作区、单独端口和替身线路。用 `--port 0 serve --hold` 预览额度时默认采用工作区自己的路由状态，显式 `PRAXIS2_ROUTING_STATE` 优先。涉及上下文、工具效果和恢复时，先检查旧轨迹，试过失败和重开，再部署。
+维护者从真实症状截取最小可重放事件，用所属仓库的忽略目录建隔离工作区、单独端口和替身线路。`serve --hold` 默认采用工作区自己的路由状态，显式 `PRAXIS2_ROUTING_STATE` 优先。涉及上下文、工具效果和恢复时，先检查旧轨迹，试过失败和重开，再部署。
 
 ## 受管进程与临时文件
 

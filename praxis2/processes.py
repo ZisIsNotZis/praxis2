@@ -1,12 +1,8 @@
 """Run and observe commands independently of model turns."""
 
-from codecs import getincrementaldecoder
-from contextlib import ExitStack, contextmanager, nullcontext, suppress
-from datetime import datetime, timezone
 import json
 import logging
 import os
-from pathlib import Path, PurePosixPath
 import re
 import shutil
 import signal
@@ -14,13 +10,17 @@ import subprocess
 import tempfile
 import threading
 import time
+from codecs import getincrementaldecoder
+from contextlib import ExitStack, contextmanager, nullcontext, suppress
+from datetime import UTC, datetime
+from pathlib import Path, PurePosixPath
+from typing import Any, cast
 
 import psutil
 
 from . import process_exit
 from .model import setting
-from .tools import ToolError, process_text, write_atomic
-
+from .builtin_tools import ToolError, process_text, write_atomic
 
 UTF8Decoder = getincrementaldecoder("utf-8")
 LOG = logging.getLogger(__name__)
@@ -44,9 +44,8 @@ def create_command_scratch(directory):
     if not base.is_relative_to(directory / ".tmp"):
         raise ToolError("The managed temporary directory must stay inside your repository's .tmp directory.")
     base.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with suppress(FileExistsError):
-        with (base / ".gitignore").open("x", encoding="utf-8") as ignore:
-            ignore.write("*\n")
+    with suppress(FileExistsError), (base / ".gitignore").open("x", encoding="utf-8") as ignore:
+        ignore.write("*\n")
     return Path(tempfile.mkdtemp(dir=base, prefix="run-"))
 
 
@@ -133,7 +132,13 @@ class Processes:
                 continue
             journals.add(storage_owner.path)
             unattached = []
-            for record in json.loads(path.read_text(encoding="utf-8")):
+            try:
+                records = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(records, list):
+                continue
+            for record in records:
                 # Older journals also stored descendants, relative to the old root.
                 directory = (Path(record["owner_directory"]).resolve() if "owner_directory" in record else
                              (storage_owner.directory / record["agent"].lstrip("/")).resolve())
@@ -215,7 +220,7 @@ class Processes:
         if type(capture_output) is not bool:
             raise ToolError("Process capture_output must be boolean.")
         executable = re.sub(r"[^\w.-]+", "_", Path(argv[0]).name).strip(".") or "process"
-        date = datetime.now(timezone.utc)
+        date = datetime.now(UTC)
         logs = agent.log_file.parent / "process" / executable
         logs.mkdir(parents=True, exist_ok=True)
         label = re.sub(r"[^\w.-]+", "-", name or "process")[:48].strip(".-") or "process"
@@ -224,8 +229,9 @@ class Processes:
         with ExitStack() as launch_scope, ExitStack() as log_stack:
             scratch = create_command_scratch(agent.directory)
             launch_scope.callback(shutil.rmtree, scratch, ignore_errors=True)
-            source = tempfile.TemporaryFile(dir=scratch) if input_bytes is not None else nullcontext(subprocess.DEVNULL)
-            input_stream = log_stack.enter_context(source)
+            source = (tempfile.TemporaryFile(dir=scratch)  # noqa: SIM115
+                      if input_bytes is not None else nullcontext(subprocess.DEVNULL))
+            input_stream: Any = log_stack.enter_context(source)
             try:
                 stream = log_stack.enter_context(open(output, "xb", opener=lambda path, flags: os.open(path, flags, 0o600)))
             except FileExistsError:
@@ -235,6 +241,7 @@ class Processes:
             if input_bytes is not None:
                 input_stream.write(input_bytes)
                 input_stream.seek(0)
+            environment: dict[str, str] = {}
             try:
                 environment = child_environment(scratch)
                 receipt = {}
@@ -243,7 +250,8 @@ class Processes:
                     process = subprocess.Popen(
                         launch_argv, cwd=workdir, stdin=input_stream, stdout=stdout,
                         stderr=subprocess.STDOUT, env=environment, shell=False,
-                        creationflags=subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW,
+                        creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                        | getattr(subprocess, "CREATE_NO_WINDOW", 0),
                     )
                 else:
                     process, receipt = process_exit.launch(launch_argv, cwd=workdir, stdin=input_stream,
@@ -288,7 +296,7 @@ class Processes:
                 self.running.pop(process.pid, None)
                 try:
                     if record.get("reaps_descendants"):
-                        process.send_signal(process_exit.STOP_TREE)
+                        process.send_signal(cast(int, process_exit.STOP_TREE))
                     else:
                         process.kill()
                 except OSError:
@@ -519,9 +527,9 @@ class Processes:
         target = engine.lookup(engine.resolve_agent_path(agent, path, default_parent=True))
         if engine.work.retired(target.path) or target.paused:
             raise ToolError("The recipient must be an available Agent.")
-        if engine.owner_parent(agent) != target.path:
-            if engine.owner_parent(target) != agent.path or not engine.work.active(target.path):
-                raise ToolError("Hand off to your direct parent or an engaged direct child.")
+        if (engine.owner_parent(agent) != target.path
+                and (engine.owner_parent(target) != agent.path or not engine.work.active(target.path))):
+            raise ToolError("Hand off to your direct parent or an engaged direct child.")
         old_name = str(record.get("name", record["pid"]))
         release = self.release(record)
         name = self.transfer(agent, record, target)
@@ -538,7 +546,7 @@ class Processes:
         while self.named(target, name) is not None:
             name = f"{base}-{suffix}"
             suffix += 1
-        transferred = datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+        transferred = datetime.now(UTC).isoformat(timespec="milliseconds")
         record.update(agent=target.path, name=name, owner_directory=str(target.directory), owned_since=transferred,
                       journal=record.get("journal", agent.path))
         record.pop("retained", None)

@@ -4,3 +4,5 @@ __pycache__/
 .praxis2/
 .tmp/
 
+.pi/
+*.log

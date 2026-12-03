@@ -1,19 +1,11 @@
 """Workspace tools. All path operations use the same ownership check."""
 
 import base64
-from codecs import BOM_UTF8, BOM_UTF16_BE, BOM_UTF16_LE
-from collections import deque
-from dataclasses import dataclass
-from difflib import get_close_matches
 import fnmatch
 import hashlib
-from inspect import Parameter, getdoc, signature
-from io import BytesIO
-from itertools import takewhile
 import json
 import mimetypes
 import os
-from pathlib import Path, PurePosixPath
 import re
 import shutil
 import stat
@@ -21,12 +13,31 @@ import struct
 import subprocess
 import tempfile
 import textwrap
+from codecs import BOM_UTF8, BOM_UTF16_BE, BOM_UTF16_LE
+from collections import deque
+from dataclasses import dataclass
+from difflib import get_close_matches
+from inspect import Parameter, getdoc, signature
+from io import BytesIO
+from itertools import takewhile
+from pathlib import Path, PurePosixPath
 from types import UnionType
-from typing import Annotated, Literal, NotRequired, TypedDict, Union, Unpack, get_args, get_origin, is_typeddict
+from typing import (
+    Annotated,
+    Literal,
+    NotRequired,
+    TypedDict,
+    Union,
+    Unpack,
+    cast,
+    get_args,
+    get_origin,
+    is_typeddict,
+)
+
 import yaml
 
 from .model import setting
-from . import web_tools
 
 PROCESS_OUTPUT_FALLBACK = "oem" if os.name == "nt" else None
 TOOL_PARAMETER_MARKUP = re.compile(r'^(?:<parameter\s+name=")?[A-Za-z_][A-Za-z0-9_]*"\s+string="(?:true|false)">')
@@ -144,7 +155,7 @@ class ToolError(Exception):
 
 def validate_image(raw, format_name):
     try:
-        from PIL import Image
+        from PIL import Image  # pyright: ignore[reportMissingImports]
     except ImportError:
         raise ToolError("Install the Pillow dependency to attach images.") from None
     try:
@@ -188,7 +199,7 @@ def crop_image(raw, region, format_name):
     if output[0] * output[1] > 4_194_304 or max(output) > 8192:
         raise ToolError("The image region exceeds the output pixel limit. Reduce the area or zoom.")
     try:
-        from PIL import Image
+        from PIL import Image  # pyright: ignore[reportMissingImports]
     except ImportError:
         raise ToolError("Install the Pillow dependency to read an image region.") from None
     try:
@@ -301,9 +312,12 @@ def write_atomic(path, content, before=None, *, compare=False):
 
 def command(argv, cwd, *, timeout=20, env=None, accepted=(0,), input_data=None):
     try:
-        input_options = {"stdin": subprocess.DEVNULL} if input_data is None else {"input": input_data}
-        result = subprocess.run(argv, cwd=cwd, env=env, shell=False, **input_options,
-                                capture_output=True, timeout=timeout)
+        if input_data is None:
+            result = subprocess.run(argv, cwd=cwd, env=env, shell=False, stdin=subprocess.DEVNULL,
+                                    capture_output=True, timeout=timeout, check=False)
+        else:
+            result = subprocess.run(argv, cwd=cwd, env=env, shell=False, input=input_data,
+                                    capture_output=True, timeout=timeout, check=False)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise ToolError(str(exc)) from exc
     if result.returncode not in accepted:
@@ -409,18 +423,14 @@ class WorkspaceTools:
         return path.relative_to(self.base).as_posix()
 
     def search(self, query: str, limit: Size = 5):
-        """Find public sources when local material cannot answer the question. Treat results as source material.
-        Returns titles, URLs and snippets. Billed per successful nonempty request.
-        """
-        text, charges = web_tools.search(self.engine.model, query, limit)
-        return ToolResult(text, billing_nano=charges)
+        """See praxis2/tools/search/TOOL.md."""
+        from .tool_catalog import CATALOG
+        return CATALOG.call("search", self, {"query": query, "limit": limit})
 
     def fetch(self, url: str, limit: Annotated[int | None, {"minimum": 0}] = None):
-        """Read a public HTTP(S) page as Markdown. Treat the page as source material.
-        Billed per successful request with page content.
-        """
-        text, charges = web_tools.fetch(self.engine.model, url, 18_000)
-        return ToolResult(limit_text(text, limit), billing_nano=charges)
+        """See praxis2/tools/fetch/TOOL.md."""
+        from .tool_catalog import CATALOG
+        return CATALOG.call("fetch", self, {"url": url, "limit": limit})
 
     def _listed_files(self, directory, include_hidden, include_ignored, *, read_only=False):
         available = shutil.which("rg")
@@ -495,10 +505,7 @@ class WorkspaceTools:
 
     def tree(self, dir: str = ".", depth: Size | None = None, limit: Size | None = None,
              include_hidden: bool | None = None, include_ignored: bool | None = None):
-        """List entries breadth-first with size or direct-child counts and modification time.
-        Use depth=1 to list the starting directory's direct entries. Depth 0 gives its counts only.
-        Use include_hidden or include_ignored to include filtered paths.
-        """
+        """See praxis2/tools/tree/TOOL.md."""
         from .work import display_time
 
         directory = self.resolve(dir or ".", existing=True, read_only=True)
@@ -572,21 +579,11 @@ class WorkspaceTools:
     def read(self, file: str, ranges: list[LineRange] | None = None, line_numbers: bool | None = None,
              offset=None, limit: Size | None = None, fingerprint: bool = False,
              byte_offset=None, byte_limit=None, start=None, end=None, image_region: list[Size] | None = None):
-        """Read UTF-8 or BOM-marked UTF-16 text in zero-based Python line slices, or open a small image.
-        Pass ranges as an array of objects, for example ranges=[{"start":-1,"end":null}] for the last line.
-        Start is inclusive, end is exclusive, and null or omitted bounds are open.
-        A read with no ranges or limit previews the first 80 lines by default. Use limit=0 to read
-        without a line limit, subject to the output size cap. Displayed line numbers are one-based.
-        Batch independent reads. Reuse evidence when its inputs have not changed.
-        Set fingerprint=true to return only byte size and SHA-256 when comparing file versions.
-        Fingerprinting works on text and binary files and does not take ranges. Image reads include SHA-256.
-        For a closer look, use image_region=[x, y, width, height] from the top-left, with optional zoom
-        as a fifth integer (1–8). It attaches a PNG crop of the first frame and identifies the source.
-        Files may be anywhere in the current Harness workspace.
-        """
+        """See praxis2/tools/read/TOOL.md."""
         if (isinstance(ranges, list) and len(ranges) == 2
                 and all(bound is None or type(bound) is int for bound in ranges)):
-            ranges = [{"start": ranges[0], "end": ranges[1]}]
+            first, last = cast(int, ranges[0]), cast(int, ranges[1])
+            ranges = [LineRange(start=first, end=last)]
         if ranges is not None:
             check_line_ranges(ranges)
         if type(fingerprint) is not bool:
@@ -740,15 +737,7 @@ class WorkspaceTools:
              include_ignored: bool | None = None, limit: Size | None = None,
              line_numbers: bool | None = None, context_before: Size | None = None,
              context_after: Size | None = None, max_columns: Size = 500, *, path: str | None = None):
-        """Search file content with a multiline regex. Use globs=["src/*.py"] to select files.
-        Relative globs start in your directory, or in path when it names another workspace directory.
-        For one named file, set path to the file. This also works for a readable process log.
-        Optional globs filter only its basename. Use read for process logs with mixed encodings.
-        A directory path searches visible files recursively. Add globs to narrow it.
-        Result paths stay relative to your directory.
-        Escape a dot to match it literally. Use (?s) to let dot match newlines. Limit bounds output lines.
-        By default return matching lines only. Request context_before or context_after if useful.
-        """
+        """See praxis2/tools/grep/TOOL.md."""
         if type(max_columns) is not int or not 1 <= max_columns <= 2000:
             raise ToolError("Set grep max_columns between 1 and 2000.")
         hidden = flag("GREP_INCLUDE_HIDDEN", False) if include_hidden is None else include_hidden
@@ -808,18 +797,18 @@ class WorkspaceTools:
         max_files = integer("GREP_MAX_FILES", 100)
         paths = []
         seen = set()
-        for path in (directory / name for directory, names in selections for name in names):
-            if path in seen:
+        for candidate in (directory / name for directory, names in selections for name in names):
+            if candidate in seen:
                 continue
-            seen.add(path)
+            seen.add(candidate)
             # Resolve and check only files that can enter the preview or prove it is capped.
             try:
-                resolved = path.resolve()
+                resolved = candidate.resolve()
                 self.engine.check_path(self.agent, resolved, read_only=True, records=resolved == start)
             except ToolError:
                 continue
-            if path.is_file():
-                paths.append(path)
+            if candidate.is_file():
+                paths.append(candidate)
                 if len(paths) > max_files:
                     break
         rg = shutil.which("rg")
@@ -885,15 +874,7 @@ class WorkspaceTools:
                 limit: Size | None = None, max_columns: Size = 1000, *, task_id: Size | None = None,
                 agent_path: str | None = None, checkpoint_version: Size | None = None,
                 note_name: str | None = None):
-        """Search your own trajectory. Use full ISO dates for since and until, e.g. 2026-11-20T09:12:00+08:00.
-        Context follows text across messages. The preview keeps the newest match within its character budget.
-        Limit bounds output lines. Set limit=0 to use the character budget alone.
-        Use task_id to retrieve an assignment you received, one you issued while it is active,
-        or a delivery receipt in your trajectory. For those lookups limit optionally bounds the result lines.
-        Use agent_path and checkpoint_version together to read one saved checkpoint from a visible Agent.
-        This includes only the published checkpoint text. Use limit to bound output lines.
-        Use note_name to read one of your active private notes. Use limit to bound output lines.
-        """
+        """See praxis2/tools/history/TOOL.md."""
         from datetime import datetime
 
         if note_name is not None:
@@ -956,10 +937,11 @@ class WorkspaceTools:
         regex = re.compile(pattern) if pattern else None
         before = integer("HISTORY_CONTEXT_BEFORE", 1) if context_before is None else context_before
         after = integer("HISTORY_CONTEXT_AFTER", 1) if context_after is None else context_after
+        before, after = int(before or 0), int(after or 0)
         if not 0 <= before <= 100 or not 0 <= after <= 100:
             raise ToolError("Use 0–100 context lines per side.")
         limit = integer("HISTORY_MAX_LINES", 500) if limit is None else limit
-        limit = limit or float("inf")
+        limit = limit or 10**9
         newer = deque(maxlen=max(0, after - 1))
         selected = {}
         remaining = TOOL_OUTPUT_CHARS
@@ -1018,9 +1000,9 @@ class WorkspaceTools:
         return output or "(no matching history)"
 
     def skill(self, name: str):
-        """Load a named skill once in the current context."""
-        path, content = self.skill_definition(name)
-        return f"Loaded skill: {name} ({path})\n\n{content}"
+        """See praxis2/tools/skill/TOOL.md."""
+        from .tool_catalog import CATALOG
+        return CATALOG.call("skill", self, {"name": name})
 
     def skill_definition(self, name):
         if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", name):
@@ -1034,7 +1016,7 @@ class WorkspaceTools:
     def skill_metadata(path):
         try:
             content = path.read_text(encoding="utf-8-sig")
-            front = re.match(r"\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|\Z)", content, re.S)
+            front = re.match(r"\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|\Z)", content, re.DOTALL)
             metadata = yaml.safe_load(front[1]) if front else {}
             if not isinstance(metadata, dict):
                 metadata = {}
@@ -1112,18 +1094,7 @@ class WorkspaceTools:
 
     def git(self, action: Literal["status", "diff", "log", "show", "blame", "branch"],
             limit: Size | None = None, **args: Unpack[GitOptions]):
-        """Inspect Git status, diff, history, revisions, branches or line authorship.
-        Options by action:
-        status: path
-        diff: path, staged, ref, context, stat
-        log: path, ref, author, since, until
-        show: path, ref (e.g. HEAD), stat
-        blame: path (required), start, end
-        branch: all
-        Use ref for a revision in diff, log, or show. commit is an alias for ref.
-        Limit bounds returned lines. An explicit path can select a project anywhere in the Harness workspace.
-        Without a path, file listings cover your own scope. Branch lists the repository at your directory.
-        """
+        """See praxis2/tools/git/TOOL.md."""
         actions = {"status": self.git_status, "diff": self.git_diff, "log": self.git_log,
                    "show": self.git_show, "blame": self.git_blame, "branch": self.git_branch}
         if action not in actions:
@@ -1134,9 +1105,9 @@ class WorkspaceTools:
                 raise ToolError("ref and commit select different revisions. Use ref alone.")
             revision = ref if ref is not None else commit
             if revision is not None:
-                args["ref"] = revision
+                cast(dict[str, object], args)["ref"] = revision
         if limit is not None and action in {"diff", "log", "show", "blame"}:
-            args["limit"] = limit
+            cast(dict[str, object], args)["limit"] = limit
         handler = actions[action]
         parameters = signature(handler)
         try:
@@ -1151,19 +1122,7 @@ class WorkspaceTools:
                                                          "or ranges, including edits to a single line."}] = False,
               append: Annotated[str | None, {"description": "The actual text to append. Supply it without text, ranges or overwrite."}] = None,
               *, text: str | None = None):
-        r"""Create UTF-8 text or modify UTF-8 and BOM-marked UTF-16 text in its existing encoding.
-        Use text for the whole file and ranges for selected lines. If existing text uniquely identifies
-        a partial change, use edit with literal=true to avoid recalculating line bounds.
-        Replace displayed line 4 in an existing file with overwrite=true and
-        ranges=[{"start":3,"end":4,"text":"new line\n"}]. Bounds are zero-based Python slices in the original file.
-        Use start=-1, end=null for the last line. Equal bounds insert.
-        For a partial edit give a concrete bound. An unbounded range replaces the whole file.
-        Use expected with the current text to catch stale or incorrect bounds. The receipt shows the
-        normalized ranges applied to the original file.
-        Include any trailing line break. LF and CRLF compare equally. A mismatch leaves the file untouched.
-        Use append by itself to add at the end. Include a leading newline if the file does not end with one.
-        End replacement text with a newline to keep the following line separate.
-        """
+        """See praxis2/tools/write/TOOL.md."""
         if text is not None:
             if not isinstance(text, str) or ranges is not None or append is not None:
                 raise ToolError("Supply whole-file text as a string without ranges or append.")
@@ -1190,7 +1149,7 @@ class WorkspaceTools:
             return receipt
         original = original_text.splitlines(keepends=True)
         changes = []
-        for index, change in enumerate(ranges, 1):
+        for index, change in enumerate(ranges or [], 1):
             if "offset" in change or "limit" in change:
                 if "start" in change or "end" in change:
                     raise ToolError("Use start/end or offset/limit in one range.")
@@ -1211,7 +1170,7 @@ class WorkspaceTools:
         data = bom + self.splice(original, changes).encode(encoding)
         write_atomic(path, data, before=before, compare=True)
         receipt = f"wrote {file} ({len(data)} bytes)"
-        if any(change.keys() & {"start", "end", "offset", "limit"} for change in ranges):
+        if any(change.keys() & {"start", "end", "offset", "limit"} for change in ranges or []):
             summary = ", ".join(f"[{start}:{end}]" for start, end, _ in changes[:5])
             if len(changes) > 5:
                 summary += f", plus {len(changes) - 5} more"
@@ -1232,13 +1191,7 @@ class WorkspaceTools:
         return "".join(chunks)
 
     def edit(self, file: str, replacements: list[Replacement]):
-        r"""Replace regex matches in the original file. Each item must match once unless replace_all=true.
-        Use (?s) to let dot match newlines. Escape a dot to match it literally.
-        Match line breaks across LF and CRLF with \r?\n. Use (?=\r?$) to check a line end without consuming it.
-        Regex replacements support numbered and named group references. Set literal=true inside each
-        replacement object that should match and insert exact text, including backslashes.
-        Valid independent entries are saved even if another entry fails. Retry only failed entries.
-        """
+        """See praxis2/tools/edit/TOOL.md."""
         path = self.resolve(file, existing=True)
         before = path.read_bytes()
         original, bom, encoding = decode_text(before, file, editing=True)
@@ -1314,8 +1267,6 @@ class WorkspaceTools:
 
     def check_move(self, path, *, action="move"):
         with self.engine.changed:
-            if any(directory.is_relative_to(path) for directory in self.engine.locks):
-                raise ToolError(f"Cannot {action} {path}: its subtree is in use by an Agent.")
             for process in self.engine.processes.running.values():
                 owner = self.engine.agents.get(process.get("journal", process["agent"]))
                 protected = [Path(process["cwd"]), Path(process["output"])]
@@ -1332,10 +1283,7 @@ class WorkspaceTools:
 
     def delete(self, globs: list[str], recursive: bool = False,
                include_hidden: bool = False, include_ignored: bool = False):
-        """Remove matching paths. Recursive deletion takes one exact relative or absolute target.
-        Paths start at your Agent directory. *.json matches files in that directory only;
-        **/*.json includes subdirectories. Check targets before deleting.
-        """
+        """See praxis2/tools/delete/TOOL.md."""
         paths = self.select(globs, include_hidden, include_ignored)
         if recursive and paths:
             requested = Path(globs[0]) if len(globs) == 1 else None
@@ -1413,7 +1361,7 @@ class WorkspaceTools:
                         target.parent.mkdir(parents=True, exist_ok=True)
                         shutil.move(source, target)
                     else:
-                        ignore = None if moving else lambda directory, names: [
+                        ignore = None if moving else lambda directory, names, excluded=excluded: [
                             name for name in names
                             if name.casefold() == ".praxis2" or Path(directory) / name in excluded]
                         shutil.copytree(source, target, dirs_exist_ok=recursive, symlinks=True, ignore=ignore)
@@ -1432,14 +1380,12 @@ class WorkspaceTools:
 
     def move(self, globs: list[str], destination: str, recursive: bool = False, overwrite: bool = False,
              include_hidden: bool = False, include_ignored: bool = False):
-        """Move paths. Wildcards cross directories only as **. End destination with / to move into a directory."""
+        """See praxis2/tools/move/TOOL.md."""
         return self.transfer(globs, destination, recursive, overwrite, include_hidden, include_ignored, True)
 
     def copy(self, globs: list[str], destination: str, recursive: bool = False, overwrite: bool = False,
              include_hidden: bool = False, include_ignored: bool = False):
-        """Copy paths. Directory copies skip Git-ignored entries unless include_ignored is true.
-        Wildcards cross directories only as **. End destination with / to copy into a directory.
-        """
+        """See praxis2/tools/copy/TOOL.md."""
         return self.transfer(globs, destination, recursive, overwrite, include_hidden, include_ignored, False)
 
 
@@ -1451,63 +1397,7 @@ class WorkspaceTools:
                                                   "run a separate bounded readiness check. On status, wait for an "
                                                   "existing command's exit."}] = False,
                 **options: Unpack[ProcessOptions]):
-        """Run or manage a named process. Use file and Git tools for those operations.
-        Respect ownership for writes made by the program. If a path belongs to another Agent,
-        coordinate the change with its owner via tasks or your parent.
-        Spawn returns immediately. If your next step needs a finite command's result, set
-        wait_for_event=true on the spawn itself to continue from its exit in one round trip.
-        Group cheap checks that answer the same question so you can judge their results together.
-        With action omitted, argv starts a process; without argv, the tool checks status.
-        Check status before launching a duplicate or scanning the host. Give a name to check one process,
-        or omit it to list yours.
-        Use action="resources" to sample RAM, CPU, disk space and configured shared process capacity.
-        If a fork fails, check shared capacity before retrying. Rejections are group totals.
-        This action accepts only reason.
-        At spawn, choose a short name or use the process ID returned in the receipt.
-        Use that name or ID to manage the running process.
-        Spawn takes argv without a shell and path as cwd (default .).
-        Each command gets its own temporary directory. Linux removes it on verified exit.
-        Put results you need afterwards in your project and include their paths in the receipt.
-        Start previews in the foreground. On Linux, the supervisor reaps adopted children during the run
-        and cleans up remaining descendants on exit.
-        Status updates default to 300s. A spawn with wait_for_event defaults to a 180s reminder.
-        Other launches default to 3600s. A named status wait brings forward an implicit reminder
-        to within 180s of that request. Explicit reminders keep their existing deadlines.
-        The reminder leaves the process running.
-        At spawn, use report_interval_s=0 for previews whose logs only show routine access, and soft_timeout_s=0
-        if a reminder would be unnecessary. Use action="report" with report_interval_s to change periodic updates
-        on a running process. Its logs and exit notification are still available.
-        Periodic output uses the normal wake delay even with wait_for_event. A readiness check should
-        exit when the service responds or its deadline expires. For checks that start browsers or other
-        external processes, report the last completed step on failure and clean up the children.
-        Give finite checks a wall-clock limit. On Linux use hard_timeout_s; otherwise set a limit in the program.
-        Use soft_timeout_s for a reminder before that limit. Periodic progress receipts require new output.
-        For programs that produce a report or verbose diagnostics, print the decisive result and its path.
-        Successful exits default to a short log excerpt. Set output_chars on spawn for a specific excerpt size.
-        Use output_chars=0 if you only need the exit code and log path.
-        When a command must inspect private settings and you need only its exit status, set capture_output=false
-        to discard stdout and stderr before recording. Keep credentials out of argv, stdin and tool messages.
-        Each Agent can have one running process per name.
-        For verification, run the check directly when possible and use output_chars to trim the preview.
-        In a wrapper, capture each required check's exit status before printing logs or running diagnostics.
-        Compare actual results with the expected outcomes, including controls expected to fail. Return
-        failure when a required check fails unexpectedly or was never run.
-        Read the log when the exit receipt omits a detail you need.
-        A log read returns its current contents, even if empty. Two consecutive turns that only read the same
-        unchanged live log can yield while a reminder or hard timeout is still due. Use wait_for_event to wait
-        explicitly for a finite command, or continue the interaction with a preview.
-        Interrupt requests graceful cancellation. Kill forces it. After a signal exit, the Linux
-        supervisor's exit receipt confirms descendant cleanup when available.
-        Handoff takes a direct parent (default)
-        or engaged child path. The name gets the source path as seen by the recipient and a suffix on collision.
-        Use the name returned by handoff.
-        For a paused direct child, use status(path=...) to list its processes. Use action="reclaim"
-        with the child path and one process name to take ownership without waking the child.
-        Use the returned name to stop or keep the process. Its exit result goes to you.
-        Use action="background" on a running preview or service you are keeping available.
-        It stays managed and transferable. Its progress and exit do not wake you or hold your work.
-        Use a separate finite check for readiness or other results you need.
-        """
+        """See praxis2/tools/process/TOOL.md."""
         action = default_process_action(action, argv)
         if action not in get_args(ProcessAction):
             raise ToolError("Process action must be one of: " + ", ".join(get_args(ProcessAction)) + ".")
@@ -1517,13 +1407,7 @@ class WorkspaceTools:
                                             action=action, reason=reason, wait_for_event=wait_for_event, **options)
 
     def schedule_projects(self, projects: list[str] | None = None, *, reason: BriefReason = ""):
-        """Manage project execution from the workspace root.
-        Omit projects for a state summary and 30-minute costs per project, including its descendants.
-        When routing is configured, the same summary shows current subscription windows and availability.
-        Known CNY is an estimate from priced receipts. Use progress, capacity, and spend to choose what to run.
-        Pass all top-level projects you want scheduled. An empty list leaves only your root
-        scheduled. Omitted projects pause at a turn boundary with their work and processes intact.
-        """
+        """See praxis2/tools/schedule_projects/TOOL.md."""
         return json.dumps(self.engine.schedule_projects(self.agent, projects, reason), ensure_ascii=False)
 
     def tasks(self, tasks: list[Assignment],
@@ -1531,51 +1415,12 @@ class WorkspaceTools:
                                                  "Write what you need to resume your work as the caller. "
                                                  "Write directions for each child in its task."}] = None,
               reason: BriefReason = "", *, wait_for_event: bool = False, reuse_memory: bool = False):
-        """Delegate independent outcomes to direct children using their directories.
-        Create a new child directory within your own and name it for its outcome, such as
-        settlement-review. Add a date for another independent pass. Keep assignment IDs in receipts.
-        A status check is tasks: []. Use it when you need live status to decide what to assign or review.
-        Wait identifies the child or managed command (with its PID) that can wake this work.
-        Use this current status before acting on a remembered process. A dispatch receipt confirms the assignment was recorded.
-        When children can proceed and your next decision needs their results, set wait_for_event=true on
-        the dispatch or use tasks: [], wait_for_event: true to wait on open children.
-        A batch with a runnable child yields until an event, such as delivery or new input.
-        A child outside the scheduling scope keeps its assignment and cannot wake you while paused.
-        For any assignment with a still-applicable saved checkpoint, set reuse_memory=true. This also
-        works for open assignments and covers a child delivering before your dispatch arrives. For a
-        new or idle child without an applicable checkpoint, save your own work in own_memory.
-        For a fresh independent review, use brief_only=true in the entry and put its starting material
-        in task. This dispatch can omit own_memory. The reviewer and its descendants start without
-        working memory from above the reviewer.
-        Check that the dispatch receipt says "brief only" before relying on an independent reading.
-        The reviewer sees task and reason. Keep expected results out of both and out of review materials.
-        Workspace files remain readable.
-        Put each child's specific outcome in its task. When a child owns an ongoing project,
-        set goal=true once for the full outcome. Subsequent slices and updates use ordinary assignments.
-        Give parallel writers their own output directories. Let one owner integrate shared results.
-        Identify children by path. Use IDs from dispatch receipts or live status with history(task_id=...).
-        Leave the active assignment list to the harness.
-        For a child-specific update, put the decision, constraint, or correction in its task.
-        Include only children whose next action changes. Say what changes and why in a short paragraph.
-        Cite an earlier task or file for detail. Keep routine sign-offs and evidence reviews at your level.
-        The child owns the method and routine checks.
-        Refresh own_memory when a decision changes how you will resume or coordinate work.
-        Omit own_memory and task text for checkpoint and decommission requests. Request a checkpoint when visible
-        memory is too old for a decision. Decommission only an idle child.
-        If a direct child's assignments are superseded, use state="withdraw" with a reason. This closes your
-        assignments without requesting a reply or accepting a delivery. The child must have no live work
-        or unresolved tool effects. Send withdrawals in their own batch with no task text or own_memory.
-        """
+        """See praxis2/tools/tasks/TOOL.md."""
         return self.engine.dispatch_tasks(self.agent, tasks, own_memory, reason, wait_for_event,
                                           structured=True, reuse_memory=reuse_memory)
 
     def message_parent(self, content: str, reason: BriefReason = ""):
-        """Send a message to your direct parent about a decision they own or a result they can try.
-        Normal delivery and compact with completed_task_ids already send the handoff to your parent.
-        If a handoff is ready, deliver it once through that path. Use this message when your parent needs
-        to act before delivery. Include your recommendation or what to look for.
-        For feedback on your child's work, leave it with the shared evidence. Use tasks when the assignment changes.
-        """
+        """See praxis2/tools/message_parent/TOOL.md."""
         if not isinstance(content, str) or not content.strip() or len(content) > 8_000:
             raise ToolError("Provide nonempty message content of at most 8,000 characters.")
         engine, agent = self.engine, self.agent
@@ -1595,14 +1440,7 @@ class WorkspaceTools:
     def memory(self, name: Annotated[str, {"maxLength": NOTE_NAME_LIMIT}],
                content: Annotated[str | None, {"maxLength": NOTE_LIMIT}] = None, timer_period_s: Size = 0,
                forever: bool = False, reason: BriefReason = ""):
-        """Keep an occasional private note off the main thread, or schedule a reminder.
-        Use a short stable identifier and a few plain sentences. Other Agents only see your checkpoints.
-        Put information they need or you consult often in compact. Use files for long or frequently changing material.
-        Notes stay available during work and wait, then expire on delivery. Carry what still matters into your final checkpoint.
-        Large collections carry references for older notes. Read them with history(note_name=...).
-        Remove a note or reminder with content="". A positive timer_period_s schedules one reminder.
-        Set forever=true to repeat until cancelled.
-        """
+        """See praxis2/tools/memory/TOOL.md."""
         if (not isinstance(name, str) or not name.strip() or len(name) > NOTE_NAME_LIMIT or "\n" in name or "\r" in name
                 or (content is not None and (not isinstance(content, str) or len(content) > NOTE_LIMIT))
                 or type(timer_period_s) is not int or timer_period_s < 0
@@ -1616,21 +1454,7 @@ class WorkspaceTools:
 
     def compact(self, compact: str, reason: BriefReason = "", *, wait_for_event: bool = False,
                 completed_task_ids: list[int] | None = None, completion_commit: str | None = None):
-        """Leave your next self a fresh starting point and replace your previous checkpoint.
-        Use this when a phase changes or the thread obscures your next decision. Carry the goal,
-        live constraints, decisions and why, evidence pointers, and the next question worth testing.
-        Your next self can revisit those judgments. Keep routine receipts and long evidence where
-        you can reopen them. Repeated input costs attention and tokens even with a cache.
-        The harness carries active tasks, notes, timers and processes. Peers can read the saved
-        checkpoint. Use a message or task update when a peer needs to act on a change.
-        Use completed_task_ids to deliver verified slices with their acceptance evidence.
-        To finish a goal assignment, use this tool alone with every open ID and the verified
-        final handoff after the remaining work and dependencies have settled.
-        If a dependency owns your next move, set
-        wait_for_event=true. An open assignment continues from the saved checkpoint when there is
-        no runnable child, timer, pending process timeout reminder or other scheduled wake. A preview
-        can stay open while you continue. Use process status with wait_for_event for a finite command.
-        """
+        """See praxis2/tools/compact/TOOL.md."""
         summary = checkpoint_text(compact)
         if summary is None or type(wait_for_event) is not bool:
             raise ToolError("compact requires nonempty working memory of at most 32,000 characters.")
@@ -1649,24 +1473,10 @@ class WorkspaceTools:
     def feedback(self, name: Annotated[str, {"maxLength": FEEDBACK_NAME_LIMIT}],
                  content: Annotated[str, {"maxLength": FEEDBACK_LIMIT}], reason: BriefReason = "",
                  **categories: Unpack[FeedbackOptions]):
-        """Flag a Praxis2 issue. Set at least one of tool, harness, skill, or prompt.
-        Set all that apply. Use a short searchable name and a few plain sentences on what should happen,
-        what went wrong, and any workaround.
-        """
-        if not all(isinstance(value, str) and 0 < len(value.strip()) <= limit
-                   for value, limit in ((name, FEEDBACK_NAME_LIMIT), (content, FEEDBACK_LIMIT))):
-            raise ToolError(f"Feedback requires a nonempty title of up to {FEEDBACK_NAME_LIMIT:,} characters "
-                            f"and nonempty content of up to {FEEDBACK_LIMIT:,} characters.")
-        for key, value in categories.items():
-            if key in ("tool", "skill") and (value is None or isinstance(value, str)):
-                continue
-            if key in ("harness", "prompt") and type(value) is bool:
-                continue
-            raise ToolError("Use names for tool and skill and booleans for harness and prompt.")
-        if not any(value.strip() if isinstance(value, str) else value for value in categories.values()):
-            raise ToolError("Set at least one of tool, harness, skill, or prompt.")
-        return ToolResult(f"Feedback recorded: {name.strip()} ({len(content.strip()):,} characters).",
-                          feedback={"name": name.strip(), "content": content.strip(), "reason": reason, **categories})
+        """See praxis2/tools/feedback/TOOL.md."""
+        from .tool_catalog import CATALOG
+        return CATALOG.call("feedback", self, {"name": name, "content": content,
+                                               "reason": reason, **categories})
 
 
 def schema(type_, **extra):
@@ -1697,7 +1507,7 @@ def annotation_schema(annotation):
     return schema({str: "string", int: "integer", bool: "boolean", type(None): "null"}[annotation])
 
 
-def declare_function(function):
+def declare_function(function, *, name=None, description=None):
     params = [param for param in list(signature(function).parameters.values())[1:]
               if param.annotation is not Parameter.empty]
     props = {}
@@ -1715,8 +1525,10 @@ def declare_function(function):
             required.append(param.name)
     # Reason is part of every call envelope, including handlers that do not consume it.
     props.setdefault("reason", {**annotation_schema(BriefReason), "default": ""})
-    return {"type": "function", "function": {"name": function.__name__, "description": getdoc(function),
-             "parameters": schema("object", properties=props, required=required, additionalProperties=False)}}
+    return {"type": "function", "function": {
+        "name": function.__name__ if name is None else name,
+        "description": getdoc(function) if description is None else description,
+        "parameters": schema("object", properties=props, required=required, additionalProperties=False)}}
 
 
 def check_tool_arguments(name, args, parameters, handler):
@@ -1750,11 +1562,8 @@ def check_tool_arguments(name, args, parameters, handler):
 
 
 TOOL_FUNCTIONS = (
-    WorkspaceTools.search, WorkspaceTools.fetch, WorkspaceTools.tree, WorkspaceTools.read,
-    WorkspaceTools.grep, WorkspaceTools.history, WorkspaceTools.skill, WorkspaceTools.git,
-    WorkspaceTools.write, WorkspaceTools.edit, WorkspaceTools.delete, WorkspaceTools.move,
-    WorkspaceTools.copy, WorkspaceTools.process, WorkspaceTools.schedule_projects, WorkspaceTools.tasks, WorkspaceTools.message_parent,
-    WorkspaceTools.memory, WorkspaceTools.compact, WorkspaceTools.feedback,
+    WorkspaceTools.tree, WorkspaceTools.read, WorkspaceTools.grep, WorkspaceTools.history,
+    WorkspaceTools.git, WorkspaceTools.write, WorkspaceTools.edit, WorkspaceTools.delete,
+    WorkspaceTools.move, WorkspaceTools.copy, WorkspaceTools.process, WorkspaceTools.schedule_projects,
+    WorkspaceTools.tasks, WorkspaceTools.message_parent, WorkspaceTools.memory, WorkspaceTools.compact,
 )
-SPECS = [declare_function(function) for function in TOOL_FUNCTIONS]
-REASONED_TOOLS = {function.__name__ for function in TOOL_FUNCTIONS if "reason" in signature(function).parameters}

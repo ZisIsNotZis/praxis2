@@ -4,7 +4,7 @@ import argparse
 import json
 
 from praxis2.chatgpt_auth import ChatGPTAuth
-from praxis2.model import ModelError, RESPONSES_REPLAY
+from praxis2.model import RESPONSES_REPLAY, ModelError
 from praxis2.responses import ResponsesModel
 from scripts.replay_probe import FUNCTIONS, STEP_VALUES
 

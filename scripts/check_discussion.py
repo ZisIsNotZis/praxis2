@@ -3,13 +3,12 @@
 import argparse
 import json
 import os
-from pathlib import Path
 import shutil
 import tempfile
 import time
+from pathlib import Path
 
 from praxis2.runtime import Harness
-
 
 REHEARSAL = [
     "聊个后训练里的小事吧。我们只有一万条单条回复的赞踩，没有同题的直接比较。用 Socratic Mirror 的讨论模式开个头。",
@@ -68,7 +67,13 @@ def main():
     parser.add_argument("--project", required=True, type=Path)
     parser.add_argument("--inputs", type=Path, help="JSON array of synthetic user messages")
     args = parser.parse_args()
-    inputs = json.loads(args.inputs.read_text(encoding="utf-8-sig")) if args.inputs else REHEARSAL
+    if args.inputs:
+        try:
+            inputs = json.loads(args.inputs.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as exc:
+            parser.error(f"Could not read inputs: {exc}")
+    else:
+        inputs = REHEARSAL
     results = rehearsal(args.project, inputs)
     allowed = {"skill", "read", "grep"}
     if any(set(result["tools"]) - allowed or result["compactions"] for result in results):

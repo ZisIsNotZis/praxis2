@@ -1,12 +1,11 @@
 """Adopt selected legacy trajectories while their hosts are offline."""
 
-from contextlib import ExitStack
 import json
-from pathlib import Path
 import re
+from pathlib import Path
 
-from .runtime import acquire_lock, directory_key
-from .tools import write_atomic
+from .runtime import directory_key
+from .builtin_tools import write_atomic
 
 
 def plan(root, legacy):
@@ -18,7 +17,7 @@ def plan(root, legacy):
     registry = json.loads(registry_path.read_bytes())
     if not isinstance(registry, dict) or "/" not in registry or registry["/"] is not None:
         raise ValueError(f"Invalid Agent registry: {registry_path}")
-    locks, copies, archives = set(), [], []
+    copies, archives = [], []
     for path, parent in sorted(registry.items()):
         directory = (root / path.lstrip("/")).resolve(strict=True)
         if (not directory.is_dir() or not directory.is_relative_to(root)
@@ -29,8 +28,6 @@ def plan(root, legacy):
             raise ValueError(f"Invalid parent for {path}: {parent}")
         storage = directory / ".praxis2"
         branches = storage / "sessions"
-        locks.add(storage / "harness.lock")
-        locks.update(branch / "harness.lock" for branch in branches.iterdir() if branch.is_dir())
         branch = branches / legacy
         source = branch / "trajectory.jsonl"
         if not source.exists():
@@ -47,7 +44,7 @@ def plan(root, legacy):
         if not isinstance(json.loads(process_path.read_bytes()), list):
             raise ValueError(f"Invalid process registry: {process_path}")
         copies.append((process_path, internal / "processes.json"))
-    return sorted(locks), copies, sorted(archives)
+    return copies, sorted(archives)
 
 
 def verify_copy(source, target):
@@ -66,18 +63,12 @@ def verify_copy(source, target):
 
 def adopt(root, legacy, *, apply=False):
     root = Path(root).resolve(strict=True)
-    locks, copies, archives = plan(root, legacy)
-    with ExitStack() as held:
-        if apply:
-            for lock in locks:
-                held.enter_context(acquire_lock(lock))
-            if plan(root, legacy) != (locks, copies, archives):
-                raise RuntimeError("Legacy state changed while obtaining locks. Retry when the old instance is offline.")
-        payloads = [(target, verify_copy(source, target)) for source, target in copies]
-        if apply:
-            for target, data in payloads:
-                if not target.exists():
-                    write_atomic(target, data, compare=True)
-            for source, archive in archives:
-                source.rename(archive)
+    copies, archives = plan(root, legacy)
+    payloads = [(target, verify_copy(source, target)) for source, target in copies]
+    if apply:
+        for target, data in payloads:
+            if not target.exists():
+                write_atomic(target, data, compare=True)
+        for source, archive in archives:
+            source.rename(archive)
     return {"applied": apply, "directory": str(root), "canonical_files": len(copies), "archived": len(archives)}

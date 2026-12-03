@@ -1,8 +1,8 @@
 """Durable assignment state and pending receipts at a workspace's work anchor."""
 
-from contextlib import closing
 import json
 import sqlite3
+from contextlib import closing
 
 
 def encode(value):
@@ -12,14 +12,14 @@ def encode(value):
 class WorkStore:
     filename = "work.sqlite3"
 
-    def __init__(self, directory):
+    def __init__(self, directory, *, import_legacy=True):
         self.path = directory / self.filename
         self.db = sqlite3.connect(self.path, check_same_thread=False)
         try:
             self.db.execute("PRAGMA journal_mode=WAL")
             self.db.execute("PRAGMA synchronous=NORMAL")
             if not self.ready(self.db):
-                old = self.read_legacy(directory)
+                old = self.read_legacy(directory) if import_legacy else {}
                 with self.db:
                     self.db.execute("BEGIN")
                     self.db.execute("CREATE TABLE states(path TEXT PRIMARY KEY, body TEXT NOT NULL)")
@@ -45,14 +45,27 @@ class WorkStore:
     @staticmethod
     def read_legacy(directory):
         path = directory / "work.json"
-        return json.loads(path.read_bytes()) if path.is_file() else {}
+        try:
+            return json.loads(path.read_bytes()) if path.is_file() else {}
+        except (OSError, ValueError):
+            return {}
 
     @staticmethod
     def read(db):
         sequence, = db.execute("SELECT value FROM sequence").fetchone()
-        return {"sequence": sequence,
-                "states": {path: json.loads(body) for path, body in db.execute("SELECT path, body FROM states")},
-                "outbox": [json.loads(body) for (body,) in db.execute("SELECT body FROM outbox ORDER BY rowid")]}
+        states = {}
+        for path, body in db.execute("SELECT path, body FROM states"):
+            try:
+                states[path] = json.loads(body)
+            except ValueError:
+                continue
+        outbox = []
+        for (body,) in db.execute("SELECT body FROM outbox ORDER BY rowid"):
+            try:
+                outbox.append(json.loads(body))
+            except ValueError:
+                continue
+        return {"sequence": sequence, "states": states, "outbox": outbox}
 
     def load(self):
         data = self.read(self.db)

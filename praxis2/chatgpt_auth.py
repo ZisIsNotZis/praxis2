@@ -1,21 +1,20 @@
 """Sign in with ChatGPT for a local OAuth public client."""
 
 import base64
-from contextlib import contextmanager
-from hashlib import sha256
-from http.server import BaseHTTPRequestHandler, HTTPServer
 import json
 import os
-from pathlib import Path
 import secrets
 import tempfile
 import time
+import webbrowser
+from contextlib import contextmanager
+from hashlib import sha256
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import parse_qs, urlencode, urlsplit
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 from uuid import uuid4
-import webbrowser
-
 
 ISSUER = "https://auth.openai.com"
 RESOURCE = "https://api.openai.com/v1"
@@ -86,7 +85,7 @@ def exchange(**form):
 
 def verify_id_token(token, client_id, nonce):
     try:
-        import jwt
+        import jwt  # type: ignore[import-untyped]
     except ImportError:
         raise ChatGPTAuthError("Install Praxis2 requirements before signing in with ChatGPT.") from None
 
@@ -141,7 +140,8 @@ def authorize(client_id, host_id, require_consent=False):
             if url.path != CALLBACK_PATH:
                 self.send_error(404)
                 return
-            if self.headers.get("Host") != f"127.0.0.1:{self.server.server_port}":
+            port = getattr(self.server, "server_port", 0)
+            if self.headers.get("Host") != f"127.0.0.1:{port}":
                 self.send_error(400, "Invalid callback host")
                 return
             params = parse_qs(url.query, keep_blank_values=True)
@@ -192,8 +192,11 @@ def authorize(client_id, host_id, require_consent=False):
 
 
 class ChatGPTAuth:
-    def __init__(self):
+    def __init__(self, path=None):
         config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+        if path is not None:
+            self.path = Path(path).expanduser()
+            return
         self.path = Path(os.environ.get("PRAXIS2_CHATGPT_AUTH_FILE") or config / "praxis2/chatgpt.json").expanduser()
 
     @contextmanager
@@ -271,8 +274,8 @@ class ChatGPTAuth:
             return updated["access_token"], scope
 
 
-def login(*, client_id=None, host_id=None):
-    auth = ChatGPTAuth()
+def login(*, client_id=None, host_id=None, path=None):
+    auth = ChatGPTAuth(path)
     with auth.locked():
         current = auth.read()
         previous_client = current.get("client_id")

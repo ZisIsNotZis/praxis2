@@ -1,16 +1,24 @@
+# ruff: noqa: SIM117
+# pyright: reportOptionalSubscript=false, reportIncompatibleMethodOverride=false,  reportAttributeAccessIssue=false, reportArgumentType=false, reportOptionalMemberAccess=false, reportCallIssue=false, reportIndexIssue=false, reportOperatorIssue=false, reportGeneralTypeIssues=false
+import json
+import time
+import unittest
+from contextlib import closing
 from email.message import Message
 from io import BytesIO
-import json
-from contextlib import closing
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import time
 from types import SimpleNamespace
-import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 
-from praxis2.model import RESPONSES_REPLAY, CredentialsUnavailable, InsufficientBalance, ModelError, ModelTransportError
+from praxis2.model import (
+    RESPONSES_REPLAY,
+    CredentialsUnavailable,
+    InsufficientBalance,
+    ModelError,
+    ModelTransportError,
+)
 from praxis2.responses import InvalidReplay, ResponsesModel
 from praxis2.routed_model import RoutedModel
 from praxis2.routing import Route, Router
@@ -142,7 +150,7 @@ class ResponsesTests(unittest.TestCase):
         fallback = SimpleNamespace(complete=lambda *args, **kwargs: ({"content": "Continued."}, {}), window=128_000)
         with TemporaryDirectory() as directory, patch("praxis2.responses.urlopen", return_value=stream(event)):
             router = Router(Path(directory) / "routes.json", [Route("ChatGPT", self.model),
-                            Route("Fallback", fallback, tier=1)])
+                            Route("Fallback", fallback)])
             routed = RoutedModel(router)
             reply, usage = routed.complete([], [], project="/project")
             self.assertEqual(reply["content"], "Continued.")

@@ -78,6 +78,7 @@ def main():
                 cwd=workspace, stdout=subprocess.PIPE, text=True, encoding="utf-8", env=env,
             )
             try:
+                assert process.stdout is not None
                 line = process.stdout.readline()
                 assert line.startswith("Praxis2: "), f"Unexpected startup line: {line!r}"
                 address = line.split()[1]
@@ -87,17 +88,20 @@ def main():
                     assert response.read()
                 settings = address + "api/settings"
                 if launch == 0:
-                    config = {
-                        "kind": "custom", "base_url": endpoint, "protocol": "responses",
-                        "model": "fixture", "token": "test-key-not-a-credential",
+                    entry = {
+                        "id": "fixture1", "type": "custom", "label": "Fixture", "enabled": True,
+                        "base_url": endpoint, "protocol": "responses", "model": "fixture",
+                        "token": "test-key-not-a-credential",
                     }
-                    assert post(address, "api/test-connection", config)["ok"]
-                    assert post(address, "api/settings", config)["has_token"]
+                    config = {"entries": [entry]}
+                    assert post(address, "api/test-connection", {"entry": entry})["ok"]
+                    assert post(address, "api/settings", config)["entries"][0]["has_token"]
                 else:
                     with urlopen(settings, timeout=10) as response:
                         config = json.load(response)
-                    assert config["model"] == "fixture" and config["has_token"]
-                    assert "token" not in config
+                    saved = config["entries"][0]
+                    assert saved["model"] == "fixture" and saved["has_token"]
+                    assert "token" not in saved
                     post(address, "api/input", {"content": "Create a small HTML note index."})
                     with urlopen(address + "api/wait?view=summary&seconds=15", timeout=20) as response:
                         assert json.load(response)["idle"]

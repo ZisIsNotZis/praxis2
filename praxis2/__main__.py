@@ -1,28 +1,32 @@
 """Start Praxis2 or control the running local workspace from the terminal."""
 
 import argparse
-from decimal import Decimal, InvalidOperation
-from hashlib import sha256
-from http.client import IncompleteRead
 import json
 import logging
 import os
-from pathlib import Path
 import sys
 import webbrowser
+from contextlib import suppress
+from decimal import Decimal, InvalidOperation
+from hashlib import sha256
+from http.client import IncompleteRead
+from pathlib import Path
 from time import sleep
+from typing import Any
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request
 
+from . import running
+from .migrate import adopt
 from .model import DIRECT_HTTP, setting
-from .provider_config import PROVIDERS, provider_routes
+from .provider_config import provider_routes
 from .routed_model import RoutedModel
 from .routing import Router
-from .migrate import adopt
 from .runtime import Harness
 from .server import MAX_WAIT_SECONDS, Server, bounded_wait_seconds
-from .tools import ToolError, write_atomic
+from .builtin_tools import ToolError, write_atomic
+
 
 def positive_cny(value):
     try:
@@ -42,6 +46,35 @@ class HTTPResponseError(SystemExit):
     def __init__(self, status, message):
         self.status = status
         super().__init__(message or f"Praxis2 returned HTTP {status}.")
+
+
+def local_port(args, start=None):
+    if args.port:
+        return args.port
+    found = running.find(start or Path.cwd())
+    if found is None:
+        raise SystemExit("No running Praxis2 instance was found. Start one with `praxis2 serve` or pass --port.")
+    return found["port"]
+
+
+def local_root(args):
+    if args.root is not None:
+        return args.root.resolve()
+    found = running.find(Path.cwd())
+    if found is None:
+        raise SystemExit("No running Praxis2 instance was found. Start one with `praxis2 serve` or pass --root.")
+    return Path(found["root"])
+
+
+def bind_server(requested, *, inspect_root, track_root_tasks):
+    ports = range(8787, 65536) if requested == 0 else (requested,)
+    last = None
+    for port in ports:
+        try:
+            return Server(("127.0.0.1", port), inspect_root=inspect_root, track_root_tasks=track_root_tasks)
+        except OSError as exc:
+            last = exc
+    raise SystemExit(f"Cannot listen on 127.0.0.1:{requested} ({last}).")
 
 
 def client(port, route, params=None, body=None, *, timeout=10):
@@ -124,10 +157,11 @@ def observe_portfolio(port, root, state_file):
     while True:
         event = watch_project(port, cursor=snapshot["cursor"], follow_root=root)
         previous, current = snapshot["projects"], event["projects"]
-        changes = {name: {"scheduled": False} for name in sorted(previous.keys() - current.keys())}
+        changes: dict[str, dict[str, Any]] = {
+            name: {"scheduled": False} for name in sorted(previous.keys() - current.keys())}
         for name, state in current.items():
             before = previous.get(name)
-            delta = {"scheduled": True} if before is None else {}
+            delta: dict[str, Any] = {"scheduled": True} if before is None else {}
             before = before or {}
             fields = ("resumed_at_row", "own_delivery_row", "route", "waiting_since_row", "available_at",
                       "paused", "retired", "goal_task_id")
@@ -157,22 +191,23 @@ def main():
     bundled_tools = Path(sys.executable).parent / "tools"
     if (bundled_tools / "rg.exe").is_file():
         os.environ["PATH"] = str(bundled_tools) + os.pathsep + os.environ.get("PATH", "")
-    if hasattr(sys.stdout, "reconfigure"):
-        sys.stdout.reconfigure(encoding="utf-8")
-        sys.stderr.reconfigure(encoding="utf-8")
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is not None:
+            reconfigure(encoding="utf-8")
     parser = argparse.ArgumentParser(prog="praxis2")
-    parser.add_argument("--port", type=int, default=setting("PORT", 8787, int),
-                        help="Local HTTP port. Use 0 with serve to let the OS choose a free port for isolation.")
+    parser.add_argument("--port", type=int, default=setting("PORT", 0, int),
+                        help="Local HTTP port. 0 scans from 8787 for the first free port; a nonzero port must be free.")
     parser.add_argument("--version", action="version", version=release_version())
     sub = parser.add_subparsers(dest="command", required=True)
     serve = sub.add_parser("serve")
-    serve.add_argument("--provider", choices=PROVIDERS,
+    serve.add_argument("--provider", choices=("chatgpt", "volcengine", "compatible", "deepseek"),
                        default=None,
-                       help="Select a model service for this run.")
+                       help="Debug override: use one provider instead of the Settings entries.")
     serve.add_argument("--reasoning-effort", help="Send this effort if the selected protocol supports it.")
     serve.add_argument("--pi-auth-entry", action="append", help="Select a Coding Plan account by its Pi auth.json entry name.")
     serve.add_argument("--root", type=Path, default=Path.cwd())
-    serve.add_argument("--open", action="store_true", help="Open the workbench in your browser.")
+    serve.add_argument("--noopen", action="store_true", help="Do not open the workbench in your browser.")
     serve.add_argument("--project", action="append", default=[],
                        help="Schedule only this workspace project and its children. Repeat to select multiple projects.")
     serve.add_argument("--resume-project-scope", action="store_true",
@@ -184,7 +219,10 @@ def main():
     input_mode.add_argument("--inspect", action="store_true", help="Treat root inputs as read-only turns.")
     input_mode.add_argument("--turns", action="store_true", help="Accept root turns with tools and without new assignments.")
     serve.add_argument("--hold", action="store_true", help="Serve the workspace without starting model requests.")
-    serve.add_argument("--reserve-cny", type=positive_cny, help="Hold DeepSeek requests at or below this account balance.")
+    serve.add_argument("--reserve-cny", type=positive_cny,
+                       help="Default balance floor for entries that do not set their own.")
+    serve.add_argument("--reserve-percent", type=int, choices=range(101), metavar="0-100",
+                       help="Default quota reserve for entries that do not set their own.")
     serve.add_argument("--paid-hour-cny", type=positive_cny,
                        help="Defer new metered requests when known workspace cost reaches this CNY amount in one hour.")
     serve.add_argument("--verbose", action="store_true")
@@ -216,15 +254,15 @@ def main():
     selection.add_argument("--pin", help="Use this configured route for the project.")
     selection.add_argument("--auto", action="store_true", help="Resume automatic routing for the project.")
     stop = sub.add_parser("stop", help="Close the matching local instance at an idle turn boundary.")
-    stop.add_argument("--root", type=Path, required=True)
+    stop.add_argument("--root", type=Path)
     stop.add_argument("--drain-seconds", type=int, choices=range(301), metavar="0–300", default=0,
                       help="Wait this long for current turns without starting new ones.")
     reload_instructions = sub.add_parser("reload-instructions", help="Reload instruction files on a live instance.")
-    reload_instructions.add_argument("--root", type=Path, required=True)
+    reload_instructions.add_argument("--root", type=Path)
     reload_instructions.add_argument("--drain-seconds", type=int, choices=range(301), metavar="0–300", default=0,
                                      help="Wait this long for current turns before reloading.")
     projects = sub.add_parser("set-projects", help="Replace a running instance's scheduling scope without restarting.")
-    projects.add_argument("--root", type=Path, required=True)
+    projects.add_argument("--root", type=Path)
     projects.add_argument("--project", action="append", required=True, help="Repeat for every project in the new scope.")
     projects.add_argument("--drain-seconds", type=int, choices=range(301), metavar="0–300", default=0,
                           help="Wait this long for current turns before changing the scope.")
@@ -255,7 +293,7 @@ def main():
         if name == "tail":
             item.add_argument("--limit", type=int, default=30)
             item.add_argument("--json", action="store_true")
-    args = parser.parse_args(sys.argv[1:] or ["serve", "--open"])
+    args = parser.parse_args(sys.argv[1:] or ["serve"])
     if args.command == "chatgpt-login":
         from .chatgpt_auth import ChatGPTAuthError, login
 
@@ -276,78 +314,78 @@ def main():
         if args.entry_skill_root and not args.entry_skill:
             parser.error("--entry-skill-root requires --entry-skill NAME")
         try:
-            from .settings import build_route, load_settings
+            from .settings import build_routes, load_settings
 
-            saved_route = None
-            saved_settings = {}
-            if args.provider is None and not setting("MODEL_PROVIDER", ""):
-                saved_settings = load_settings()
-                saved_route = build_route(saved_settings)
-            args.provider = args.provider or setting("MODEL_PROVIDER", "auto")
-            if saved_route is not None and not args.pi_auth_entry and not args.reasoning_effort:
-                routes = (saved_route,)
-                args.provider = "saved"
+            provider = args.provider or setting("MODEL_PROVIDER", "") or None
+            if provider:
+                routes = provider_routes(provider, pi_auth_entries=args.pi_auth_entry or (),
+                                         effort=args.reasoning_effort)
+                model = routes[0].model
+                quota_status = None
             else:
-                routes = provider_routes(args.provider, pi_auth_entries=args.pi_auth_entry or (),
-                                         effort=args.reasoning_effort, policy=saved_settings)
-            model = routes[0].model
-            quota_status = None
-            if args.provider in {"auto", "chatgpt"}:
+                policy = {key: value for key, value in
+                          (("reserve_cny", args.reserve_cny), ("reserve_percent", args.reserve_percent))
+                          if value is not None}
+                routes = build_routes(load_settings(), effort=args.reasoning_effort,
+                                      pi_auth_entries=args.pi_auth_entry or (), policy=policy)
+                if not routes:
+                    print("No provider entry is enabled. Open Settings to add one.", flush=True)
                 root = args.root.resolve()
-                default_state = Path.home() / ".local" / "state" / "praxis2" / "routing.json"
-                if args.port == 0 and args.hold:
-                    default_state = root / ".praxis2" / "routing-preview.json"
+                default_state = root / ".praxis2" / "routing.json"
                 routing_file = Path(setting("ROUTING_STATE", str(default_state))).expanduser()
                 workspace_id = sha256(os.fsencode(root)).hexdigest()
-                quota_file = setting("QUOTA_FILE", str(routing_file.with_name("quota.json")))
-                routing = RoutedModel(Router(routing_file, routes), workspace_id,
-                                      Path(quota_file).expanduser() if quota_file else None)
-                if args.provider == "auto":
-                    model = routing
-                else:
-                    quota_status = routing.status
+                model = RoutedModel(Router(routing_file, routes), workspace_id)
+                quota_status = model.status
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
         logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                             format="%(asctime)s %(levelname)s %(name)s %(message)s")
-        if args.open and args.port:
-            try:
-                existing = client(args.port, "status", timeout=1)
-            except (InstanceUnavailable, HTTPResponseError, ValueError):
-                pass
-            else:
-                if (isinstance(existing, dict) and isinstance(existing.get("workspace"), str)
-                        and Path(existing["workspace"]).resolve() == args.root.resolve()):
-                    webbrowser.open(f"http://127.0.0.1:{args.port}/")
-                    return
-        try:
-            server = Server(("127.0.0.1", args.port), inspect_root=args.inspect, track_root_tasks=not args.turns)
-        except OSError as exc:
-            raise SystemExit(f"Cannot listen on 127.0.0.1:{args.port} ({exc}). Choose a free --port or use --port 0.") from None
+        blocked = running.conflicts(args.root.resolve())
+        if blocked:
+            root = args.root.resolve()
+            ancestor = next((item for item in blocked
+                             if running.relation(root, item) in {"same", "covered"}), None)
+            if ancestor is not None:
+                print(f"Praxis2 is already running: http://127.0.0.1:{ancestor['port']}/", flush=True)
+                if not args.noopen:
+                    webbrowser.open(f"http://127.0.0.1:{ancestor['port']}/")
+                return
+            for item in blocked:
+                if running.relation(root, item) == "covers":
+                    print(f"Taking over {item['root']} (pid {item['pid']}).", flush=True)
+                    running.stop(item)
+            blocked = running.conflicts(root)
+            if blocked:
+                other = blocked[0]
+                raise SystemExit(f"Praxis2 already has a Harness for {other['root']} "
+                                 f"(pid {other['pid']}, port {other['port']}).")
+        server = bind_server(args.port, inspect_root=args.inspect, track_root_tasks=not args.turns)
+        engine = None
         with server:
             try:
-                engine = Harness(args.root, model=model, entry_skill=args.entry_skill,
-                                 entry_skill_root=args.entry_skill_root, hold=args.hold,
-                                 reserve_cny=args.reserve_cny, paid_hour_cny=args.paid_hour_cny, projects=args.project,
-                                 resume_project_scope=args.resume_project_scope, quota_status=quota_status)
-            except ToolError as exc:
-                raise SystemExit(str(exc)) from None
-            try:
+                try:
+                    engine = Harness(args.root, model=model, entry_skill=args.entry_skill,
+                                     entry_skill_root=args.entry_skill_root, hold=args.hold,
+                                     paid_hour_cny=args.paid_hour_cny,
+                                     projects=args.project,
+                                     resume_project_scope=args.resume_project_scope,
+                                     quota_status=quota_status, port=server.server_port)
+                except ToolError as exc:
+                    raise SystemExit(str(exc)) from None
                 server.attach_engine(engine)
-                entry = engine.entry_skill_info or {}
+                entry: dict[str, Any] = engine.entry_skill_info or {}
                 if shadowed := entry.get("shadowed"):
                     paths = ", ".join(repr(item["path"]) for item in shadowed)
                     print(f"Entry skill source conflict for {entry['name']}: using {entry['path']!r}; "
                           f"shadowed (different bytes): {paths}", flush=True)
                 print(f"Praxis2: http://127.0.0.1:{server.server_port}/ · {engine.root}", flush=True)
-                try:
-                    if args.open:
-                        webbrowser.open(f"http://127.0.0.1:{server.server_port}/")
+                if not args.noopen:
+                    webbrowser.open(f"http://127.0.0.1:{server.server_port}/")
+                with suppress(KeyboardInterrupt):
                     server.serve_forever()
-                except KeyboardInterrupt:
-                    pass
             finally:
-                engine.close()
+                if engine is not None:
+                    engine.close()
         return
     if args.command in {"send", "recover"}:
         if args.file and args.text is not None:
@@ -363,40 +401,43 @@ def main():
             body["inspect"] = True
         if is_send and args.supersede:
             body["supersedes"] = args.supersede
-        reply = client(args.port, "input" if is_send else "recover",
-                       body=body)
+        start = Path(args.path).expanduser()
+        reply = client(local_port(args, start if start.is_absolute() else Path.cwd() / start),
+                       "input" if is_send else "recover", body=body)
     elif args.command == "routes":
         if args.pin is not None or args.auto:
-            reply = client(args.port, "routes", body={"path": args.path, "route": args.pin})
+            reply = client(local_port(args), "routes", body={"path": args.path, "route": args.pin})
         else:
-            reply = client(args.port, "routes", params={"path": args.path})
+            reply = client(local_port(args), "routes", params={"path": args.path})
     elif args.command in {"stop", "reload-instructions", "set-projects"}:
-        body = {"root": str(args.root.resolve()), "drain_seconds": args.drain_seconds}
+        root = local_root(args)
+        body = {"root": str(root), "drain_seconds": args.drain_seconds}
         if args.command == "set-projects":
             body["projects"] = args.project
-        reply = client(args.port, args.command, body=body, timeout=args.drain_seconds + 10)
+        reply = client(local_port(args, root), args.command, body=body, timeout=args.drain_seconds + 10)
     elif args.command == "watch":
         if args.state_file is not None:
             if args.follow_restarts is None or args.path is not None or args.cursor is not None:
                 parser.error("--state-file requires --follow-restarts and observes the whole portfolio.")
-            observe_portfolio(args.port, args.follow_restarts, args.state_file)
+            observe_portfolio(local_port(args, args.follow_restarts), args.follow_restarts, args.state_file)
             return
-        reply = watch_project(args.port, path=args.path, cursor=args.cursor, follow_root=args.follow_restarts)
+        reply = watch_project(local_port(args, args.follow_restarts), path=args.path, cursor=args.cursor,
+                              follow_root=args.follow_restarts)
     elif args.command == "wait":
         try:
             seconds = bounded_wait_seconds(args.seconds)
         except ValueError as exc:
             parser.error(str(exc))
-        params = {"seconds": seconds}
+        params: dict[str, Any] = {"seconds": seconds}
         if args.path is not None:
             params["path"] = args.path
         if args.details and args.path is not None:
             parser.error("wait --details cannot be combined with --path")
         if not args.details:
             params["view"] = "summary"
-        reply = client(args.port, "wait", params, timeout=seconds + 5)
+        reply = client(local_port(args), "wait", params, timeout=seconds + 5)
     elif args.command == "tail":
-        reply = client(args.port, "trajectory", {"path": args.path, "limit": args.limit})
+        reply = client(local_port(args), "trajectory", {"path": args.path, "limit": args.limit})
         if not args.json:
             for entry in reply["rows"]:
                 content = Harness.display_text(entry)
@@ -414,9 +455,9 @@ def main():
         for bound in ("since", "until"):
             if (value := getattr(args, bound)) is not None:
                 params[bound] = value
-        reply = client(args.port, "stats", params)
+        reply = client(local_port(args), "stats", params)
     else:
-        reply = client(args.port, args.command, {"path": args.path} if hasattr(args, "path") else None)
+        reply = client(local_port(args), args.command, {"path": args.path} if hasattr(args, "path") else None)
     print(json.dumps(reply, ensure_ascii=False, indent=2))
 
 

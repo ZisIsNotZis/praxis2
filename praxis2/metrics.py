@@ -8,6 +8,7 @@ from datetime import datetime
 from functools import lru_cache
 from heapq import merge
 from operator import attrgetter
+from typing import Any
 
 from .billing import TOKEN_PARTS, token_cost
 from .trajectory import TURN_BOUNDARIES
@@ -73,7 +74,8 @@ class RouteFailures:
                     totals[key] += value
 
     def view(self):
-        failures = {route: dict(totals) for route, totals in self.totals.items()}
+        failures: dict[str, dict[str, Any]] = {
+            route: dict(totals) for route, totals in self.totals.items()}
         for route, reasons in self.reasons.items():
             failures[route]["reasons"] = dict(reasons)
         for route, durations in self.reason_durations.items():
@@ -92,9 +94,9 @@ class RequestStats:
 
     def __init__(self):
         self.latest = None
-        self.counts = Counter()
-        self.sums = Counter()
-        self.failed_model_usage = Counter()
+        self.counts: Counter[str] = Counter()
+        self.sums: Counter[Any] = Counter()
+        self.failed_model_usage: Counter[str] = Counter()
         self.failed_routes = RouteFailures()
 
     def record(self, usage, *, failed=False, attempts=()):
@@ -137,7 +139,7 @@ class RequestStats:
                     self.sums[key, band] += usage[key][band]
 
     def view(self):
-        result = {key: self.sums.get(key) for key in self.FIELDS}
+        result: dict[str, Any] = {key: self.sums.get(key) for key in self.FIELDS}
         result.update(self.counts)
         result.update(requests=self.counts["requests"], latest=self.latest,
                       failed_model_usage=dict(self.failed_model_usage))

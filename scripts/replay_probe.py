@@ -4,14 +4,13 @@ Run from the repository: python -m scripts.replay_probe
 """
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
-from collections import Counter
 import json
 import re
 import time
+from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 
 from praxis2.model import Model, ModelError
-
 
 STEP_VALUES = (31, 7, 19, 2, 17, 41, 3, 11, 23, 29, 5, 37)
 FUNCTIONS = [{
@@ -47,7 +46,10 @@ def messages_at(history, keep, strip):
 def outcome(message):
     calls = message.get("tool_calls") or []
     if calls:
-        return [json.loads(item["function"]["arguments"]) for item in calls]
+        try:
+            return [json.loads(item["function"]["arguments"]) for item in calls]
+        except (KeyError, TypeError, ValueError) as exc:
+            raise ValueError("Invalid tool-call arguments in probe reply.") from exc
     return (message.get("content") or "").strip()
 
 
@@ -64,6 +66,8 @@ def append_stage(history, answer, read_count):
 
 def paired(keep, strip):
     history = [{"role": "user", "content": START}]
+    records = {}
+    records = {}
     for read_count in range(len(STEP_VALUES) + 1):
         if read_count in {4, 8, 12}:
             pair = messages_at(history, keep, strip)
@@ -86,6 +90,7 @@ def independent(model):
     retries = 0
     result = {"reasoning_replay": model.mode}
     for index in range(len(STEP_VALUES) + 1):
+        answer, usage = None, {}
         for attempt in range(3):
             try:
                 answer, usage = model.complete(history, FUNCTIONS)
@@ -96,7 +101,7 @@ def independent(model):
                     break
                 retries += 1
                 time.sleep(1 + attempt)
-        if "error" in result:
+        if "error" in result or answer is None:
             break
         turns.append(usage)
         if index == len(STEP_VALUES):

@@ -2,18 +2,17 @@
 
 import json
 import os
-from pathlib import Path
 import shutil
 import signal
 import subprocess
 import sys
 from contextlib import ExitStack, contextmanager, suppress
+from pathlib import Path
 from tempfile import NamedTemporaryFile
 from time import monotonic, sleep
 from uuid import uuid4
 
-
-STOP_TREE = getattr(signal, "SIGUSR1", None)
+STOP_TREE = getattr(signal, "SIGUSR1", signal.SIGTERM)
 PR_SET_CHILD_SUBREAPER = 36
 MAX_HARD_TIMEOUT_S = 2**31 - 1
 COMMAND_POOL = "praxis2-commands"
@@ -217,7 +216,10 @@ def reap_descendants(children):
 def wait_for_worker(worker):
     while True:
         # Leave the worker waitable until stop requests can no longer signal its PID.
-        pid = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOWAIT).si_pid
+        status = os.waitid(os.P_ALL, 0, os.WEXITED | os.WNOWAIT)
+        if status is None or status.si_pid is None:
+            raise ChildProcessError("No waitable child process.")
+        pid = status.si_pid
         if pid == worker.pid:
             signal.signal(STOP_TREE, signal.SIG_IGN)
             return worker.wait()
@@ -301,8 +303,8 @@ def supervise(startup_fd, receipt, token, hard_timeout_s, scratch, argv):
                     print(f"Praxis2 retained the command's temporary directory: {error}", file=sys.stderr)
         if task_limit_reached(group):
             result["task_limit_reached"] = limit
-    target = NamedTemporaryFile(mode="w", encoding="utf-8", dir=Path(receipt).parent,
-                                prefix=".process-exit-", delete=False)
+    target = NamedTemporaryFile(  # noqa: SIM115
+        mode="w", encoding="utf-8", dir=Path(receipt).parent, prefix=".process-exit-", delete=False)
     try:
         with target:
             json.dump(result, target)
@@ -315,4 +317,5 @@ def supervise(startup_fd, receipt, token, hard_timeout_s, scratch, argv):
 
 
 if __name__ == "__main__":
-    sys.exit(supervise(*sys.argv[1:4], int(sys.argv[4]), sys.argv[5], sys.argv[6:]))
+    sys.exit(supervise(  # type: ignore[call-arg]
+        sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4]), sys.argv[5], sys.argv[6:]))

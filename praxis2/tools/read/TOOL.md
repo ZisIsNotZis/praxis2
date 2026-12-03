@@ -1,0 +1,11 @@
+Read UTF-8 or BOM-marked UTF-16 text in zero-based Python line slices, or open a small image.
+        Pass ranges as an array of objects, for example ranges=[{"start":-1,"end":null}] for the last line.
+        Start is inclusive, end is exclusive, and null or omitted bounds are open.
+        A read with no ranges or limit previews the first 80 lines by default. Use limit=0 to read
+        without a line limit, subject to the output size cap. Displayed line numbers are one-based.
+        Batch independent reads. Reuse evidence when its inputs have not changed.
+        Set fingerprint=true to return only byte size and SHA-256 when comparing file versions.
+        Fingerprinting works on text and binary files and does not take ranges. Image reads include SHA-256.
+        For a closer look, use image_region=[x, y, width, height] from the top-left, with optional zoom
+        as a fifth integer (1–8). It attaches a PNG crop of the first frame and identifies the source.
+        Files may be anywhere on the filesystem. Internal `.praxis2` and `.git` records remain protected.

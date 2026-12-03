@@ -1,18 +1,34 @@
-"""Build the enabled model routes without contacting providers."""
+"""Build model routes from provider entries without contacting providers.
 
+One entry is one row in the Settings list. Its position decides priority; its
+credential decides which account shares quota, cooldown and spending limits.
+"""
+
+import hashlib
 import json
+import re
 from math import isfinite
 from pathlib import Path
-import re
+from typing import Any
 from urllib.parse import urlsplit
 
 from .chatgpt_auth import ChatGPTAuth
-from .model import DIRECT_HTTP, DEFAULT_REASONING_EFFORT, VOLCENGINE_CODING_URL, CredentialsUnavailable, Model, setting
+from .model import (
+    DEFAULT_REASONING_EFFORT,
+    VOLCENGINE_CODING_URL,
+    CredentialsUnavailable,
+    Model,
+    setting,
+)
 from .responses import ResponsesModel
 from .routing import Route
 
-PROVIDERS = ("auto", "chatgpt", "volcengine", "compatible", "deepseek")
+ENTRY_TYPES = ("chatgpt", "volcengine", "deepseek", "custom")
+DEEPSEEK_URL = "https://api.deepseek.com"
+DEEPSEEK_MODEL = "deepseek-flash"
+VOLCENGINE_MODEL = "deepseek-v4.1-flash-economy"
 VOLCENGINE_ENTRY = re.compile(r"volcengine([0-9]*)")
+FINGERPRINT_LENGTH = 8
 
 
 def pi_auth_path():
@@ -21,9 +37,12 @@ def pi_auth_path():
 
 
 def pi_entries(path):
-    entries = json.loads(path.read_text(encoding="utf-8-sig"))
+    try:
+        entries = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError) as exc:
+        raise ValueError(f"Could not read {path}: {exc}") from exc
     if not isinstance(entries, dict):
-        raise ValueError("Pi auth.json must contain an object.")
+        raise TypeError("Pi auth.json must contain an object.")
     return entries
 
 
@@ -57,34 +76,59 @@ def discover_coding_plan_entries(path):
     return tuple(account[-1] for account in sorted(accounts))
 
 
-def enabled(name, default=""):
-    value = setting(name, default).strip().lower()
-    if value in {"", "0", "no", "false"}:
-        return False
-    if value in {"1", "yes", "true"}:
-        return True
-    raise ValueError(f"PRAXIS2_{name} must be true or false.")
+def fingerprint(value):
+    """Return a stable account fingerprint that never reveals the credential."""
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()[:FINGERPRINT_LENGTH]
 
 
-def chatgpt_route(effort, *, automatic, reserve=None):
-    model = ResponsesModel(ChatGPTAuth(), effort=effort)
-    model.provider = "chatgpt"
-    if reserve is None:
-        reserve = setting("CHATGPT_RESERVE_PERCENT", 15, int) if automatic else 0
-    if not 0 <= reserve <= 100:
-        raise ValueError("PRAXIS2_CHATGPT_RESERVE_PERCENT must be between 0 and 100.")
-    return Route("ChatGPT", model, reserve=reserve, automatic=automatic,
-                 quota_window_names=("weekly",),
-                 require_quota=automatic and (enabled("AUTO_REQUIRE_QUOTA") or enabled("CHATGPT_REQUIRE_QUOTA")))
+def account_key(entry):
+    """Identify the account behind one entry.
+
+    Two entries with the same credential are one account and share quota,
+    cooldown, balance and the daily ledger.
+    """
+    kind = entry["type"]
+    if kind == "chatgpt":
+        return f"chatgpt:{entry['id']}"
+    if kind == "volcengine":
+        source = entry.get("pi_entry") or entry.get("token") or entry.get("base_url", "")
+        return f"volcengine:{fingerprint(source)}"
+    if kind == "deepseek":
+        return f"deepseek:{fingerprint(entry.get('token') or entry.get('base_url', ''))}"
+    return f"custom:{fingerprint(entry.get('token') or entry.get('base_url', ''))}"
 
 
-def coding_plan_route(path, entry, number, effort, *, automatic):
-    timeout = setting("VOLCENGINE_MODEL_TIMEOUT_S", "")
-    timeout = float(timeout) if timeout else None
-    if timeout is not None and (not isfinite(timeout) or timeout <= 0):
-        raise ValueError("PRAXIS2_VOLCENGINE_MODEL_TIMEOUT_S must be positive and finite.")
+def limits(entry):
+    return {"reserve": entry.get("reserve_percent", 0),
+            "reserve_cny": entry.get("reserve_cny", 0),
+            "daily_cny": entry.get("daily_cny", 0),
+            "daily_calls": entry.get("daily_calls", 0),
+            "daily_tokens": entry.get("daily_tokens", 0)}
+
+
+DEFAULT_CHATGPT_ID = "main"
+
+
+def chatgpt_auth_path(entry_id):
+    """Map an entry to its sign-in file; the first entry keeps the default path."""
+    if not entry_id or entry_id == DEFAULT_CHATGPT_ID:
+        return ChatGPTAuth().path
+    return ChatGPTAuth().path.with_name(f"chatgpt-{entry_id}.json")
+
+
+def chatgpt_route(effort, *, priority=0, label="ChatGPT", reserve=15, entry_id=None, account=None,
+                  model=None):
+    auth = ChatGPTAuth(chatgpt_auth_path(entry_id)) if entry_id else ChatGPTAuth()
+    reply = ResponsesModel(auth, effort=effort, model=model or None)
+    reply.provider = "chatgpt"
+    return Route(label, reply, priority=priority, account=account or f"chatgpt:{entry_id or 'default'}",
+                 reserve=reserve, quota_window_names=("weekly",))
+
+
+def coding_plan_route(path, entry, effort, *, priority=0, label=None, reserve=0, account=None,
+                      timeout=None, limits_=None):
     model = Model(
-        base_url=VOLCENGINE_CODING_URL, model="deepseek-v4.1-flash-economy",
+        base_url=VOLCENGINE_CODING_URL, model=VOLCENGINE_MODEL,
         effort=effort if effort is not None else setting("VOLCENGINE_REASONING_EFFORT", DEFAULT_REASONING_EFFORT),
         deepseek_compatible=False, reasoning_replay="strip",
         credential_supplier=lambda: coding_plan_key(path, entry),
@@ -92,9 +136,29 @@ def coding_plan_route(path, entry, number, effort, *, automatic):
         window=setting("CONTEXT_WINDOW_TOKENS", 1_000_000, int),
     )
     model.provider = "volcengine"
-    return Route(f"Volcengine ({entry})", model, priority=number, account=entry, automatic=automatic, tier=1,
-                 quota_window_names=("5-hour", "weekly", "monthly"),
-                 require_quota=automatic and enabled("AUTO_REQUIRE_QUOTA"))
+    fields = dict(limits_ or {})
+    fields["reserve"] = fields.get("reserve", reserve)
+    return Route(label or f"Volcengine ({entry})", model, priority=priority,
+                 account=account or f"volcengine:{entry}",
+                 quota_window_names=("5-hour", "weekly", "monthly"), **fields)
+
+
+class CompatibleResponses(ResponsesModel):
+    chatgpt = False
+    provider = "compatible"
+    protocol = "responses"
+    public_api = True
+
+    def __init__(self, base_url, model, effort, token):
+        super().__init__(None, effort=effort or "")
+        self.endpoint = base_url.rstrip("/") + "/responses"
+        self.model = model
+        self.replay = "strip"
+        self.opener = None
+        self.token = token
+
+    def session(self):
+        return self.token, None
 
 
 def compatible_model(url, model_id, effort, **options):
@@ -103,57 +167,93 @@ def compatible_model(url, model_id, effort, **options):
     return model
 
 
-def local_route(effort, priority):
-    url = setting("LOCAL_BASE_URL", "").strip()
-    model_id = setting("LOCAL_MODEL_ID", "").strip()
-    try:
-        address = urlsplit(url)
-        port = address.port
-    except ValueError:
-        address, port = None, None
-    if (not model_id or address is None or address.scheme not in {"http", "https"}
-            or address.hostname not in {"localhost", "127.0.0.1", "::1"}
-            or address.username is not None or address.password is not None or address.query or address.fragment
-            or port == 0):
-        raise ValueError("PRAXIS2_AUTO_LOCAL requires a loopback PRAXIS2_LOCAL_BASE_URL and PRAXIS2_LOCAL_MODEL_ID.")
-    model = compatible_model(url, model_id, effort, allow_unauthenticated=True, opener=DIRECT_HTTP,
-                             credential_supplier=lambda: setting("LOCAL_API_KEY", ""))
-    return Route("Local", model, priority=priority, tier=2)
+def route_for_entry(entry, priority, *, effort=None, pi_auth_entries=(), policy=None):
+    """Turn one validated entry into a route at its list position."""
+    kind = entry["type"]
+    policy = policy or {}
+    entry_effort = entry.get("effort") or effort or None
+    shared = limits(entry)
+    if policy.get("reserve_cny") and not entry.get("reserve_cny"):
+        shared["reserve_cny"] = policy["reserve_cny"]
+    metered = kind in {"chatgpt", "volcengine"}
+    if metered and policy.get("reserve_percent") and not entry.get("reserve_percent"):
+        shared["reserve"] = policy["reserve_percent"]
+    account = account_key(entry)
+    label = entry["label"]
+    if kind == "chatgpt":
+        shared["reserve"] = entry.get("reserve_percent", policy.get("reserve_percent") or 15)
+        return chatgpt_route(entry_effort, priority=priority, label=label, reserve=shared.pop("reserve"),
+                             entry_id=entry["id"], account=account, model=entry.get("model") or None)
+    if kind == "volcengine":
+        pi_entry = entry.get("pi_entry")
+        if pi_entry and (not pi_auth_entries or pi_entry in pi_auth_entries):
+            route = coding_plan_route(pi_auth_path(), pi_entry, entry_effort, priority=priority, label=label,
+                                      account=account, limits_=shared,
+                                      timeout=_volcengine_timeout())
+            return route
+        model = Model(
+            base_url=entry.get("base_url") or VOLCENGINE_CODING_URL,
+            model=entry.get("model") or VOLCENGINE_MODEL,
+            effort=entry_effort, deepseek_compatible=False, reasoning_replay="strip",
+            credential_supplier=lambda: entry.get("token", ""), timeout=_volcengine_timeout(),
+            window=setting("CONTEXT_WINDOW_TOKENS", 1_000_000, int),
+        )
+        model.provider = "volcengine"
+        return Route(label, model, priority=priority, account=account,
+                     quota_window_names=("5-hour", "weekly", "monthly"), **shared)
+    if kind == "deepseek":
+        token = entry.get("token", "")
+        model = Model(base_url=entry.get("base_url") or DEEPSEEK_URL,
+                      model=entry.get("model") or DEEPSEEK_MODEL, effort=entry_effort,
+                      credential_supplier=(lambda: token) if token else None, reasoning_replay="keep",
+                      off_peak_only=bool(entry.get("off_peak_only", True)))
+        model.provider = "deepseek"
+        return Route(label, model, priority=priority, account=account,
+                     off_peak_only=model.off_peak_only, **shared)
+    token = entry.get("token", "")
+    url = (entry.get("base_url") or "").rstrip("/")
+    off_peak = bool(entry.get("off_peak_only", False))
+    if entry.get("protocol") == "responses":
+        model: Any = CompatibleResponses(url, entry.get("model", ""), entry_effort, token)
+    else:
+        loopback = (urlsplit(url).hostname or "") in {"localhost", "127.0.0.1", "::1"}
+        model = compatible_model(url, entry.get("model", ""), entry_effort,
+                                 credential_supplier=(lambda: token) if token else None,
+                                 allow_unauthenticated=loopback or not token,
+                                 off_peak_only=off_peak)
+    return Route(label, model, priority=priority, account=account,
+                 off_peak_only=getattr(model, "off_peak_only", False), **shared)
 
 
-def provider_routes(provider="auto", *, pi_auth_entries=(), effort=None, policy=None):
-    if provider not in PROVIDERS:
-        raise ValueError("Unknown model provider.")
-    if pi_auth_entries and provider not in {"auto", "volcengine"}:
-        raise ValueError("Pi auth entries require auto or volcengine provider mode.")
-    if len(set(pi_auth_entries)) != len(pi_auth_entries):
-        raise ValueError("Select each Coding Plan account only once.")
+def _volcengine_timeout():
+    timeout = setting("VOLCENGINE_MODEL_TIMEOUT_S", "")
+    timeout = float(timeout) if timeout else None
+    if timeout is not None and (not isfinite(timeout) or timeout <= 0):
+        raise ValueError("PRAXIS2_VOLCENGINE_MODEL_TIMEOUT_S must be positive and finite.")
+    return timeout
+
+
+def entry_routes(entries, *, effort=None, pi_auth_entries=(), policy=None):
+    """Build enabled routes in list order."""
+    return tuple(route_for_entry(entry, priority, effort=effort, pi_auth_entries=pi_auth_entries, policy=policy)
+                 for priority, entry in enumerate(entry for entry in entries if entry.get("enabled", True)))
+
+
+def provider_routes(provider, *, pi_auth_entries=(), effort=None, policy=None):
+    """Build the single-route debugging override selected on the command line."""
     if provider == "chatgpt":
-        return (chatgpt_route(effort, automatic=False),)
+        return (chatgpt_route(effort, reserve=0),)
     if provider == "deepseek":
         model = Model(effort=effort, off_peak_only=True)
-        return (Route("DeepSeek", model, automatic=False, off_peak_only=model.off_peak_only),)
+        return (Route("DeepSeek", model, off_peak_only=model.off_peak_only),)
     if provider == "compatible":
         url, model_id = setting("MODEL_BASE_URL", ""), setting("MODEL_ID", "")
         if not url or not model_id:
             raise ValueError("Compatible mode requires PRAXIS2_MODEL_BASE_URL and PRAXIS2_MODEL_ID.")
         model = compatible_model(url, model_id, effort, off_peak_only=True)
-        return (Route("Compatible", model, automatic=False, off_peak_only=model.off_peak_only),)
-
-    path = pi_auth_path()
+        return (Route("Compatible", model, off_peak_only=model.off_peak_only),)
     if provider == "volcengine":
         if len(pi_auth_entries) != 1:
             raise ValueError("Volcengine mode requires one Pi auth entry.")
-        return (coding_plan_route(path, pi_auth_entries[0], 1, effort, automatic=False),)
-
-    policy = policy or {}
-    routes = [chatgpt_route(effort, automatic=True, reserve=policy.get("reserve"))]
-    entries = pi_auth_entries or discover_coding_plan_entries(path)
-    routes.extend(coding_plan_route(path, entry, number, effort, automatic=True)
-                  for number, entry in enumerate(entries, start=1))
-    if enabled("AUTO_LOCAL"):
-        routes.append(local_route(effort, len(routes)))
-    if policy.get("allow_paid", enabled("AUTO_DEEPSEEK")):
-        model = Model(base_url="https://api.deepseek.com", effort=effort, off_peak_only=True)
-        routes.append(Route("DeepSeek", model, priority=len(routes), tier=3, off_peak_only=model.off_peak_only))
-    return tuple(routes)
+        return (coding_plan_route(pi_auth_path(), pi_auth_entries[0], effort),)
+    raise ValueError("Unknown model provider.")

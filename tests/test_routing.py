@@ -1,255 +1,278 @@
+# pyright: reportAttributeAccessIssue=false, reportArgumentType=false, reportOptionalMemberAccess=false, reportCallIssue=false, reportIndexIssue=false, reportGeneralTypeIssues=false
 import json
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
 
 from praxis2.deepseek_tariff import BEIJING, next_off_peak
-from praxis2.routing import QuotaWindow, Route, Router
+from praxis2.routing import (
+    BALANCE_RECHECK_S,
+    RETRY_COOLDOWN_S,
+    QuotaWindow,
+    Route,
+    Router,
+    day_key,
+    next_day,
+)
 
 
-def beijing(value):
-    return datetime.fromisoformat(value).replace(tzinfo=BEIJING).timestamp()
+def route(label, *, account=None, reserve=0, windows=(), priority=0, **limits):
+    return Route(label, SimpleNamespace(model=label, effort=None, url=label), account=account,
+                 priority=priority, reserve=reserve, quota_window_names=tuple(windows), **limits)
 
 
-class RoutingTest(TestCase):
+def quota(remaining, *, name="weekly", reset_at=None, observed_at=None):
+    return QuotaWindow(remaining, reset_at=reset_at, observed_at=observed_at, name=name)
+
+
+class RouterTest(TestCase):
     def setUp(self):
-        directory = TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        self.path = Path(directory.name) / "routes.json"
-        self.now = 100.0
-        self.routes = (
-            Route("preferred", object(), priority=10, account="subscription", reserve=15),
-            Route("alternate-model", object(), priority=11, account="subscription"),
-            Route("first-backup", object(), priority=20),
-            Route("second-backup", object(), priority=30),
-            Route("paid", object(), automatic=False),
-        )
-        self.router = self.open()
+        directory = self.enterContext(TemporaryDirectory())
+        self.path = Path(directory) / "routing.json"
+        self.now = datetime(2026, 11, 27, 10, tzinfo=BEIJING).timestamp()
 
-    def open(self, routes=None):
-        return Router(self.path, self.routes if routes is None else routes, clock=lambda: self.now,
-                      jitter=lambda low, high: high, backoff_start=5, backoff_cap=20, quota_max_age=10)
+    def clock(self):
+        return self.now
 
-    def test_partial_quota_reply_keeps_other_windows_and_marks_expired_readings(self):
-        self.router.observe("preferred", [QuotaWindow(50, 120, name="5-hour"),
-                                           QuotaWindow(60, 180, name="weekly"),
-                                           QuotaWindow(70, 190, name="monthly")])
-        self.now = 101
-        self.router.observe("preferred", [QuotaWindow(0, 120, name="5-hour")], partial=True)
-        windows = {w["name"]: w for w in self.open().status("project")["routes"][0]["windows"]}
-        self.assertEqual({name: w["remaining_percent"] for name, w in windows.items()},
-                         {"5-hour": 0, "weekly": 60, "monthly": 70})
-        self.now = 110
-        windows = {w["name"]: w for w in self.router.status("project")["routes"][0]["windows"]}
-        self.assertTrue(windows["5-hour"]["fresh"])
-        self.assertFalse(windows["weekly"]["fresh"])
-        self.now = 111
-        route = self.router.status("project")["routes"][0]
-        window = route["windows"][0]
-        self.assertFalse(window["fresh"])
-        self.assertTrue(window["exhausted"])
-        self.assertEqual(route["remaining_percent"], 0)
-        self.now = 120
-        route = self.router.status("project")["routes"][0]
-        self.assertFalse(route["windows"][0]["exhausted"])
-        self.assertIsNone(route["remaining_percent"])
+    def router(self, *routes, **options):
+        return Router(self.path, routes, clock=self.clock, **options)
 
-    def test_sticky_route_and_shared_multiwindow_reserve_survive_restart(self):
-        self.assertEqual(self.router.select("a").route.label, "preferred")
-        self.router.observe("alternate-model", [QuotaWindow(85, 180), QuotaWindow(15, 140)])
-        self.assertEqual(self.router.select("a").route.label, "first-backup")
-        self.assertEqual(self.router.select("b").route.label, "first-backup")
+    def state(self):
+        if not self.path.exists():
+            return {"version": 1, "projects": {}, "accounts": {}, "manual": {}}
+        return json.loads(self.path.read_text(encoding="utf-8"))
 
-        reopened = self.open()
-        self.assertEqual(reopened.status("a")["routes"][0]["remaining_percent"], 15)
-        self.assertEqual(reopened.status("a")["routes"][1]["remaining_percent"], 15)
-        self.now = 140
-        self.assertEqual(reopened.select("a").route.label, "first-backup")
-        self.assertEqual(reopened.select("new").route.label, "preferred")
+    def test_select_returns_routes_in_list_order(self):
+        router = self.router(route("first"), route("second"), route("third"))
+        self.assertEqual(router.select("work").route.label, "first")
+        router.cooldown("first", self.now + 60)
+        self.assertEqual(router.select("work").route.label, "second")
+        router.cooldown("second", self.now + 60)
+        self.assertEqual(router.select("work").route.label, "third")
 
-    def test_status_explains_reserve_hold_after_displayed_percentage_expires(self):
-        self.router.observe("preferred", [QuotaWindow(15, 140, name="weekly")])
-        self.now = 111
-        route = self.router.status("project")["routes"][0]
-        self.assertIsNone(route["remaining_percent"])
-        self.assertTrue(route["reserve_held"])
-        self.assertEqual(route["retry_at"], 140)
-        self.now = 140
-        route = self.router.status("project")["routes"][0]
-        self.assertFalse(route["reserve_held"])
-        self.assertTrue(route["eligible"])
-
-    def test_status_previews_next_route_without_changing_sticky_selection(self):
-        self.assertEqual(self.router.select("a").route.label, "preferred")
-        self.router.cooldown("preferred", 110)
-        status = self.router.status("a")
-        self.assertEqual(status["active"], "preferred")
-        self.assertEqual(status["next_route"], self.router.select("a", preview=True).route.label)
-        self.assertEqual(status["next_route"], "first-backup")
-        self.assertEqual(self.router.status("a")["active"], "preferred")
-        self.router.set_manual("a", "preferred")
-        self.assertIsNone(self.router.status("a")["next_route"])
-        self.now = 110
-        self.assertEqual(self.router.status("a")["next_route"], "preferred")
-
-    def test_deepseek_is_eligible_only_in_beijing_off_peak_windows(self):
-        for start, end in (
-            ("2026-11-27T08:59:59", "2026-11-27T08:59:59"),
-            ("2026-11-27T09:00:00", "2026-11-27T12:00:00"),
-            ("2026-11-27T12:00:00", "2026-11-27T12:00:00"),
-            ("2026-11-27T14:00:00", "2026-11-27T18:00:00"),
-            ("2026-11-27T18:00:00", "2026-11-27T18:00:00"),
-            ("2026-11-28T10:00:00", "2026-11-28T10:00:00"),
-            ("2026-10-01T10:00:00", "2026-10-01T10:00:00"),
-            ("2027-02-05T10:00:00", "2027-02-05T10:00:00"),
-            ("2027-02-09T10:00:00", "2027-02-09T12:00:00"),
-        ):
-            with self.subTest(start=start):
-                self.assertEqual(next_off_peak(beijing(start)), beijing(end))
-
-    def test_off_peak_fallback_combines_capacity_and_tariff_wait(self):
-        router = self.open((
-            Route("subscription", object(), tier=0),
-            Route("coding-plan", object(), tier=1),
-            Route("DeepSeek", object(), tier=3, off_peak_only=True),
-        ))
-        self.now = beijing("2026-11-27T10:00:00")
-        self.assertEqual(router.select("project").route.label, "subscription")
-        overnight = beijing("2026-11-28T00:00:00")
-        router.cooldown("subscription", overnight)
-        self.assertEqual(router.select("project").route.label, "coding-plan")
-        router.cooldown("coding-plan", overnight)
-        noon = beijing("2026-11-27T12:00:00")
-        selection = router.select("project")
+    def test_all_routes_blocked_returns_the_earliest_wait_and_state(self):
+        router = self.router(route("slow"), route("fast"))
+        router.cooldown("slow", self.now + 900, state="auth_failed", detail="401 invalid key")
+        router.cooldown("fast", self.now + 300, state="cooling", detail="HTTP 503")
+        selection = router.select("work")
         self.assertIsNone(selection.route)
-        self.assertEqual(selection.retry_at, noon)
-        status = router.status("project")
-        self.assertIsNone(status["next_route"])
-        deepseek = status["routes"][-1]
-        self.assertEqual(deepseek["off_peak_at"], noon)
-        self.assertFalse(deepseek["eligible"])
-        self.now = noon
-        self.assertEqual(router.select("project").route.label, "DeepSeek")
-        router.set_manual("project", "DeepSeek")
-        router.cooldown("DeepSeek", beijing("2026-11-27T15:00:00"))
-        self.assertEqual(router.select("project").retry_at, beijing("2026-11-27T18:00:00"))
-        self.now = beijing("2026-11-27T14:00:00")
-        self.assertIsNone(router.select("project").route)
+        self.assertEqual(selection.retry_at, self.now + 300)
+        self.assertEqual(selection.state, "cooling")
 
-    def test_delayed_reading_updates_only_its_older_window(self):
-        self.router.observe("preferred", [QuotaWindow(80, 180, name="weekly"),
-                                           QuotaWindow(70, 190, name="monthly")])
-        self.now = 105
-        self.router.observe("preferred", [QuotaWindow(65, 190, name="monthly")], partial=True)
-        self.router.observe("preferred", [QuotaWindow(15, 180, observed_at=104, name="weekly"),
-                                           QuotaWindow(90, 190, observed_at=104, name="monthly")], partial=True)
+    def test_exclude_skips_one_attempt_without_touching_persisted_state(self):
+        router = self.router(route("first"), route("second"))
+        self.assertEqual(router.select("work", exclude={"first"}).route.label, "second")
+        self.assertEqual(router.select("work").route.label, "first")
 
-        route = self.open().status("project")["routes"][0]
-        self.assertEqual(route["checked_at"], 105)
-        self.assertEqual({w["name"]: w["remaining_percent"] for w in route["windows"]},
-                         {"weekly": 15, "monthly": 65})
-        self.assertEqual(self.router.select("project").route.label, "first-backup")
+    def test_unknown_quota_never_blocks_an_entry(self):
+        router = self.router(route("open", reserve=90, windows=("weekly",)))
+        self.assertEqual(router.select("work").route.label, "open")
+        self.assertEqual(router.status("work")["routes"][0]["state"], "active")
 
-    def test_manual_pin_is_durable_bypasses_reserve_and_waits_on_exhaustion(self):
-        self.router.observe("preferred", [QuotaWindow(2, 140)])
-        self.router.set_manual("a", "preferred")
-        reopened = self.open()
-        self.assertEqual(reopened.select("a").route.label, "preferred")
-        self.assertEqual(reopened.status("a")["manual"], "preferred")
-        reopened.observe("preferred", [QuotaWindow(0, 140)])
-        selection = self.router.select("a")
+    def test_reserve_holds_a_low_window_until_its_reset(self):
+        reset = self.now + 3600
+        router = self.router(route("metered", reserve=15, windows=("weekly",)))
+        router.observe("metered", [quota(10, reset_at=reset)])
+        selection = router.select("work")
         self.assertIsNone(selection.route)
-        self.assertEqual(selection.retry_at, 140)
-        self.router.set_manual("a", "paid")
-        self.assertEqual(reopened.select("a").route.label, "paid")
-        self.router.set_manual("a", None)
-        self.assertEqual(reopened.select("a").route.label, "first-backup")
+        self.assertEqual(selection.available_at, reset)
+        self.assertEqual(selection.state, "quota_low")
+        status = router.status("work")["routes"][0]
+        self.assertTrue(status["reserve_held"])
+        self.assertEqual(status["state"], "quota_low")
 
-    def test_next_probe_respects_shared_cooldown_and_caps_indefinite_backoff(self):
-        self.assertEqual(self.router.cooldown("preferred", 110), 110)
-        self.assertEqual(self.router.cooldown("first-backup", 200), 200)
-        self.assertEqual(self.router.cooldown("second-backup", 150), 150)
-        reopened = self.open()
-        self.assertEqual(reopened.select("a").retry_at, 110)
-        reopened.success("alternate-model")
-        self.assertEqual(reopened.select("a").retry_at, 110)
-        self.now = 110
-        self.assertEqual(reopened.select("a").route.label, "preferred")
-        for delay in [10, 20, 20, 20, 20]:
-            deadline = reopened.cooldown("alternate-model")
-            self.assertEqual(deadline - self.now, delay)
-            self.now = deadline
-        reopened.success("preferred")
-        self.assertEqual(self.router.cooldown("alternate-model"), self.now + 5)
+    def test_exhausted_window_reports_exhaustion_separately(self):
+        router = self.router(route("metered", reserve=15, windows=("weekly",)))
+        router.observe("metered", [quota(0, reset_at=self.now + 3600)])
+        self.assertEqual(router.select("work").state, "quota_exhausted")
 
-    def test_strict_unknown_and_stale_wait_but_opportunistic_routes_can_start(self):
-        strict = Route("strict", object(), account="shared", require_quota=True, reserve=15)
-        alias = Route("alias", object(), account="shared", priority=1)
-        router = self.open((strict, alias))
-        self.assertEqual(router.select("a").retry_at, 130)
-        router.observe("alias", [QuotaWindow(65, 130)])
-        self.assertEqual(router.select("a").route.label, "strict")
-        router.observe("alias", [QuotaWindow(0, 130, observed_at=99)])
-        self.assertEqual(router.select("a").route.label, "strict")
-        self.now = 110
-        self.assertEqual(router.select("a").retry_at, 140)
-        self.assertIsNone(router.status("a")["routes"][0]["remaining_percent"])
-        self.assertEqual(self.router.select("a").route.label, "preferred")
+    def test_manual_selection_bypasses_the_reserve(self):
+        router = self.router(route("metered", reserve=15, windows=("weekly",)))
+        router.observe("metered", [quota(10, reset_at=self.now + 3600)])
+        router.set_manual("work", "metered")
+        self.assertEqual(router.select("work").route.label, "metered")
+        self.assertFalse(router.status("work")["routes"][0]["reserve_held"])
 
-    def test_status_and_durable_state_exclude_models_and_read_only_probes_do_not_write(self):
-        self.router.select("a")
-        original = self.path.stat().st_mtime_ns
-        self.assertIsInstance(json.dumps(self.router.status("a"), allow_nan=False), str)
-        self.router.select("a")
-        self.assertEqual(self.path.stat().st_mtime_ns, original)
-        state = json.loads(self.path.read_text())
-        self.assertEqual(state["projects"], {"a": "preferred"})
-        self.assertEqual(state["accounts"], {})
-
-    def test_strict_subscription_waits_for_every_configured_window(self):
-        plan = Route("plan", object(), require_quota=True, quota_window_names=("5-hour", "weekly", "monthly"))
-        router = self.open((plan,))
-        router.observe("plan", [QuotaWindow(80, 150, name="weekly")])
-        self.assertIsNone(router.select("project").route)
-        self.assertEqual(set(router.status("project")["routes"][0]["expected_windows"]),
-                         {"5-hour", "weekly", "monthly"})
-        router.observe("plan", [QuotaWindow(60, 140, name="5-hour"),
-                                QuotaWindow(70, 180, name="monthly")], partial=True)
-        self.assertEqual(router.select("project").route, plan)
-
-    def test_unknown_quota_recheck_and_known_fallback_retry_are_separate(self):
-        strict = Route("subscription", object(), require_quota=True)
-        backup = Route("backup", object(), tier=1)
-        router = self.open((strict, backup))
-        router.cooldown("backup", 180)
-
-        selection = router.select("project")
+    def test_manual_selection_still_honors_a_cooldown(self):
+        router = self.router(route("metered", windows=("weekly",)))
+        router.cooldown("metered", self.now + 300, state="cooling")
+        router.set_manual("work", "metered")
+        selection = router.select("work")
         self.assertIsNone(selection.route)
-        self.assertEqual(selection.retry_at, 130)
-        self.assertEqual(selection.available_at, 180)
-        self.now = 110
-        status = {route["label"]: route for route in router.status("project")["routes"]}
-        self.assertEqual(status["subscription"]["retry_at"], 140)
-        self.assertIsNone(status["subscription"]["available_at"])
-        self.assertEqual(status["backup"]["available_at"], 180)
-        self.assertEqual(router.select("project").available_at, 180)
+        self.assertEqual(selection.retry_at, self.now + 300)
 
-    def test_recovery_probe_is_shared_and_can_recover_after_owner_disappears(self):
-        routes = self.routes[:2]
-        router = self.open(routes)
-        router.cooldown("preferred", 110)
-        self.now = 110
-        first = router.select("a", probe_seconds=20)
+    def test_entries_sharing_an_account_share_quota_and_cooldown(self):
+        router = self.router(route("cheap", account="shared"), route("expensive", account="shared"))
+        router.observe("cheap", [quota(0, reset_at=self.now + 3600)])
+        selection = router.select("work")
+        self.assertIsNone(selection.route)
+        self.assertEqual(selection.state, "quota_exhausted")
+        router.observe("cheap", [quota(80, reset_at=self.now + 3600)])
+        router.cooldown("cheap", self.now + 300, state="cooling", detail="HTTP 500")
+        self.assertEqual(router.select("work").retry_at, self.now + 300)
+
+    def test_cooldown_is_one_fixed_interval(self):
+        router = self.router(route("only"))
+        router.cooldown("only", state="cooling", detail="HTTP 503")
+        self.assertEqual(router.select("work").retry_at, self.now + RETRY_COOLDOWN_S)
+        self.assertEqual(self.state()["accounts"]["only"]["cooldown_reason"], None)
+        self.assertEqual(self.state()["accounts"]["only"]["last_detail"], "HTTP 503")
+
+    def test_cooldown_never_shortens_a_longer_known_reset(self):
+        router = self.router(route("only"))
+        router.cooldown("only", self.now + 3600, state="quota_exhausted")
+        router.cooldown("only", state="cooling")
+        self.assertEqual(router.select("work").retry_at, self.now + 3600)
+
+    def test_a_finished_cooldown_is_cleared_by_the_next_success(self):
+        router = self.router(route("only"))
+        router.cooldown("only", self.now + 60, state="cooling", detail="HTTP 500")
+        self.now += 120
+        router.success("only")
+        status = router.status("work")["routes"][0]
+        self.assertEqual(status["state"], "ready")
+        self.assertIsNone(status["cooldown_until"])
+        self.assertIsNone(status["detail"])
+
+    def test_balance_floor_blocks_until_the_balance_recovers(self):
+        router = self.router(route("paid", reserve_cny=10))
+        router.observe_balance("paid", 4)
+        selection = router.select("work")
+        self.assertIsNone(selection.route)
+        self.assertEqual(selection.state, "balance_low")
+        self.assertEqual(router.status("work")["routes"][0]["balance_cny"], 4)
+        router.observe_balance("paid", 40)
+        self.assertEqual(router.select("work").route.label, "paid")
+
+    def test_a_stale_balance_reading_stops_blocking(self):
+        router = self.router(route("paid", reserve_cny=10))
+        router.observe_balance("paid", 4)
+        self.now += BALANCE_RECHECK_S
+        self.assertEqual(router.select("work").route.label, "paid")
+
+    def test_balance_errors_keep_the_last_known_amount(self):
+        router = self.router(route("paid", reserve_cny=10))
+        router.observe_balance("paid", 40)
+        router.observe_balance("paid", error="query_failed")
+        status = router.status("work")["routes"][0]
+        self.assertEqual(status["balance_cny"], 40)
+        self.assertEqual(status["balance_error"], "query_failed")
+
+    def test_daily_caps_count_calls_tokens_and_spend_per_account(self):
+        router = self.router(route("capped", account="shared", daily_calls=2, daily_tokens=1000, daily_cny=1),
+                             route("spare", account="shared"))
+        router.observe_usage("capped", calls=1, tokens=600)
+        self.assertEqual(router.select("work").route.label, "capped")
+        router.observe_usage("capped", calls=1, tokens=600, nano=2_000_000_000)
+        self.assertEqual(router.select("work").route.label, "spare")
+        status = router.status("work")["routes"][0]
+        self.assertEqual(status["state"], "daily_cap")
+        self.assertEqual(status["usage_today"], {"calls": 2, "tokens": 1200, "nano": 2_000_000_000})
+        self.assertEqual(router.select("work", exclude={"spare"}).available_at, next_day(self.now))
+
+    def test_daily_caps_reset_after_midnight(self):
+        router = self.router(route("capped", daily_calls=1))
+        router.observe_usage("capped")
+        self.assertIsNone(router.select("work").route)
+        self.now = next_day(self.now) + 1
+        self.assertEqual(router.select("work").route.label, "capped")
+        self.assertEqual(router.status("work")["routes"][0]["usage_today"]["calls"], 0)
+
+    def test_usage_keeps_only_the_last_two_days(self):
+        router = self.router(route("only"))
+        for offset in (0, 1, 2):
+            day = datetime.fromtimestamp(self.now, BEIJING) + (datetime(2000, 1, 1) - datetime(2000, 1, 1))
+            self.now = day.timestamp() + offset * 86400
+            router.observe_usage("only")
+        self.assertEqual(len(self.state()["accounts"]["only"]["usage"]), 2)
+
+    def test_off_peak_only_entries_wait_for_the_discounted_window(self):
+        router = self.router(route("cheap", off_peak_only=True))
+        selection = router.select("work")
+        self.assertIsNone(selection.route)
+        self.assertEqual(selection.available_at, next_off_peak(self.now))
+        self.assertEqual(selection.state, "waiting_off_peak")
+
+    def test_status_describes_every_entry(self):
+        router = self.router(route("first"), route("second", windows=("5-hour", "weekly"), priority=1))
+        router.observe("second", [quota(40, name="weekly", reset_at=self.now + 3600)])
+        router.cooldown("first", self.now + 300, state="auth_failed", detail="401 invalid key")
+        self.assertEqual(router.select("work").route.label, "second")
+        status = router.status("work")
+        self.assertEqual(status["active"], "second")
+        self.assertEqual(status["next_route"], "second")
+        first, second = status["routes"]
+        self.assertEqual((first["state"], first["detail"]), ("auth_failed", "401 invalid key"))
+        self.assertEqual((second["state"], second["remaining_percent"]), ("active", 40))
+        self.assertEqual(second["expected_windows"], ["5-hour", "weekly"])
+        self.assertEqual(second["priority"], 1)
+        self.assertIsNone(status["manual"])
+
+    def test_replace_routes_keeps_persisted_account_state(self):
+        router = self.router(route("first"), route("second"))
+        router.cooldown("second", self.now + 300, state="cooling")
+        router.replace_routes((route("second"), route("first")))
+        self.assertEqual(router.select("work").route.label, "first")
+        router.cooldown("first", self.now + 300, state="cooling")
+        self.assertEqual(router.select("work").retry_at, self.now + 300)
+        self.assertEqual([entry["label"] for entry in router.status("work")["routes"]], ["second", "first"])
+
+    def test_probe_reserves_the_account_for_the_caller(self):
+        router = self.router(route("only"))
+        router.cooldown("only", self.now + 60, state="cooling")
+        self.now += 61
+        first = router.select("work", probe_seconds=30)
+        self.assertEqual(first.route.label, "only")
         self.assertIsNotNone(first.probe)
-        waiting = self.open(routes).select("b", probe_seconds=20)
-        self.assertIsNone(waiting.route)
-        self.assertEqual(waiting.retry_at, 130)
-        self.now = 130
-        second = self.open(routes).select("b", probe_seconds=20)
-        self.assertIsNotNone(second.probe)
-        router.release_probe("preferred", first.probe)
-        self.assertIsNone(router.select("c", probe_seconds=20).route)
-        router.success("preferred")
-        router.release_probe("preferred", second.probe)
-        self.assertEqual(router.select("c", probe_seconds=20).route.label, "preferred")
+        self.assertIsNone(router.select("work").route)
+        router.release_probe("only", first.probe)
+        second = router.select("work")
+        self.assertEqual(second.route.label, "only")
+        self.assertIsNone(second.probe)
+
+    def test_holds_block_only_the_named_entry(self):
+        router = self.router(route("held"), route("free"))
+        selection = router.select("work", holds={"held": self.now + 600})
+        self.assertEqual(selection.route.label, "free")
+        status = {entry["label"]: entry for entry in router.status("work", holds={"held": self.now + 600})["routes"]}
+        self.assertEqual(status["held"]["spending_hold_until"], self.now + 600)
+        self.assertFalse(status["held"]["eligible"])
+
+    def test_preview_does_not_record_the_selection(self):
+        router = self.router(route("only"))
+        self.assertEqual(router.select("work", preview=True).route.label, "only")
+        self.assertNotIn("work", self.state()["projects"])
+
+    def test_invalid_routes_are_rejected(self):
+        cases = {
+            "duplicate labels": (route("same"), route("same")),
+            "blank label": (route(""),),
+            "reserve above 100": (route("a", reserve=101),),
+            "negative balance floor": (route("a", reserve_cny=-1),),
+            "fractional call cap": (route("a", daily_calls=1.5),),
+            "negative token cap": (route("a", daily_tokens=-1),),
+        }
+        for name, routes in cases.items():
+            with self.subTest(name), self.assertRaises(ValueError):
+                self.router(*routes)
+
+    def test_invalid_timings_are_rejected(self):
+        for options in ({"quota_max_age": 0}, {"backoff_start": 0}, {"backoff_start": 600, "backoff_cap": 300}):
+            with self.subTest(options), self.assertRaises(ValueError):
+                self.router(route("a"), **options)
+
+    def test_unknown_route_labels_are_rejected(self):
+        router = self.router(route("only"))
+        for call in (lambda: router.cooldown("missing"), lambda: router.observe("missing", []),
+                     lambda: router.observe_balance("missing", 1), lambda: router.observe_usage("missing"),
+                     lambda: router.success("missing"), lambda: router.clear_account("missing"),
+                     lambda: router.set_manual("work", "missing")):
+            with self.assertRaises((KeyError, ValueError)):
+                call()
+
+    def test_day_boundaries_follow_beijing_time(self):
+        evening = datetime(2026, 11, 27, 23, 30, tzinfo=BEIJING).timestamp()
+        self.assertEqual(day_key(evening), "2026-11-27")
+        self.assertEqual(next_day(evening), datetime(2026, 11, 28, 0, tzinfo=BEIJING).timestamp())

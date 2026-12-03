@@ -33,7 +33,7 @@ def request(model, name, payload):
     except ValueError as exc:
         raise ValueError(f"DeepSeek {name} returned an invalid response.") from exc
     if not isinstance(reply, dict):
-        raise ValueError(f"DeepSeek {name} returned an invalid response.")
+        raise TypeError(f"DeepSeek {name} returned an invalid response.")
     return reply
 
 
@@ -41,10 +41,10 @@ def search(model, query, count=5):
     if not isinstance(query, str) or not query.strip() or len(query) > 128:
         raise ValueError("Use a nonempty search query of at most 128 characters.")
     if type(count) is not int or not 1 <= count <= 50:
-        raise ValueError("Search count must be between 1 and 50.")
+        raise TypeError("Search count must be between 1 and 50.")
     results = request(model, "search", {"query": query.strip(), "count": count}).get("results")
     if not isinstance(results, list):
-        raise ValueError("Search did not return a results array.")
+        raise TypeError("Search did not return a results array.")
     blocks = ["\n".join(str(hit.get(field, "")) for field in ("title", "url", "summary"))
               for hit in results if isinstance(hit, dict)]
     return "\n\n".join(blocks) or "(no results)", {"search": WEB_CALL_NANO if results else 0}
@@ -57,11 +57,11 @@ def fetch(model, url, limit=12_000):
     if parsed.scheme not in {"http", "https"} or not parsed.hostname or parsed.username is not None:
         raise ValueError("Use a public HTTP or HTTPS URL without credentials.")
     if type(limit) is not int or not 1 <= limit <= 32_000:
-        raise ValueError("Fetch limit must be between 1 and 32000 characters.")
+        raise TypeError("Fetch limit must be between 1 and 32000 characters.")
     page = request(model, "fetch", {"url": url})
     content = page.get("content")
     if not isinstance(content, str):
-        raise ValueError("Fetch did not return page content.")
+        raise TypeError("Fetch did not return page content.")
     if not content:
         return "(empty page)", {"fetch": 0}
     rendered = f"{page.get('title', '')}\n{url}\n\n{content[:limit]}"

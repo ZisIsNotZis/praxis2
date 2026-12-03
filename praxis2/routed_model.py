@@ -1,37 +1,63 @@
-"""Project-level model routing at the request boundary."""
+"""Project-level model routing at the request boundary.
 
-import json
+Every provider failure becomes a five-minute account cooldown. When no entry
+is ready the caller waits, and the next round re-reads every gate, so a turn
+resumes by itself once any entry can serve it again.
+"""
+
 import logging
 import threading
 import time
-from sys import float_info
+from collections.abc import Callable
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
 
-from .model import (RESPONSES_REPLAY, RETRYABLE_HTTP_STATUSES, CredentialsUnavailable, InsufficientBalance,
-                    ModelError, ModelTransportError, RoutesWaiting)
-from .responses import TRANSIENT_RESPONSES_SERVICE_CODES
-from .routing import QuotaWindow
+from .billing import token_cost
+from .chatgpt_auth import ChatGPTAuth
+from .model import (
+    RESPONSES_REPLAY,
+    CredentialsUnavailable,
+    InsufficientBalance,
+    ModelError,
+    ModelTransportError,
+    RoutesWaiting,
+    error_diagnostics,
+)
+from .provider_config import pi_auth_path
+from .routing import BALANCE_RECHECK_S, RETRY_COOLDOWN_S, QuotaWindow
+from .builtin_tools import setting
 
 REASONING_ROUTE = "_reasoning_route"
 LOG = logging.getLogger(__name__)
-ROUTE_WAIT_RECHECK_S = 60
-KNOWN_ROUTE_WAIT_RECHECK_S = 900
+AUTH_STATUSES = frozenset({401, 403})
+
+
+def failure_state(exc):
+    """Map one provider failure to the status word shown next to the entry."""
+    if isinstance(exc, CredentialsUnavailable) or exc.status in AUTH_STATUSES:
+        return "auth_failed"
+    if isinstance(exc, InsufficientBalance):
+        return "balance_low"
+    if exc.status == 404 or exc.code in {"model_not_found", "invalid_model"}:
+        return "model_missing"
+    return "cooling"
 
 
 class RoutedModel:
-    provider = "auto"
-    model = "auto"
+    provider = "entries"
+    model = "entries"
     mode = "keep"
     replay = "native"
     window = 128_000
     official = False
 
-    def __init__(self, router, workspace="", quota_file=None):
+    def __init__(self, router, workspace=""):
         self.router = router
         self.workspace = workspace
-        self.quota_file = quota_file
-        self.quota_revision = None
-        self.quota_lock = threading.Lock()
-        self.paid_retry_at = None
+        self.paid_retry_at: Callable[[], float | None] | None = None
+        self._balance_lock = threading.Lock()
+        self._balances_at = 0.0
+        self._credential_mtimes = self._credential_snapshot()
 
     def spending_holds(self):
         if self.paid_retry_at is None or (retry_at := self.paid_retry_at()) is None:
@@ -39,69 +65,81 @@ class RoutedModel:
         return {route.label: retry_at for route in self.router.routes.values()
                 if getattr(route.model, "official", False)}
 
-    def refresh_quota(self):
-        """Read optional subscription observations from an authorized local collector."""
-        if self.quota_file is None:
+    def _credential_files(self):
+        paths = {pi_auth_path()}
+        for route in self.router.routes.values():
+            auth = getattr(route.model, "auth", None)
+            path = getattr(auth, "path", None) if auth is not None else None
+            if path is not None:
+                paths.add(Path(path))
+        home = Path.home()
+        for extra in (setting("MODEL_AUTH_FILE", ""), setting("AUTH_FILE", "")):
+            if extra:
+                paths.add(Path(extra).expanduser())
+        paths.update({home / ".agents" / "auth.json", home / ".pi" / "agent" / "auth.json"})
+        paths.update(ChatGPTAuth().path.parent.glob("chatgpt*.json"))
+        return paths
+
+    def _credential_snapshot(self):
+        snapshot = {}
+        for path in self._credential_files():
+            try:
+                snapshot[str(path)] = path.stat().st_mtime_ns
+            except OSError:
+                snapshot[str(path)] = None
+        return snapshot
+
+    def refresh_credentials(self):
+        """Forget a cooldown as soon as the credential behind it is edited."""
+        current = self._credential_snapshot()
+        if current == self._credential_mtimes:
             return
-        with self.quota_lock:
+        self._credential_mtimes = current
+        for label in self.router.routes:
+            self.router.clear_account(label)
+        LOG.info("Provider credentials changed; cleared account cooldowns.")
+
+    def refresh_balances(self, *, force=False):
+        """Query balance in the background at most once per five minutes."""
+        now = time.monotonic()
+        with self._balance_lock:
+            if not force and now - self._balances_at < BALANCE_RECHECK_S:
+                return
+            self._balances_at = now
+        threading.Thread(target=self._read_balances, daemon=True, name="praxis2-balance").start()
+
+    def _read_balances(self):
+        seen = set()
+        for route in self.router.routes.values():
+            model = route.model
+            if route.account_key in seen or not callable(getattr(model, "account_balance", None)):
+                continue
+            if not getattr(model, "official", False):
+                continue
+            seen.add(route.account_key)
             try:
-                stat = self.quota_file.stat()
-                revision = stat.st_ino, stat.st_mtime_ns, stat.st_size
-            except FileNotFoundError:
-                return
-            except OSError:
-                LOG.warning("Unable to check the subscription quota feed.")
-                return
-            if revision == self.quota_revision:
-                return
-            self.quota_revision = revision
-            try:
-                if stat.st_size > 256_000:
-                    raise ValueError("Quota feed too large")
-                payload = json.loads(self.quota_file.read_text(encoding="utf-8"))
-                if not isinstance(payload, dict):
-                    raise ValueError("Expected account mapping")
-                now = time.time()
-                for label, entries in payload.items():
-                    if label not in self.router.routes or not isinstance(entries, list):
-                        continue
-                    windows = [entry for entry in entries if isinstance(entry, dict)
-                               and entry.get("scope") == "subscription"]
-                    names = [entry.get("name") for entry in windows if entry.get("name") is not None]
-                    if any(not isinstance(entry, dict) for entry in entries) or any(
-                        type(entry.get("observed_at")) not in (int, float)
-                        or not 0 < entry["observed_at"] <= now + 30
-                        or type(entry.get("used_percent")) not in (int, float)
-                        or not 0 <= entry["used_percent"] <= 100
-                        or (entry.get("reset_at") is not None and (
-                            type(entry["reset_at"]) not in (int, float)
-                            or not abs(entry["reset_at"]) <= float_info.max
-                        ))
-                        for entry in windows
-                    ) or (names and (
-                        len(names) != len(windows)
-                        or any(name not in ("5-hour", "weekly", "monthly") for name in names)
-                        or len(set(names)) != len(names)
-                    )):
-                        LOG.warning("Ignoring an invalid account snapshot in the subscription quota feed.")
-                        continue
-                    # Quota errors can update one window between collector reads.
-                    # Merge named readings independently of that account-wide timestamp.
-                    self.observe(label, windows)
-            except OSError:
-                # A transient read or state-write failure must not hide this
-                # revision until the collector replaces the file again.
-                self.quota_revision = None
-                LOG.warning("Unable to read or apply the subscription quota feed.")
-            except (ValueError, TypeError):
-                LOG.warning("Unable to read the subscription quota feed.")
+                reading = model.account_balance()
+                balances = reading.get("balances") if isinstance(reading, dict) else None
+                cny = next((Decimal(str(item["total_balance"])) for item in balances or ()
+                            if isinstance(item, dict) and item.get("currency") == "CNY"), None)
+                if cny is not None and cny.is_finite():
+                    self.router.observe_balance(route.label, cny)
+                elif reading.get("available") is False:
+                    self.router.observe_balance(route.label, Decimal(0))
+                else:
+                    self.router.observe_balance(route.label, error="balance_unavailable")
+            except CredentialsUnavailable:
+                self.router.observe_balance(route.label, error="auth_failed")
+            except (OSError, ValueError, KeyError, TypeError, InvalidOperation, ModelError):
+                self.router.observe_balance(route.label, error="query_failed")
 
     @staticmethod
     def project(path):
         return "/" + path.strip("/").partition("/")[0]
 
     def status(self, path="/"):
-        self.refresh_quota()
+        self.refresh_credentials()
+        self.refresh_balances()
         return self.router.status(self.workspace + self.project(path), holds=self.spending_holds())
 
     def choose(self, path, label):
@@ -111,9 +149,10 @@ class RoutedModel:
     def observe(self, label, information, *, partial=True):
         windows = [
             QuotaWindow(100 - window["used_percent"], window.get("reset_at"), window.get("observed_at"),
-                        window.get("name") if window.get("name") in ("5-hour", "weekly", "monthly") else None)
+                        window["name"])
             for window in information
             if isinstance(window, dict) and window.get("scope") == "subscription"
+            and window.get("name") in ("5-hour", "weekly", "monthly")
             and type(window.get("used_percent")) in (int, float)
             and 0 <= window["used_percent"] <= 100
         ]
@@ -136,18 +175,19 @@ class RoutedModel:
         return projected
 
     @staticmethod
-    def waiting(selection, attempts):
+    def waiting(selection, attempts, *, detail=None, entry=None):
         # Known holds can sleep longer. An earlier route-specific deadline still
         # wins, including one for a different route with an unknown quota.
-        recheck_s = KNOWN_ROUTE_WAIT_RECHECK_S if selection.available_at is not None else ROUTE_WAIT_RECHECK_S
-        recheck_at = time.time() + recheck_s
+        recheck_at = time.time() + (900 if selection.available_at is not None else RETRY_COOLDOWN_S)
+        if selection.state == "unconfigured":
+            detail = detail or "No provider entry is enabled. Open Settings to add one."
         return RoutesWaiting(min(selection.retry_at or recheck_at, recheck_at), attempts,
-                             available_at=selection.available_at)
+                             available_at=selection.available_at,
+                             state=selection.state or "cooling", detail=detail, entry=entry)
 
     def recheck_wait(self, project):
         """Refresh a pending route wait without preparing input or claiming a probe."""
         try:
-            self.refresh_quota()
             selection = self.router.select(self.workspace + self.project(project), preview=True,
                                            holds=self.spending_holds())
         except (OSError, ValueError):
@@ -155,19 +195,31 @@ class RoutedModel:
             return None
         return self.waiting(selection, []) if selection.route is None else None
 
+    def _record_usage(self, route, usage, begin):
+        try:
+            cost = token_cost(usage, begin * 1000, time.time() * 1000)
+        except (TypeError, ValueError):
+            cost = None
+        self.router.observe_usage(route.label,
+                                  calls=1,
+                                  tokens=usage.get("completion_tokens") or 0,
+                                  nano=sum(cost.values()) if isinstance(cost, dict) else 0)
+
     def complete(self, messages, tools, *, short_retry=False, project="/", can_attempt=None):
-        self.refresh_quota()
+        self.refresh_credentials()
         attempts = []
         excluded = set()
+        last_detail, last_entry = None, None
         while True:
             if can_attempt is not None and not can_attempt():
                 raise RoutesWaiting(time.time(), attempts, draining=True)
-            selection = self.router.select(self.workspace + self.project(project), exclude=excluded, probe_seconds=900,
-                                           holds=self.spending_holds())
+            selection = self.router.select(self.workspace + self.project(project), exclude=excluded,
+                                           probe_seconds=900, holds=self.spending_holds())
             route = selection.route
             if route is None:
-                raise self.waiting(selection, attempts)
+                raise self.waiting(selection, attempts, detail=last_detail, entry=last_entry)
             excluded.add(route.label)
+            begin_wall = time.time()
             begin = time.monotonic()
             try:
                 try:
@@ -178,28 +230,24 @@ class RoutedModel:
                     continue
                 except ModelError as exc:
                     self.observe(route.label, getattr(exc, "quota_windows", None) or [])
-                    failed = {"route": route.label, "duration_ms": round((time.monotonic() - begin) * 1000),
+                    failed = {"entry": route.label, "duration_ms": round((time.monotonic() - begin) * 1000),
                               "error_type": type(exc).__name__, "status": exc.status, "code": exc.code,
                               "usage": exc.usage}
                     if isinstance(exc, ModelTransportError):
                         failed["transport_reason"] = exc.transport_reason
                     attempts.append(failed)
-                    retry_after = getattr(exc, "retry_after", None)
-                    if (not exc.overflow and (exc.account_limited or isinstance(
-                            exc, (CredentialsUnavailable, InsufficientBalance, ModelTransportError))
-                            or (exc.retryable and (exc.status in RETRYABLE_HTTP_STATUSES
-                                                   or exc.code in TRANSIENT_RESPONSES_SERVICE_CODES)))):
-                        self.router.cooldown(
-                            route.label, time.time() + retry_after if retry_after is not None else None,
-                            quota=isinstance(exc, InsufficientBalance), reason=exc.code,
-                        )
-                        continue
-                    exc.usage = {**(exc.usage or {}), "route": route.label, "route_attempts": attempts}
-                    raise
+                    state = failure_state(exc)
+                    key = route.model.key() if callable(getattr(route.model, "key", None)) else None
+                    detail = error_diagnostics(key, exc.status and f"HTTP {exc.status}", exc.code, exc)
+                    self.router.cooldown(route.label, time.time() + RETRY_COOLDOWN_S,
+                                         reason=exc.code or type(exc).__name__, state=state, detail=detail)
+                    last_detail, last_entry = detail, route.label
+                    continue
                 self.observe(route.label, usage.get("quota_windows") or [])
                 self.router.success(route.label)
                 if reply.get("reasoning_content"):
                     reply[REASONING_ROUTE] = route.label
+                self._record_usage(route, usage, begin_wall)
                 usage.update(route=route.label, context_window=route.model.window, route_attempts=attempts)
                 return reply, usage
             finally:

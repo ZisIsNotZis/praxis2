@@ -1,11 +1,17 @@
-from io import BytesIO
+# pyright: reportAttributeAccessIssue=false, reportArgumentType=false, reportOptionalMemberAccess=false, reportCallIssue=false, reportIndexIssue=false
 import json
+from io import BytesIO
 from unittest import TestCase
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler
 
-from praxis2.model import VOLCENGINE_CODING_URL, CredentialsUnavailable, Model, ModelError
+from praxis2.model import (
+    VOLCENGINE_CODING_URL,
+    CredentialsUnavailable,
+    Model,
+    ModelError,
+)
 
 
 class ModelConfigurationTest(TestCase):
@@ -81,7 +87,9 @@ class ModelConfigurationTest(TestCase):
         with patch("praxis2.model.urlopen", return_value=response), self.assertRaises(ModelError) as error:
             model.complete([{"role": "user", "content": "Check."}], [])
         self.assertTrue(error.exception.output_limited)
-        self.assertEqual(error.exception.usage["returned_reasoning_chars"], 7)
+        self.assertIsNotNone(error.exception)
+        usage = getattr(error.exception, "usage", None) or {}
+        self.assertEqual(usage["returned_reasoning_chars"], 7)
         self.assertEqual(error.exception.reply, {"content": "partial"})
 
     def test_coding_plan_retry_explicitly_disables_thinking(self):

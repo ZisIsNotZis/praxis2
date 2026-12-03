@@ -1,18 +1,19 @@
-from concurrent.futures import ThreadPoolExecutor
+# pyright: reportAttributeAccessIssue=false, reportArgumentType=false, reportOptionalMemberAccess=false, reportCallIssue=false, reportIndexIssue=false
 import json
 import os
-from pathlib import Path
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from urllib.request import urlopen
 
-from praxis2.chatgpt_auth import ChatGPTAuth, DYNAMIC_CLIENT, PLAN_SCOPE, login
-from praxis2.runtime import Harness
+from praxis2.chatgpt_auth import DYNAMIC_CLIENT, PLAN_SCOPE, ChatGPTAuth, login
 from praxis2.responses import ResponsesModel
+from praxis2.runtime import Harness
 
 
 def tokens(access, refresh):
@@ -38,33 +39,7 @@ class ChatGPTAuthTests(unittest.TestCase):
                     usage = json.load(response)
                 self.assertEqual(usage["provider"], "chatgpt")
                 self.assertIsNone(usage["remaining_percent"])
-
-                now = time.time()
-                windows = [
-                    {"name": "weekly", "scope": "subscription", "used_percent": 25,
-                     "observed_at": now, "reset_at": now + 3600},
-                    {"name": "5-hour", "scope": "subscription", "used_percent": 99,
-                     "observed_at": now, "reset_at": now + 600},
-                ]
-                quota_file = Path(directory) / "quota.json"
-
-                def publish_quota():
-                    pending = quota_file.with_suffix(".pending")
-                    pending.write_text(json.dumps({"ChatGPT": windows}), encoding="utf-8")
-                    pending.replace(quota_file)
-
-                publish_quota()
-                with urlopen(base_url + "/api/balance", timeout=3) as response:
-                    usage = json.load(response)
-                self.assertEqual(usage["remaining_percent"], 75)
-                self.assertTrue(usage["weekly"]["fresh"])
-
-                windows[0]["reset_at"] = now - 1
-                publish_quota()
-                with urlopen(base_url + "/api/balance", timeout=3) as response:
-                    usage = json.load(response)
-                self.assertIsNone(usage["remaining_percent"])
-                self.assertFalse(usage["weekly"]["fresh"])
+                self.assertNotIn("weekly", usage)
                 with urlopen(base_url + "/api/status", timeout=3) as response:
                     status = json.load(response)
                 self.assertEqual(status["model"], "gpt-6.2-sol")
@@ -104,12 +79,10 @@ class ChatGPTAuthTests(unittest.TestCase):
             engine = Harness(Path(directory), model=ResponsesModel(ChatGPTAuth()), hold=True)
             try:
                 self.assertEqual(engine.account_balance(), {
-                    "supported": True, "provider": "chatgpt", "usage_limited": False,
+                    "supported": True, "provider": "chatgpt",
                     "remaining_percent": None, "usage_url": "https://chatgpt.com/settings/usage",
                 })
                 engine.hold = False
-                engine.balance_retry_at = float("inf")
-                self.assertTrue(engine.account_balance()["usage_limited"])
-                self.assertEqual(engine.hold_reason, "chatgpt_usage_limit")
+                self.assertIsNone(engine.hold_reason)
             finally:
                 engine.close()

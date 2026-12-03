@@ -1,251 +1,276 @@
-import json
+# pyright: reportOptionalSubscript=false, reportAttributeAccessIssue=false, reportArgumentType=false, reportOptionalMemberAccess=false, reportCallIssue=false, reportIndexIssue=false
+import time
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
-import time
 from unittest import TestCase
-from unittest.mock import Mock, patch
+from unittest.mock import patch
 
 from praxis2.deepseek_tariff import BEIJING
-from praxis2.model import InsufficientBalance, Model, ModelError, RESPONSES_REPLAY, RoutesWaiting
-from praxis2.routed_model import REASONING_ROUTE, RoutedModel
-from praxis2.routing import QuotaWindow, Route, Router, Selection
+from praxis2.model import (
+    RESPONSES_REPLAY,
+    CredentialsUnavailable,
+    InsufficientBalance,
+    ModelError,
+    ModelTransportError,
+    RoutesWaiting,
+)
+from praxis2.routed_model import REASONING_ROUTE, RoutedModel, failure_state
+from praxis2.routing import RETRY_COOLDOWN_S, Route, Router
 
 
-def model(*results, native=False):
-    return Mock(complete=Mock(side_effect=results), replay="native" if native else None,
-                deepseek=False, mode="strip", window=128_000)
+class FakeModel:
+    provider = "fake"
+    model = "fake-model"
+    effort = None
+    mode = "keep"
+    replay = "strip"
+    deepseek = True
+    official = False
+    window = 64_000
+
+    def __init__(self, *, reply="ok", error=None, usage=None, key="fixture-key"):
+        self.reply = reply
+        self.error = error
+        self.usage = usage or {}
+        self.calls = []
+        self._key = key
+
+    def key(self):
+        return self._key
+
+    def complete(self, messages, tools, *, short_retry=False):
+        self.calls.append((messages, short_retry))
+        if self.error is not None:
+            raise self.error
+        return {"role": "assistant", "content": self.reply}, {"route": None, **self.usage}
 
 
-class RoutedModelTests(TestCase):
+def route(label, model, *, account=None, **fields):
+    return Route(label, model, account=account or label, **fields)
+
+
+class RoutedModelTest(TestCase):
     def setUp(self):
-        temporary = self.enterContext(TemporaryDirectory())
-        self.state = Path(temporary) / "routes.json"
+        directory = self.enterContext(TemporaryDirectory())
+        self.path = Path(directory) / "routing.json"
+        self.workspace = str(Path(directory) / "workspace")
 
-    def test_cross_provider_tool_history_and_sticky_restart(self):
-        code = "subscription_sharing_usage_limit_exceeded"
-        primary = model(InsufficientBalance("limit", retry_after=30, code=code), native=True)
-        fallback = model(({"role": "assistant", "content": "verified"}, {}))
-        routes = [Route("primary", primary), Route("fallback", fallback, priority=1)]
-        switcher = RoutedModel(Router(self.state, routes))
-        call = {"id": "call_1", "type": "function", "function": {"name": "read", "arguments": "{}"}}
-        messages = [{"role": "assistant", "content": "", "tool_calls": [call],
-                     REASONING_ROUTE: "primary", "reasoning_content": "summary",
-                     RESPONSES_REPLAY: {"encrypted_content": "opaque"}},
-                    {"role": "tool", "tool_call_id": "call_1", "content": "verified"}]
+    def model(self, *routes, **options):
+        router = Router(self.path, routes, **options)
+        return RoutedModel(router, self.workspace)
 
-        reply, usage = switcher.complete(messages, [], project="/project/child")
+    def status(self, model):
+        return model.status("/project")
 
-        self.assertEqual(reply["content"], "verified")
-        self.assertEqual(usage["route"], "fallback")
-        self.assertEqual(usage["route_attempts"][0]["route"], "primary")
-        self.assertIn(RESPONSES_REPLAY, primary.complete.call_args.args[0][0])
-        sent = fallback.complete.call_args.args[0]
-        self.assertEqual(sent[0]["tool_calls"], [call])
-        self.assertEqual(sent[1], messages[1])
-        self.assertNotIn(RESPONSES_REPLAY, sent[0])
-        self.assertNotIn("reasoning_content", sent[0])
-        restored = RoutedModel(Router(self.state, routes)).status("/project")
-        self.assertEqual(restored["active"], "fallback")
-        limited = restored["routes"][0]
-        self.assertEqual(limited["cooldown_reason"], code)
-        self.assertIsNone(limited["remaining_percent"])
-        self.assertGreater(limited["cooldown_until"], time.time())
+    def test_the_first_route_serves_and_records_usage(self):
+        first, second = FakeModel(), FakeModel()
+        model = self.model(route("first", first), route("second", second))
+        reply, usage = model.complete([{"role": "user", "content": "hi"}], [], project="/project")
+        self.assertEqual(reply["content"], "ok")
+        self.assertEqual(usage["route"], "first")
+        self.assertEqual(usage["context_window"], 64_000)
+        self.assertEqual(usage["route_attempts"], [])
+        self.assertEqual([call[0] for call in second.calls], [])
+        self.assertEqual(self.status(model)["routes"][0]["usage_today"]["calls"], 1)
 
-    def test_wait_uses_persisted_earliest_deadline(self):
-        routes = [
-            Route("primary", model(InsufficientBalance("limit", retry_after=20))),
-            Route("fallback", model(InsufficientBalance("limit", retry_after=10)), priority=1),
-        ]
+    def test_a_failure_cools_the_entry_for_one_interval_then_falls_through(self):
+        first = FakeModel(error=ModelError("upstream 500", status=500, code="server_error"))
+        second = FakeModel()
+        model = self.model(route("first", first), route("second", second))
         before = time.time()
-        with self.assertRaises(RoutesWaiting) as error:
-            RoutedModel(Router(self.state, routes)).complete([], [])
-        self.assertAlmostEqual(error.exception.retry_at, before + 10, delta=1)
-        self.assertEqual(Router(self.state, routes).select("/").retry_at, error.exception.retry_at)
+        reply, usage = model.complete([], [], project="/project")
+        self.assertEqual(usage["route"], "second")
+        self.assertEqual(usage["route_attempts"][0]["entry"], "first")
+        self.assertEqual(usage["route_attempts"][0]["status"], 500)
+        self.assertEqual(usage["route_attempts"][0]["error_type"], "ModelError")
+        first_status = self.status(model)["routes"][0]
+        self.assertEqual(first_status["state"], "cooling")
+        self.assertIn("upstream 500", first_status["detail"])
+        self.assertGreaterEqual(first_status["cooldown_until"], before + RETRY_COOLDOWN_S)
 
-    def test_peak_wait_skips_deepseek_and_off_peak_uses_it(self):
-        peak = datetime(2026, 11, 27, 11, tzinfo=BEIJING).timestamp()
-        noon = datetime(2026, 11, 27, 12, tzinfo=BEIJING).timestamp()
-        subscription = model()
-        deepseek = model(({"role": "assistant", "content": "resumed"}, {}))
-        with patch("praxis2.routed_model.time.time", return_value=peak) as clock:
-            router = Router(self.state, [Route("subscription", subscription),
-                                          Route("DeepSeek", deepseek, tier=3, off_peak_only=True)],
-                            clock=clock)
-            router.cooldown("subscription", noon + 3600)
-            switcher = RoutedModel(router)
-            with self.assertRaises(RoutesWaiting) as waiting:
-                switcher.complete([], [])
-            self.assertEqual(waiting.exception.available_at, noon)
-            subscription.complete.assert_not_called()
-            deepseek.complete.assert_not_called()
-            clock.return_value = noon
-            self.assertEqual(switcher.complete([], [])[1]["route"], "DeepSeek")
-            deepseek.complete.assert_called_once()
+    def test_auth_and_balance_failures_only_change_the_label(self):
+        cases = [
+            (CredentialsUnavailable("no key"), "auth_failed"),
+            (ModelError("expired", status=401), "auth_failed"),
+            (ModelError("forbidden", status=403), "auth_failed"),
+            (InsufficientBalance("empty"), "balance_low"),
+            (ModelError("no such model", status=404), "model_missing"),
+            (ModelError("bad model", code="model_not_found"), "model_missing"),
+            (ModelTransportError("socket closed"), "cooling"),
+        ]
+        for error, expected in cases:
+            with self.subTest(expected):
+                self.assertEqual(failure_state(error), expected)
 
-    def test_wait_rechecks_shared_routing_without_probing_a_cooled_account(self):
-        primary = model()
-        fallback = model(({"role": "assistant", "content": "resumed"}, {}))
-        routes = [Route("primary", primary), Route("fallback", fallback, priority=1, reserve=15)]
-        router = Router(self.state, routes)
-        switcher = RoutedModel(router)
-        now = time.time()
-        router.cooldown("primary", now + 7200)
-        router.observe("fallback", [QuotaWindow(0, now + 3600, now, "weekly")])
-        with self.assertRaises(RoutesWaiting) as error:
-            switcher.complete([], [])
-        self.assertAlmostEqual(error.exception.retry_at, now + 900, delta=1)
-        self.assertEqual(router.select("/").retry_at, now + 3600)
+    def test_every_failure_is_one_cooldown_without_a_special_branch(self):
+        for index, error in enumerate((CredentialsUnavailable("no key"), InsufficientBalance("empty"))):
+            with self.subTest(type(error).__name__):
+                model = self.model(route(f"only-{index}", FakeModel(error=error),
+                                         account=f"account-{index}"))
+                with self.assertRaises(RoutesWaiting) as blocked:
+                    model.complete([], [], project="/project")
+                attempts = blocked.exception.usage["route_attempts"]
+                self.assertEqual(attempts[0]["error_type"], type(error).__name__)
+                self.assertEqual(blocked.exception.state, failure_state(error))
+                self.assertEqual(self.status(model)["routes"][0]["state"], failure_state(error))
 
-        Router(self.state, routes).observe("fallback", [QuotaWindow(40, now + 3600, now + 1, "weekly")])
-        self.assertEqual(switcher.complete([], [])[1]["route"], "fallback")
-        primary.complete.assert_not_called()
+    def test_all_entries_failing_waits_one_interval_and_keeps_the_last_detail(self):
+        first = FakeModel(error=ModelError("first broke", status=500))
+        second = FakeModel(error=ModelError("second broke", status=502))
+        model = self.model(route("first", first), route("second", second))
+        before = time.time()
+        with self.assertRaises(RoutesWaiting) as blocked:
+            model.complete([], [], project="/project")
+        error = blocked.exception
+        self.assertEqual(error.entry, "second")
+        self.assertIn("second broke", error.detail)
+        self.assertEqual(error.state, "cooling")
+        self.assertGreaterEqual(error.retry_at, before + RETRY_COOLDOWN_S)
+        self.assertEqual([attempt["entry"] for attempt in error.usage["route_attempts"]], ["first", "second"])
 
-    def test_local_recheck_leaves_earlier_route_deadlines_in_place(self):
-        now = 1000
-        with patch("praxis2.routed_model.time") as clock:
-            clock.time.return_value = now
-            unknown = RoutedModel.waiting(Selection(None, now + 3600), [])
-            soon = RoutedModel.waiting(Selection(None, now + 10, available_at=now + 3600), [])
-        self.assertEqual(unknown.retry_at, now + 60)
-        self.assertEqual(soon.retry_at, now + 10)
-        self.assertEqual(soon.available_at, now + 3600)
+    def test_an_entry_that_waits_for_off_peak_is_tried_again_next_round(self):
+        off_peak = RoutesWaiting(time.time() + 60, available_at=time.time() + 60)
+        first = FakeModel(error=off_peak)
+        second = FakeModel()
+        model = self.model(route("cheap", first, off_peak_only=True), route("paid", second))
+        reply, usage = model.complete([], [], project="/project")
+        self.assertEqual(usage["route"], "paid")
+        self.assertEqual(usage["route_attempts"], [])
+        self.assertIsNone(self.status(model)["routes"][0]["cooldown_until"])
 
-    def test_peak_boundary_during_credential_lookup_defers_the_request(self):
-        peak = datetime(2026, 11, 27, 14, tzinfo=BEIJING).timestamp()
-        evening = datetime(2026, 11, 27, 18, tzinfo=BEIJING).timestamp()
-        clock = Mock(return_value=peak - 0.1)
+    def test_entries_sharing_a_credential_share_one_cooldown(self):
+        failure = ModelError("denied", status=403)
+        model = self.model(route("first", FakeModel(error=failure), account="shared"),
+                           route("second", FakeModel(), account="shared"))
+        with self.assertRaises(RoutesWaiting):
+            model.complete([], [], project="/project")
+        selection = model.router.select(model.workspace + "/project")
+        self.assertIsNone(selection.route)
+        self.assertGreater(selection.retry_at, time.time())
 
-        def read_key():
-            clock.return_value = peak
-            return "fixture"
+    def test_draining_stops_the_round_without_a_cooldown(self):
+        model = self.model(route("only", FakeModel()))
+        with self.assertRaises(RoutesWaiting) as blocked:
+            model.complete([], [], project="/project", can_attempt=lambda: False)
+        self.assertTrue(blocked.exception.draining)
+        self.assertEqual(self.status(model)["routes"][0]["usage_today"]["calls"], 0)
 
-        deepseek = Model(base_url="https://api.deepseek.com", off_peak_only=True, credential_supplier=read_key)
-        router = Router(self.state, [Route("DeepSeek", deepseek, off_peak_only=True)], clock=clock)
-        with patch("praxis2.model.time.time", clock), \
-                patch("praxis2.model.urlopen", side_effect=AssertionError("Peak request reached the network")):
-            with self.assertRaises(RoutesWaiting) as waiting:
-                RoutedModel(router).complete([], [])
-            self.assertEqual(waiting.exception.available_at, evening)
-            self.assertIsNone(waiting.exception.usage)
-            self.assertIsNone(router.status("/")["routes"][0]["cooldown_until"])
+    def test_an_edited_credential_clears_the_cooldown(self):
+        credential = Path(self.enterContext(TemporaryDirectory())) / "auth.json"
+        credential.write_text("{}", encoding="utf-8")
+        model = self.model(route("only", FakeModel(error=ModelError("denied", status=401))))
+        with patch.object(RoutedModel, "_credential_files", return_value={credential}):
+            model._credential_mtimes = model._credential_snapshot()
+            model.router.cooldown("only", time.time() + 300, state="auth_failed")
+            model.refresh_credentials()
+            self.assertEqual(self.status(model)["routes"][0]["state"], "auth_failed")
+            self.assertIsNotNone(self.status(model)["routes"][0]["cooldown_until"])
+            model._credential_mtimes = model._credential_snapshot()
+            time.sleep(0.01)
+            credential.write_text('{"deepseek": {"key": "new"}}', encoding="utf-8")
+            model.refresh_credentials()
+            status = self.status(model)["routes"][0]
+            self.assertIsNone(status["cooldown_until"])
+            self.assertEqual(status["state"], "ready")
 
-    def test_invalid_requests_do_not_fall_through_or_go_to_paid_route(self):
-        primary = model(ModelError("invalid", status=422))
-        fallback = model(({"role": "assistant", "content": "unused"}, {}))
-        paid = model(({"role": "assistant", "content": "unused"}, {}))
-        routes = [Route("primary", primary), Route("fallback", fallback, priority=1),
-                  Route("paid", paid, automatic=False)]
-        switcher = RoutedModel(Router(self.state, routes))
-        with self.assertRaisesRegex(ModelError, "invalid"):
-            switcher.complete([], [])
-        fallback.complete.assert_not_called()
-        paid.complete.assert_not_called()
-        switcher.choose("/", "paid")
-        self.assertEqual(switcher.complete([], [])[1]["route"], "paid")
+    def test_a_known_reset_sleeps_longer_than_one_interval(self):
+        selection = type("Selection", (), {"route": None, "retry_at": time.time() + 60,
+                                           "available_at": time.time() + 3600,
+                                           "state": "quota_exhausted"})()
+        before = time.time()
+        waiting = RoutedModel.waiting(selection, [])
+        self.assertEqual(waiting.state, "quota_exhausted")
+        self.assertEqual(waiting.available_at, selection.available_at)
+        self.assertLessEqual(waiting.retry_at, before + 900)
+        self.assertLessEqual(waiting.retry_at, before + 61)
 
-    def test_quota_feed_applies_85_percent_reserve_before_request(self):
-        primary = model(({"role": "assistant", "content": "unused"}, {}))
-        fallback = model(({"role": "assistant", "content": "verified"}, {}))
-        routes = [Route("primary", primary, reserve=15), Route("fallback", fallback, priority=1)]
-        feed = self.state.with_name("feed.json")
-        now = time.time()
-        feed.write_text(json.dumps({"primary": [
-            {"scope": "subscription", "used_percent": 85, "observed_at": now, "reset_at": now + 100},
-            {"scope": "request_rate", "used_percent": 0, "observed_at": now},
-        ]}), encoding="utf-8")
-        switcher = RoutedModel(Router(self.state, routes), quota_file=feed)
-        self.assertEqual(switcher.complete([], [])[1]["route"], "fallback")
-        self.assertEqual(switcher.status()["routes"][0]["remaining_percent"], 15)
-        primary.complete.assert_not_called()
+    def test_waiting_without_a_known_reset_uses_the_retry_interval(self):
+        selection = type("Selection", (), {"route": None, "retry_at": None, "available_at": None,
+                                           "state": None})()
+        before = time.time()
+        waiting = RoutedModel.waiting(selection, [])
+        self.assertEqual(waiting.state, "cooling")
+        self.assertGreaterEqual(waiting.retry_at, before + RETRY_COOLDOWN_S)
 
-    def test_quota_feed_retries_same_revision_after_io_failure(self):
-        feed = self.state.with_name("feed.json")
-        feed.write_text(json.dumps({"primary": [{
-            "scope": "subscription", "name": "weekly",
-            "used_percent": 80, "observed_at": time.time(),
-        }]}), encoding="utf-8")
-        route = Route("primary", model(), reserve=15, require_quota=True,
-                      quota_window_names=("weekly",))
-        switcher = RoutedModel(Router(self.state, [route]), quota_file=feed)
-        with patch.object(Path, "read_text", side_effect=OSError("transient")), self.assertLogs(
-                "praxis2.routed_model", level="WARNING"):
-            self.assertFalse(switcher.status()["routes"][0]["eligible"])
-        route_status = switcher.status()["routes"][0]
-        self.assertTrue(route_status["eligible"])
-        self.assertEqual(route_status["remaining_percent"], 20)
+    def test_choosing_an_entry_pins_the_project_to_it(self):
+        model = self.model(route("first", FakeModel()), route("second", FakeModel()))
+        status = model.choose("/project", "second")
+        self.assertEqual(status["manual"], "second")
+        self.assertEqual(model.router.select(model.workspace + "/project").route.label, "second")
+        self.assertIsNone(model.choose("/project", None)["manual"])
 
-    def test_invalid_account_snapshot_preserves_the_previous_reserve(self):
-        feed = self.state.with_name("feed.json")
-        switcher = RoutedModel(Router(self.state, [Route("primary", model(), reserve=15)]),
-                               quota_file=feed)
-        now = time.time()
-        weekly = {"scope": "subscription", "name": "weekly", "used_percent": 85, "observed_at": now}
-        monthly = {**weekly, "name": "monthly", "used_percent": 30}
-        feed.write_text(json.dumps({"primary": [weekly, monthly]}))
-        self.assertFalse(switcher.status()["routes"][0]["eligible"])
-        for corrupt in ({"used_percent": "corrupt"}, {"reset_at": 10 ** 400}):
-            with self.subTest(field=next(iter(corrupt))):
-                feed.write_text(json.dumps({"primary": [{**weekly, **corrupt}, monthly]}))
-                with self.assertLogs("praxis2.routed_model", level="WARNING"):
-                    route = switcher.status()["routes"][0]
-                self.assertEqual(route["remaining_percent"], 15)
-                self.assertFalse(route["eligible"])
-        newer = {**weekly, "observed_at": now + 1, "used_percent": 10}
-        for ambiguous in ([newer, {**newer, "used_percent": 20}],
-                          [newer, {**monthly, "name": None}],
-                          [newer, {**monthly, "name": "wekly"}]):
-            with self.subTest(ambiguous=ambiguous):
-                feed.write_text(json.dumps({"primary": ambiguous}))
-                with self.assertLogs("praxis2.routed_model", level="WARNING"):
-                    route = switcher.status()["routes"][0]
-                self.assertEqual(route["remaining_percent"], 15)
-                self.assertFalse(route["eligible"])
+    def test_recheck_wait_reports_a_hold_without_consuming_a_probe(self):
+        model = self.model(route("only", FakeModel(error=ModelError("down", status=500))))
+        with self.assertRaises(RoutesWaiting):
+            model.complete([], [], project="/project")
+        waiting = model.recheck_wait("/project")
+        self.assertIsInstance(waiting, RoutesWaiting)
+        self.assertEqual(self.status(model)["routes"][0]["usage_today"]["calls"], 0)
 
-    def test_quota_feed_rechecks_while_a_project_is_held_until_reset(self):
-        primary = model(({"role": "assistant", "content": "resumed"}, {}))
-        feed = self.state.with_name("feed.json")
-        router = Router(self.state, [Route("primary", primary, reserve=15)])
-        switcher = RoutedModel(router, quota_file=feed)
-        now = time.time()
-        weekly = {"scope": "subscription", "name": "weekly", "used_percent": 85,
-                  "observed_at": now, "reset_at": now + 3600}
-        feed.write_text(json.dumps({"primary": [weekly]}))
+    def test_recheck_wait_returns_none_once_a_route_is_ready(self):
+        model = self.model(route("only", FakeModel()))
+        self.assertIsNone(model.recheck_wait("/project"))
 
-        with self.assertRaises(RoutesWaiting) as error:
-            switcher.complete([], [])
-        self.assertAlmostEqual(error.exception.retry_at, now + 900, delta=1)
-        self.assertEqual(router.select("/").retry_at, now + 3600)
-        primary.complete.assert_not_called()
+    def test_only_subscription_windows_are_recorded(self):
+        model = self.model(route("metered", FakeModel(), quota_window_names=("weekly",), reserve=10))
+        model.observe("metered", [
+            {"scope": "subscription", "name": "weekly", "used_percent": 20},
+            {"scope": "account", "name": "weekly", "used_percent": 90},
+            {"scope": "subscription", "name": "weekly", "used_percent": "20"},
+            {"scope": "subscription", "name": "daily", "used_percent": 50},
+        ])
+        status = self.status(model)["routes"][0]
+        self.assertEqual([window["name"] for window in status["windows"]], ["weekly"])
+        self.assertEqual(status["remaining_percent"], 80)
 
-        feed.write_text(json.dumps({"primary": [{**weekly, "used_percent": 70, "observed_at": now + 1}]}))
-        self.assertEqual(switcher.complete([], [])[0]["content"], "resumed")
+    def test_reasoning_is_replayed_only_by_the_route_that_produced_it(self):
+        messages = [{"role": "assistant", "content": "x", "reasoning_content": "why", REASONING_ROUTE: "first",
+                     RESPONSES_REPLAY: {"id": "r"}}]
+        native_keep = FakeModel()
+        native_keep.replay, native_keep.mode = "native", "keep"
+        strip_keep = FakeModel()
+        model = self.model(route("first", native_keep), route("second", strip_keep))
+        first, second = model.router.routes["first"], model.router.routes["second"]
+        self.assertEqual(RoutedModel.input_for(first, messages),
+                         [{"role": "assistant", "content": "x", "reasoning_content": "why",
+                           RESPONSES_REPLAY: {"id": "r"}}])
+        self.assertEqual(RoutedModel.input_for(second, messages), [{"role": "assistant", "content": "x"}])
 
-    def test_quota_feed_fills_missing_windows_without_replacing_newer_limit(self):
-        feed = self.state.with_name("feed.json")
-        router = Router(self.state, [Route("plan", model())])
-        switcher = RoutedModel(router, quota_file=feed)
-        now = time.time()
-        window = {"scope": "subscription", "observed_at": now, "reset_at": now + 3600}
-        switcher.observe("plan", [{**window, "name": "5-hour", "used_percent": 100,
-                                    "observed_at": now + 1}])
-        feed.write_text(json.dumps({"plan": [
-            {**window, "name": "5-hour", "used_percent": 40},
-            {**window, "name": "weekly", "used_percent": 30},
-            {**window, "name": "monthly", "used_percent": 20},
-        ]}))
-        route = switcher.status()["routes"][0]
-        self.assertEqual({item["name"]: item["remaining_percent"] for item in route["windows"]},
-                         {"5-hour": 0, "weekly": 70, "monthly": 80})
-        self.assertFalse(route["eligible"])
+    def test_spending_holds_follow_official_entries_only(self):
+        official = FakeModel()
+        official.official = True
+        model = self.model(route("metered", official), route("plan", FakeModel()))
+        self.assertEqual(model.spending_holds(), {})
+        model.paid_retry_at = lambda: time.time() + 600
+        holds = model.spending_holds()
+        self.assertEqual(list(holds), ["metered"])
 
-    def test_drain_defers_fallback_after_the_current_request(self):
-        primary = model(InsufficientBalance("limit", retry_after=20))
-        fallback = model(({"role": "assistant", "content": "unused"}, {}))
-        routes = [Route("primary", primary), Route("fallback", fallback, priority=1)]
-        switcher = RoutedModel(Router(self.state, routes))
-        allowed = iter([True, False])
-        with self.assertRaisesRegex(RoutesWaiting, "draining") as error:
-            switcher.complete([], [], can_attempt=lambda: next(allowed))
-        self.assertEqual(error.exception.usage["route_attempts"][0]["route"], "primary")
-        fallback.complete.assert_not_called()
+    def test_status_reports_holds_for_official_entries(self):
+        official = FakeModel()
+        official.official = True
+        model = self.model(route("metered", official))
+        model.paid_retry_at = lambda: time.time() + 600
+        status = self.status(model)["routes"][0]
+        self.assertFalse(status["eligible"])
+        self.assertEqual(status["state"], "cooling")
+
+    def test_usage_cost_is_recorded_in_nano_yuan_for_official_pricing(self):
+        evening = datetime(2026, 11, 27, 20, tzinfo=BEIJING).timestamp() * 1000
+        model = self.model(route("deepseek", FakeModel(usage={
+            "pricing_model": "flash", "cache_hit_tokens": 0, "cache_miss_tokens": 0,
+            "completion_tokens": 1_000_000, "provider_created_ms": evening})))
+        model.complete([], [], project="/project")
+        usage = self.status(model)["routes"][0]["usage_today"]
+        self.assertEqual(usage["tokens"], 1_000_000)
+        self.assertGreater(usage["nano"], 0)
+
+
+class DayBoundaryTest(TestCase):
+    def test_a_new_day_starts_a_fresh_ledger(self):
+        day = datetime(2026, 11, 27, 23, 59, tzinfo=BEIJING).timestamp()
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        router = Router(Path(directory.name) / "routing.json", [route("only", FakeModel())], clock=lambda: day)
+        router.observe_usage("only", tokens=10)
+        self.assertEqual(router.status("p")["routes"][0]["usage_today"]["tokens"], 10)

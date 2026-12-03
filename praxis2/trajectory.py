@@ -1,13 +1,12 @@
 """Append-only JSONL with a hot suffix and byte offsets for older rows."""
 
+import errno
+import json
 from array import array
 from bisect import bisect_left
 from collections import deque
-from datetime import datetime, timezone
-import errno
-import json
+from datetime import UTC, datetime
 from os import SEEK_END
-
 
 TURN_BOUNDARIES = frozenset({"usage", "error", "tools_started"})
 
@@ -138,7 +137,7 @@ class Trajectory:
                 except (ValueError, UnicodeError):
                     if stream.read(1):
                         raise ValueError(f"Invalid interior trajectory record in {self.path} at byte {start}.") from None
-                    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S-%f")
+                    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%S-%f")
                     self.path.with_name(f"interrupted-tail-{stamp}.txt").write_bytes(chunk)
                     stream.truncate(start)
                     return

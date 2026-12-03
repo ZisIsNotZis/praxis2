@@ -2,7 +2,6 @@
 
 from datetime import datetime, time, timedelta, timezone
 
-
 BEIJING = timezone(timedelta(hours=8))
 PEAK = ((time(9), time(12)), (time(14), time(18)))
 # Nationwide statutory dates under State Council Order 795. Do not assume

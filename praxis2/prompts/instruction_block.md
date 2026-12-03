@@ -1,0 +1,4 @@
+{path}
+{fence}
+{instructions}
+{fence}

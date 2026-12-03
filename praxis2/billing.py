@@ -4,7 +4,6 @@ from datetime import datetime
 
 from .deepseek_tariff import BEIJING, STATUTORY_DAYS, next_off_peak
 
-
 FLASH = {"deepseek-flash", "deepseek-v4-flash", "deepseek-v4-flash-vision-exp"}
 TOKEN_RATES = {"flash": (40, 2_000, 8_000), "pro": (300, 9_000, 27_000)}
 TOKEN_PARTS = ("input_hit", "input_miss", "output")

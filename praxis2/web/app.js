@@ -591,6 +591,45 @@ function usageLink(url, label) {
   link.textContent = label;
   return link;
 }
+const ROUTE_STATES = {
+  ready: "ready", active: "in use", waiting_off_peak: "off-peak only", cooling: "cooling down",
+  quota_exhausted: "quota used up", quota_low: "quota reserved", balance_low: "balance below reserve",
+  auth_failed: "sign-in or key rejected", model_missing: "model unavailable",
+  daily_cap: "daily limit reached", unconfigured: "setup needed", disabled: "off",
+};
+function routeTime(seconds) {
+  return new Date(seconds * 1000).toLocaleTimeString([], {hour: "2-digit", minute: "2-digit"});
+}
+function routeLine(route, percent) {
+  const parts = [route.label, ROUTE_STATES[route.state] || route.state || "unknown"];
+  if (route.remaining_percent != null) parts.push("quota " + percent.format(route.remaining_percent) + "%");
+  if (route.balance_cny != null) parts.push("¥" + percent.format(route.balance_cny));
+  else if (route.balance_error) parts.push("balance unknown");
+  const usage = route.usage_today || {};
+  if (usage.calls) parts.push(usage.calls + (usage.calls === 1 ? " call" : " calls") + " today");
+  if (usage.tokens) parts.push(percent.format(usage.tokens / 1000) + "k output today");
+  const when = route.available_at ?? route.retry_at ?? route.cooldown_until;
+  if (!route.eligible && when != null) parts.push("retry " + routeTime(when));
+  if (!route.eligible && route.off_peak_at != null) parts.push("off-peak " + routeTime(route.off_peak_at));
+  if (route.detail) parts.push(String(route.detail).slice(0, 60));
+  return parts.join(" · ");
+}
+function routeTitle(route, percent) {
+  const lines = [route.label + " · " + (ROUTE_STATES[route.state] || route.state || "unknown")];
+  for (const window of route.windows || []) {
+    lines.push(window.name + " " + (window.remaining_percent == null ? "unknown"
+      : percent.format(window.remaining_percent) + "%")
+      + (window.reset_at ? " (resets " + new Date(window.reset_at * 1000).toLocaleString() + ")" : "")
+      + (window.fresh ? "" : " (stale reading)"));
+  }
+  if (route.reserve > 0) lines.push("Keep " + percent.format(route.reserve) + "% of the smallest window");
+  if (route.reserve_cny > 0) lines.push("Keep at least ¥" + percent.format(route.reserve_cny));
+  if (route.daily_cny > 0) lines.push("Daily spend cap ¥" + percent.format(route.daily_cny));
+  if (route.daily_calls > 0) lines.push("Daily request cap " + route.daily_calls);
+  if (route.daily_tokens > 0) lines.push("Daily output token cap " + route.daily_tokens);
+  if (route.detail) lines.push(route.detail);
+  return lines.join("\n");
+}
 async function refreshBalance() {
   const node = byId("account-balance");
   const path = selected;
@@ -599,103 +638,31 @@ async function refreshBalance() {
     if (path !== selected) return;
     node.hidden = !data.supported;
     if (!data.supported) return;
-    if (data.provider === "auto") {
+    if (data.provider === "entries") {
       const select = document.createElement("select");
       select.setAttribute("aria-label", "Project model route");
       const automatic = document.createElement("option");
       automatic.value = "";
-      // Static files can update while an older server is still draining.
-      const next = "next_route" in data ? data.next_route : data.routes
-        .filter(route => route.automatic && route.eligible)
-        .sort((a, b) => (a.tier ?? 0) - (b.tier ?? 0)
-          || Number(b.active) - Number(a.active) || a.priority - b.priority)[0]?.label;
+      const next = "next_route" in data ? data.next_route
+        : data.routes.find(route => route.eligible)?.label;
       automatic.textContent = data.manual ? "Auto"
         : next === data.active && next ? "Auto · " + next
         : next ? "Auto · Next: " + next
-        : "Auto · Waiting";
+        : data.routes.length ? "Auto · Waiting for any entry" : "Auto · No providers configured";
       select.append(automatic);
-      const windowLabels = new Map([["5-hour", "5 hours"], ["weekly", "Week"], ["monthly", "Month"]]);
-      const percent = new Intl.NumberFormat(undefined, { maximumFractionDigits: 1 });
+      const percent = new Intl.NumberFormat(undefined, {maximumFractionDigits: 1});
       for (const route of data.routes) {
         const item = document.createElement("option");
         item.value = route.label;
-        let remaining = route.remaining_percent == null
-          ? (route.windows || []).some(window => !window.fresh) ? "Quota reading expired" : "Quota unknown"
-          : "Remaining " + percent.format(route.remaining_percent) + "%";
-        const windows = new Map((route.windows || []).map(window => [window.name, window]));
-        const expected = route.expected_windows || [];
-        const names = [...windowLabels.keys()].filter(name => windows.has(name) || expected.includes(name));
-        const exhaustedText = window => "0% (exhausted, resets "
-          + new Date(window.reset_at * 1000).toLocaleString() + ")";
-        if (names.length) {
-          remaining = names.map(name => {
-            const window = windows.get(name);
-            if (window?.exhausted) {
-              return windowLabels.get(name) + " " + exhaustedText(window);
-            }
-            if (window?.fresh === false && window.reset_at != null && window.reset_at <= Date.now() / 1000) {
-              return windowLabels.get(name) + " reset time passed; awaiting reading";
-            }
-            const reading = windowLabels.get(name) + " " + (window?.fresh === false
-              ? "Expired" : window?.remaining_percent == null
-                ? "Unknown" : percent.format(window.remaining_percent) + "%");
-            return window?.fresh && window.reset_at != null
-              ? reading + " (resets " + new Date(window.reset_at * 1000).toLocaleString() + ")"
-              : reading;
-          }).join(" / ");
-        }
-        const exhausted = (route.windows || []).filter(window => window.exhausted);
-        const unnamedExhaustion = exhausted.filter(window => !names.includes(window.name));
-        if (unnamedExhaustion.length) {
-          remaining += " · " + unnamedExhaustion.map(window =>
-            (windowLabels.get(window.name) || "Unnamed window") + " " + exhaustedText(window)
-          ).join(" / ");
-        }
-        if (route.balance) {
-          const amounts = (route.balance.balances || []).map(item => item.currency + " " + item.total_balance);
-          const balanceErrors = {
-            credentials_unavailable: "DeepSeek credentials missing",
-            credentials_rejected: "DeepSeek rejected balance authorization",
-            query_failed: "Balance query failed"
-          };
-          remaining = amounts.length ? "Balance " + amounts.join(" / ")
-            : balanceErrors[route.balance.error] || "Balance unknown";
-          if (amounts.length && route.balance.stale) remaining += " (last reading)";
-          if (amounts.length && route.balance.available === false) remaining += " (provider reports unavailable)";
-        }
-        if (expected.some(name => !windows.get(name)?.fresh && !windows.get(name)?.exhausted)) {
-          if (route.label === "ChatGPT") remaining += " · Verified weekly reading unavailable";
-          if (route.label.startsWith("Volcengine (")) remaining += " · Account quota reading unavailable";
-        }
-        if (route.cooldown_reason === "subscription_sharing_usage_limit_exceeded") {
-          remaining += " · Shared app limit reached";
-        }
-        const knownRetry = route.available_at ?? route.cooldown_until;
-        const retryAt = knownRetry ?? route.retry_at;
-        const missingRequiredReading = route.remaining_percent == null || expected.some(name => {
-          const window = windows.get(name);
-          return !window?.fresh || window.remaining_percent == null;
-        });
-        if (route.automatic && route.reserve > 0) {
-          remaining += " · Reserve " + percent.format(route.reserve) + "%";
-          if (missingRequiredReading) {
-            remaining += route.require_quota ? " (requires a fresh reading)" : " (unverified without a reading)";
-          }
-        }
-        const heldForReserve = route.reserve_held ?? (!data.manual && route.automatic && route.reserve > 0
-          && route.remaining_percent != null && route.remaining_percent <= route.reserve);
-        const waitLabel = route.spending_hold_until ? "Spend limit" : route.off_peak_at ? "Peak"
-          : heldForReserve && !route.cooldown_until && !exhausted.length ? "Reserved" : "Waiting";
-        const retryLabel = knownRetry != null ? "Known retry: " : "Next check: ";
-        item.textContent = route.label + " · " + remaining
-          + (retryAt ? " · " + waitLabel + " · " + retryLabel + new Date(retryAt * 1000).toLocaleString() : "");
+        item.textContent = routeLine(route, percent);
+        item.title = routeTitle(route, percent);
         select.append(item);
       }
       select.value = data.manual || "";
       select.addEventListener("change", async () => {
         select.disabled = true;
         try {
-          await api("routes", { path, route: select.value || null });
+          await api("routes", {path, route: select.value || null});
         } catch (error) {
           showError(error);
         } finally {
@@ -704,12 +671,7 @@ async function refreshBalance() {
       });
       node.replaceChildren(select);
       if (data.usage_url) node.append(" ", usageLink(data.usage_url, "ChatGPT usage"));
-      if (data.routes.some(route => route.label.startsWith("Volcengine ("))) {
-        node.append(" ", usageLink(
-          "https://ark.volcengine.com/region:cn-beijing/openManagement?advancedActiveKey=subscribe",
-          "Volcengine usage"));
-      }
-      node.title = "View configured accounts and quotas or pin a model route";
+      node.title = "Provider entries, their state and today's spend. Pin one to keep this project on it.";
       return;
     }
     if (data.provider === "chatgpt") {

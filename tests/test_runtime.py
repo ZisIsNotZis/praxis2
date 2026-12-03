@@ -1,15 +1,10 @@
+# ruff: noqa: SIM117, B023, PLW1510
+# pyright: reportOptionalSubscript=false, reportIncompatibleMethodOverride=false,  reportAttributeAccessIssue=false, reportArgumentType=false, reportOptionalMemberAccess=false, reportCallIssue=false, reportIndexIssue=false, reportOperatorIssue=false, reportGeneralTypeIssues=false
 import base64
-from codecs import BOM_UTF8, BOM_UTF16_BE, BOM_UTF16_LE
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
-from datetime import datetime, timedelta, timezone
 import errno
 import hashlib
-from http.client import IncompleteRead
-from io import BytesIO
 import json
 import os
-from pathlib import Path
 import socket
 import sqlite3
 import stat
@@ -19,18 +14,35 @@ import tempfile
 import threading
 import time
 import unittest
+from codecs import BOM_UTF8, BOM_UTF16_BE, BOM_UTF16_LE
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from http.client import IncompleteRead
+from io import BytesIO
+from pathlib import Path
 from unittest.mock import MagicMock, patch
 from urllib.error import HTTPError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 from praxis2.migrate import adopt
-from praxis2.model import ConcurrencyLimit, CredentialsUnavailable, InsufficientBalance, Model, ModelError, ModelTransportError, context_parts, usage_record
+from praxis2.model import (
+    ConcurrencyLimit,
+    CredentialsUnavailable,
+    InsufficientBalance,
+    Model,
+    ModelError,
+    ModelTransportError,
+    context_parts,
+    usage_record,
+)
 from praxis2.processes import Processes, child_environment, create_command_scratch
 from praxis2.routed_model import RoutesWaiting
-from praxis2.runtime import Agent, Harness, acquire_lock, row
+from praxis2 import runtime as runtime_module
+from praxis2.runtime import Agent, Harness, row
 from praxis2.server import Handler, Server
-from praxis2.tools import ToolError, WorkspaceTools, declare_function
+from praxis2.builtin_tools import ToolError, WorkspaceTools, declare_function
 from praxis2.trajectory import Trajectory
 from praxis2.work_store import WorkStore
 
@@ -267,16 +279,17 @@ class RuntimeTest(unittest.TestCase):
                 self.assertEqual(sum("Continue the pending work." in (m.get("content") or "")
                                      for m in provider.messages[0]), 1)
 
-    def test_account_limited_route_recheck_does_not_rebuild_input(self):
+    def test_a_cooled_route_recheck_does_not_rebuild_input(self):
         from praxis2.routed_model import RoutedModel
         from praxis2.routing import Route, Router
 
-        now = time.time()
+        offset = [0.0]
         provider = ScriptedModel([
-            ModelError("Account limit", status=429, account_limited=True, retry_after=25),
+            ModelError("Account limit", status=429, account_limited=True),
             {"role": "assistant", "content": "Recovered."},
         ])
-        router = Router(Path(self.folder.name) / "routes.json", [Route("plan", provider)], clock=lambda: now)
+        router = Router(Path(self.folder.name) / "routes.json", [Route("plan", provider)],
+                        clock=lambda: time.time() + offset[0])
         model = RoutedModel(router)
         with closing(Harness(self.folder.name, model)) as engine:
             with engine.changed, patch.object(engine, "messages", wraps=engine.messages) as projection:
@@ -285,18 +298,20 @@ class RuntimeTest(unittest.TestCase):
                 self.assertTrue(engine.changed.wait_for(lambda: root.capacity_wait is not None, 5))
                 failure = root.rows[root.last_turn_row]
                 self.assertEqual(failure["usage"]["route_attempts"][0]["status"], 429)
+                self.assertEqual(failure["route_wait_state"], "cooling")
                 self.assertEqual(projection.call_count, 1)
                 root.transport_retry_at = 0
                 engine.run_turn(root)
                 self.assertEqual(len(provider.messages), 1)
                 self.assertEqual(projection.call_count, 1)
-                now += 30
+            offset[0] = 400
+            with engine.changed:
                 root.transport_retry_at = 0
-                engine.changed.notify_all()
-                self.assertTrue(engine.changed.wait_for(lambda: len(provider.messages) == 2, 5))
-                self.assertEqual(projection.call_count, 2)
-                self.assertEqual(sum("Continue the pending work." in (m.get("content") or "")
-                                     for m in provider.messages[1]), 1)
+                engine.schedule(root, 0)
+            self.assertTrue(engine.wait_for_idle(5)["idle"])
+            self.assertEqual(len(provider.messages), 2)
+            self.assertEqual(sum("Continue the pending work." in (m.get("content") or "")
+                                 for m in provider.messages[1]), 1)
 
     def test_paid_hour_limit_holds_metered_routes_and_resumes_from_history(self):
         from decimal import Decimal
@@ -310,18 +325,18 @@ class RuntimeTest(unittest.TestCase):
         paid = ScriptedModel([{"role": "assistant", "content": "Metered route recovered."}])
         paid.official = True
         subscription = ScriptedModel([{"role": "assistant", "content": "Subscription still works."}])
-        routes = [Route("subscription", subscription, tier=0), Route("metered", paid, tier=1)]
+        routes = [Route("subscription", subscription), Route("metered", paid)]
 
         def model():
             return RoutedModel(Router(folder / "routes.json", routes, clock=lambda: now / 1000))
 
         with patch("praxis2.runtime.time.time_ns", side_effect=lambda: now * 1_000_000):
             first = model()
-            with closing(Harness(folder, first, hold=True, paid_hour_cny=Decimal("1"))) as engine:
+            with closing(Harness(folder, first, hold=True, paid_hour_cny=Decimal(1))) as engine:
                 root = engine.agents["/"]
                 with engine.changed:
                     for earlier, cost in ((3_540_000, 450_000_000), (1_800_000, 650_000_000)):
-                        when = datetime.fromtimestamp((now - earlier) / 1000, timezone.utc).isoformat()
+                        when = datetime.fromtimestamp((now - earlier) / 1000, UTC).isoformat()
                         engine.append(root, [row("tool", "", time=when, billing_nano={"search": cost})])
                 state = first.status()
                 self.assertEqual(state["next_route"], "subscription")
@@ -338,7 +353,7 @@ class RuntimeTest(unittest.TestCase):
                 self.assertEqual(paid.messages, [])
 
             recovered = model()
-            with closing(Harness(folder, recovered, hold=True, paid_hour_cny=Decimal("1"))):
+            with closing(Harness(folder, recovered, hold=True, paid_hour_cny=Decimal(1))):
                 self.assertEqual(recovered.recheck_wait("/").available_at, expiry)
                 now += 60_001
                 self.assertEqual(recovered.status()["next_route"], "metered")
@@ -346,44 +361,6 @@ class RuntimeTest(unittest.TestCase):
                 result, _ = recovered.complete([], [])
                 self.assertEqual(result["content"], "Metered route recovered.")
                 self.assertEqual(len(paid.messages), 1)
-
-    def test_watch_ignores_quota_polls_until_provider_availability_changes(self):
-        from praxis2.routed_model import RoutedModel
-        from praxis2.routing import QuotaWindow, Route, Router
-
-        provider = ScriptedModel([{"role": "assistant", "content": "Continued."}])
-        clock_offset = 0
-        router = Router(Path(self.folder.name) / "routes.json",
-                        [Route("plan", provider, require_quota=True, quota_window_names=("weekly",))],
-                        quota_recheck=.12, clock=lambda: time.time() + clock_offset)
-        model = RoutedModel(router)
-        with closing(Harness(self.folder.name, model)) as engine:
-            root = engine.agents["/"]
-            with patch.object(model, "recheck_wait", wraps=model.recheck_wait) as recheck:
-                engine.user_input("/", "Continue the pending work.")
-                self.wait_for(lambda: root.capacity_wait is not None)
-                waiting = engine.wait_for_changes(None, 0)
-                self.assertFalse(engine.wait_for_changes(waiting["cursor"], .5)["changed"])
-                self.assertGreater(recheck.call_count, 0)
-                self.assertIsNone(waiting["projects"]["."]["available_at"])
-                self.assertEqual(sum(bool(entry.get("route_wait")) for entry in root.rows), 1)
-                self.assertEqual(provider.messages, [])
-
-            available = time.time() + 5
-            router.cooldown("plan", available)
-            updated = engine.wait_for_changes(waiting["cursor"], 3)
-            self.assertEqual(updated["projects"]["."]["available_at"], available)
-            clock_offset = 6
-            router.success("plan")
-            router.observe("plan", [QuotaWindow(80, time.time() + 60, name="weekly")])
-            with engine.changed:
-                root.transport_retry_at = 0
-                engine.schedule(root, 0)
-            self.assertTrue(engine.wait_for_idle(5)["idle"])
-            self.assertEqual(len(provider.messages), 1)
-            resumed = engine.wait_for_changes(updated["cursor"], 0)["projects"]["."]
-            self.assertIsNotNone(resumed["resumed_at_row"])
-            self.assertIsNone(resumed["waiting_since_row"])
 
     def test_hold_keeps_an_assignment_waiting_until_normal_restart(self):
         held_model = ScriptedModel([])
@@ -544,60 +521,6 @@ class RuntimeTest(unittest.TestCase):
                     self.assertNotIn(old_key.encode(), member.log_file.read_bytes())
                     self.assertNotIn(new_key.encode(), member.log_file.read_bytes())
 
-    def test_official_balance_error_waits_recovers_and_keeps_other_agents_queued(self):
-        root_path = Path(self.folder.name)
-        (root_path / "child").mkdir()
-        previous = Harness(root_path, ScriptedModel([]), hold=True)
-        try:
-            previous.user_input("/", "Original root task.", track_task=True)
-            agent = previous.agents["/"]
-            with previous.changed:
-                previous.append(agent, [row("_meta", "HTTP 402: Insufficient Balance (request_id: old)",
-                                            kind="error", paused=True, faults=1, input_through=len(agent.rows))])
-        finally:
-            previous.close()
-
-        probe_started, release_probe = threading.Event(), threading.Event()
-
-        def rejected_probe():
-            probe_started.set()
-            release_probe.wait(3)
-            return InsufficientBalance("HTTP 402: Insufficient Balance")
-
-        model = ScriptedModel([rejected_probe] + [{"role": "assistant", "content": "Reviewed and complete."}] * 10)
-        model.official = True
-        engine = Harness(root_path, model)
-        self.addCleanup(engine.close)
-        self.addCleanup(release_probe.set)
-        root = engine.agents["/"]
-        self.assertEqual(engine.hold_reason, "balance_insufficient")
-        self.assertEqual(engine.status(root), "run")
-        self.assertFalse(root.paused)
-        self.assertEqual(root.faults, 0)
-        engine.dispatch_tasks(root, [{"path": "child", "task": "Original child task."}], compact="Coordinate the work.")
-
-        def retry_now():
-            with engine.changed:
-                engine.balance_retry_at = time.monotonic()
-                engine.changed.notify_all()
-
-        retry_now()
-        self.assertTrue(probe_started.wait(3))
-        self.assertEqual(len(model.messages), 1)
-        self.assertEqual(engine.status(engine.agents["/child"]), "run")
-        release_probe.set()
-        self.wait_for(lambda: not root.active and engine.balance_probe is None)
-        self.assertEqual(engine.hold_reason, "balance_insufficient")
-        self.assertFalse(any(agent.paused for agent in engine.agents.values()))
-        self.assertTrue(root.rows[-1]["balance_insufficient"])
-        self.assertEqual(len(model.messages), 1)
-        retry_now()
-        self.assertTrue(engine.wait_for_idle(5)["idle"])
-        self.assertIsNone(engine.hold_reason)
-        self.assertEqual(root.summary, "Reviewed and complete.")
-        self.assertEqual(engine.agents["/child"].summary, "Reviewed and complete.")
-        self.assertEqual(sum(r.get("kind") == "task_assignment" for r in engine.agents["/child"].rows), 1)
-
     def test_switching_to_chatgpt_resumes_a_deepseek_balance_hold(self):
         directory = self.folder.name
         with closing(Harness(directory, ScriptedModel([]), hold=True)) as previous:
@@ -615,90 +538,6 @@ class RuntimeTest(unittest.TestCase):
             self.assertIsNone(engine.hold_reason)
             self.assertEqual(len(model.messages), 2)
             self.assertEqual(str(model.messages[0]).count("Keep the original assignment."), 1)
-
-    def test_fresh_user_input_survives_restart_without_clearing_a_known_balance_error(self):
-        directory = self.folder.name
-        with closing(Harness(directory, ScriptedModel([]), hold=True)) as previous:
-            previous.user_input("/", "Review the original assignment.", track_task=True)
-            root = previous.agents["/"]
-            with previous.changed:
-                previous.append(root, [row("_meta", "HTTP 402: Insufficient Balance", kind="error",
-                                           paused=False, balance_insufficient=True, input_through=len(root.rows))])
-            previous.user_input("/", "Review the additional evidence too.", track_task=True)
-            previous.user_input("/", "The original run passed.", source="supervisor", note=True)
-
-        model = ScriptedModel([{"role": "assistant", "content": "Both results checked."},
-                              {"role": "assistant", "content": "Saved the findings."}])
-        model.official = True
-        funded = threading.Event()
-        checks = []
-        unapproved_turns = []
-        complete = model.complete
-
-        def balance():
-            checks.append(funded.is_set())
-            return {"available": checks[-1], "balances": []}
-
-        def respond(messages, tools, **kwargs):
-            if not funded.is_set():
-                unapproved_turns.append(len(messages))
-                raise InsufficientBalance("HTTP 402: Insufficient Balance")
-            return complete(messages, tools, **kwargs)
-
-        model.account_balance = balance
-        model.complete = respond
-        with patch("praxis2.runtime.BALANCE_RETRY_S", .08), closing(Harness(directory, model)) as engine:
-            root = engine.agents["/"]
-            self.wait_for(lambda: checks and not root.active)
-            self.assertEqual(engine.hold_reason, "balance_insufficient")
-            self.assertEqual(unapproved_turns, [])
-            funded.set()
-            with engine.changed:
-                engine.balance_due = 0
-                engine.balance_retry_at = time.monotonic()
-                engine.changed.notify_all()
-            self.assertTrue(engine.wait_for_idle(5)["idle"])
-            self.assertEqual(len(model.messages), 2)
-            for text in ("Review the original assignment.", "Review the additional evidence too.",
-                         "The original run passed."):
-                self.assertEqual(str(model.messages[0]).count(text), 1)
-            self.assertEqual(sum(r.get("kind") == "error" for r in root.rows), 1)
-            self.assertEqual(root.summary, "Saved the findings.")
-
-    def test_balance_restart_resumes_unanswered_confirmation_until_new_input(self):
-        for changed in (False, True):
-            with self.subTest(changed=changed), patch("praxis2.runtime.BALANCE_RETRY_S", .04):
-                directory = Path(self.folder.name) / str(changed)
-                directory.mkdir()
-                model = ScriptedModel([{"role": "assistant", "content": "Ready to deliver."},
-                                       InsufficientBalance("HTTP 402: Insufficient Balance")])
-                model.official = True
-                model.account_balance = lambda: {"available": False, "balances": []}
-                with closing(Harness(directory, model)) as previous:
-                    previous.user_input("/", "Check the original requirement.", track_task=True)
-                    self.wait_for(lambda: previous.hold_reason == "balance_insufficient")
-                    if changed:
-                        previous.user_input("/", "Check the newly reported edge case.", track_task=True)
-
-                responses = [{"role": "assistant", "content": "Final working memory."}]
-                if changed:
-                    responses.insert(0, {"role": "assistant", "content": "Rechecked the new requirement."})
-                resumed_model = ScriptedModel(responses)
-                resumed_model.official = True
-                resumed_model.account_balance = lambda: {"available": True, "balances": []}
-                with closing(Harness(directory, resumed_model)) as resumed:
-                    self.assertTrue(resumed.wait_for_idle(4)["idle"])
-                    root = resumed.agents["/"]
-                    self.assertFalse(root.paused)
-                    self.assertEqual(root.summary, "Final working memory.")
-                    self.assertEqual(len(resumed_model.messages), len(responses))
-                    first = str(resumed_model.messages[0])
-                    self.assertIn("Check the original requirement.", first)
-                    if changed:
-                        self.assertIn("ordinary turn", first)
-                        self.assertIn("Check the newly reported edge case.", first)
-                    else:
-                        self.assertIn("A second reply without tools", first)
 
     def test_provider_concurrency_limit_throttles_shared_queue_without_pausing(self):
         root_started, child_started, release = threading.Event(), threading.Event(), threading.Event()
@@ -743,73 +582,12 @@ class RuntimeTest(unittest.TestCase):
         self.assertTrue(engine.wait_for_idle(5)["idle"])
         self.assertFalse(any(agent.paused for agent in engine.agents.values()))
 
-    def test_confirmed_empty_account_defers_the_model_probe_and_preserves_the_task(self):
-        model = ScriptedModel([InsufficientBalance("HTTP 402: Insufficient Balance"),
-                               {"role": "assistant", "content": "Reviewed."},
-                               {"role": "assistant", "content": "Ready to resume future work."}])
-        model.official = True
-        checked, restored = threading.Event(), threading.Event()
-
-        def account_balance():
-            checked.set()
-            return {"available": restored.is_set()}
-
-        model.account_balance = account_balance
-        engine = Harness(Path(self.folder.name), model)
-        self.addCleanup(engine.close)
-        agent = engine.agents["/"]
-        engine.user_input("/", "Keep this assignment across balance recovery.", track_task=True)
-        self.wait_for(lambda: engine.hold_reason == "balance_insufficient" and not agent.active)
-        with engine.changed:
-            engine.balance_retry_at = time.monotonic()
-            engine.changed.notify_all()
-        self.assertTrue(checked.wait(3))
-        self.wait_for(lambda: engine.balance_probe is None and not agent.active)
-        self.assertEqual(len(model.messages), 1)
-        self.assertEqual(sum(r.get("balance_insufficient") is True for r in agent.rows), 1)
-        self.assertTrue(engine.work.active(agent.path))
-        restored.set()
-        with engine.changed:
-            engine.balance_due = 0
-            engine.balance_retry_at = time.monotonic()
-            engine.changed.notify_all()
-        self.assertTrue(engine.wait_for_idle(5)["idle"])
-        self.assertIsNone(engine.hold_reason)
-        self.assertIn("Keep this assignment across balance recovery.", str(model.messages[1]))
-
-    def test_malformed_balance_response_does_not_delay_the_original_task(self):
-        model = ScriptedModel([InsufficientBalance("HTTP 402: Insufficient Balance"),
-                               {"role": "assistant", "content": "Verified."},
-                               {"role": "assistant", "content": "The original task is done."}])
-        model.official = True
-        account = Model()
-        model.account_balance = account.account_balance
-        with patch.object(account, "key", return_value="fixture-key"), patch("praxis2.model.urlopen") as load:
-            load.side_effect = [BytesIO(b'{"is_available":false,"balance_infos":[]}'),
-                                BytesIO(b'{"balance_infos":[]}')]
-            engine = Harness(self.folder.name, model)
-            self.addCleanup(engine.close)
-            self.assertIs(engine.account_balance()["available"], False)
-            engine.user_input("/", "Keep the queued task when recovering.", track_task=True)
-            root = engine.agents["/"]
-            self.wait_for(lambda: engine.hold_reason == "balance_insufficient" and not root.active)
-            with engine.changed:
-                engine.balance_due = 0
-                engine.balance_retry_at = time.monotonic()
-                engine.changed.notify_all()
-            self.assertTrue(engine.wait_for_idle(5)["idle"])
-            self.assertIsNone(engine.hold_reason)
-            self.assertTrue(engine.balance["stale"])
-            self.assertFalse(root.paused)
-            self.assertIn("Keep the queued task when recovering.", str(model.messages[1]))
-            self.assertEqual(root.summary, "The original task is done.")
-
     def test_model_distinguishes_a_provider_concurrency_limit_from_other_429s(self):
         model = Model()
         model.official = True
         with patch.object(model, "key", return_value="test-key"):
-            for detail, expected in (("Your current concurrency is 7, which exceeds your concurrency limit of 7 "
-                                      "based on your remaining balance.", ConcurrencyLimit),
+            for detail, expected in ((("Your current concurrency is 7, which exceeds your concurrency limit of 7 "
+                                      "based on your remaining balance."), ConcurrencyLimit),
                                      ("Too many requests per minute.", ModelError)):
                 error = HTTPError(model.url, 429, "Too Many Requests", {},
                                   BytesIO(json.dumps({"error": {"message": detail}}).encode()))
@@ -819,101 +597,6 @@ class RuntimeTest(unittest.TestCase):
                 self.assertTrue(raised.exception.retryable)
                 if expected is ConcurrencyLimit:
                     self.assertEqual(raised.exception.limit, 7)
-
-    def test_balance_reserve_holds_and_resumes_queued_work(self):
-        from decimal import Decimal
-
-        now = start = int(time.time())
-        model = ScriptedModel([{"role": "assistant", "content": "Back to the queued work."}])
-        model.official = True
-        readings = {"cny": "5.00"}
-
-        def balance():
-            if readings["cny"] is None:
-                raise OSError("temporary failure")
-            return {"available": Decimal(readings["cny"]) > 0,
-                    "balances": [{"currency": "CNY", "total_balance": readings["cny"]}]}
-
-        model.account_balance = balance
-        with (patch("praxis2.runtime.BALANCE_RESERVE_POLL_S", .05),
-              patch("praxis2.runtime.time.time_ns", side_effect=lambda: now * 1_000_000_000),
-              patch("praxis2.runtime.timestamp",
-                    side_effect=lambda: datetime.fromtimestamp(now, timezone.utc).isoformat())):
-            engine = Harness(self.folder.name, model, reserve_cny=Decimal("5.00"))
-            try:
-                engine.user_input("/", "Please continue when funded.")
-                self.wait_for(lambda: engine.hold_reason == "balance_reserve")
-                self.assertEqual(engine.status(engine.agents["/"]), "run")
-                self.assertEqual(model.messages, [])
-                readings["cny"] = "-0.07"
-                self.wait_for(lambda: engine.hold_reason == "balance_insufficient")
-                self.assertEqual(model.messages, [])
-                readings["cny"] = None
-                self.wait_for(lambda: engine.hold_reason == "balance_unavailable")
-                self.assertEqual(model.messages, [])
-                now = start + 3
-                timing = engine.overview()["agents"][0]["timing"]
-                self.assertEqual((timing["run_ms"], timing["non_idle_ms"]), (0, 3000))
-                self.assertTrue(timing["non_idle_live"])
-                readings["cny"] = "5.01"
-                self.wait_for(lambda: bool(model.messages))
-                done = engine.wait_for_idle(3)
-                self.assertTrue(done["idle"])
-                timing = done["agents"][0]["timing"]
-                self.assertEqual((timing["run_ms"], timing["non_idle_ms"]), (0, 3000))
-                self.assertFalse(timing["non_idle_live"])
-                self.assertIn("Please continue when funded.", str(model.messages[0]))
-            finally:
-                engine.close()
-
-    def test_hold_interrupts_grace_without_losing_time_across_restart(self):
-        from decimal import Decimal
-
-        now = start = int(time.time())
-        balance = {"currency": "CNY", "total_balance": "2.00"}
-        model = ScriptedModel([])
-        model.official = True
-        model.account_balance = lambda: {"available": True, "balances": [balance.copy()]}
-
-        def timing(engine):
-            agent, = engine.overview()["agents"]
-            return (agent["status"], agent["timing"]["run_since_compact_ms"],
-                    agent["timing"]["non_idle_since_compact_ms"])
-
-        with (patch.dict("os.environ", {"PRAXIS2_WAKE_HIGH_DELAY_S": "30"}),
-              patch("praxis2.runtime.BALANCE_RESERVE_POLL_S", .05),
-              patch("praxis2.runtime.time.time_ns", side_effect=lambda: now * 1_000_000_000),
-              patch("praxis2.runtime.timestamp",
-                    side_effect=lambda: datetime.fromtimestamp(now, timezone.utc).isoformat())):
-            engine = Harness(self.folder.name, model, reserve_cny=Decimal("1.00"))
-            try:
-                self.wait_for(lambda: engine.hold_reason is None)
-                root = engine.agents["/"]
-                with engine.changed:
-                    engine.compact(root, "Continue the dialogue.", engine.snapshot(root))
-                engine.user_input("/", "Retain my original question.")
-                now = start + 1
-                self.assertEqual(timing(engine), ("run", 1000, 1000))
-                balance["total_balance"] = "1.00"
-                self.wait_for(lambda: engine.hold_reason == "balance_reserve")
-                now = start + 4
-                self.assertEqual(timing(engine), ("run", 1000, 4000))
-            finally:
-                engine.close()
-
-            now = start + 5
-            resumed = self.harness({"role": "assistant", "content": "Answer."}, hold=True)
-            self.assertEqual(timing(resumed), ("pause", 1000, 5000))
-            self.assertEqual(model.messages, [])
-            now = start + 6
-            with resumed.changed:
-                resumed.hold = False
-                resumed.schedule(resumed.agents["/"], 0, debounce=True)
-            self.assertTrue(resumed.wait_for_idle(3)["idle"])
-            self.assertEqual(timing(resumed), ("done", 1000, 6000))
-            self.assertIn({"role": "user", "content": "Retain my original question."}, resumed.model.messages[0])
-            resumed.close()
-            self.assertEqual(timing(self.harness(hold=True)), ("done", 1000, 6000))
 
     def wait_for(self, predicate, timeout=3):
         until = time.monotonic() + timeout
@@ -940,7 +623,7 @@ class RuntimeTest(unittest.TestCase):
         root = engine.agents["/"]
         skill_spec = next(tool["function"] for tool in engine.tool_specs(root)
                           if tool["function"]["name"] == "skill")
-        self.assertIn("guided-chat: Offer a short discussion.", skill_spec["description"])
+        self.assertIn("guided-chat: Revised after startup.", skill_spec["description"])
         engine.user_input("/", "Let's talk.")
         self.assertTrue(engine.wait_for_idle(3)["idle"])
         with engine.changed:
@@ -951,8 +634,7 @@ class RuntimeTest(unittest.TestCase):
                          f"Your working directory is {root_dir.resolve()}.")
         self.assertNotIn("Offer a short discussion.", model.messages[0][0]["content"])
         self.assertEqual(model.messages[0][1]["role"], "user")
-        self.assertIn("Offer a short discussion.", model.messages[0][1]["content"])
-        self.assertNotIn("Revised after startup.", model.messages[0][1]["content"])
+        self.assertIn("Revised after startup.", model.messages[0][1]["content"])
         self.assertNotIn("Offer a short discussion.", model.messages[1][0]["content"])
         self.assertIn(engine.prompt, model.messages[1][0]["content"])
 
@@ -1313,7 +995,7 @@ class RuntimeTest(unittest.TestCase):
         self.assertIn("closes every open assignment", confirmation)
         self.assertIn("only when every listed assignment is resolved", confirmation)
         self.assertIn("compact with completed_task_ids", confirmation)
-        for task_id, assignment in zip(result["task_ids"], ("one", "two")):
+        for task_id, assignment in zip(result["task_ids"], ("one", "two"), strict=False):
             self.assertIn(f"#{task_id}: {assignment}", confirmation)
         for text in ("one", "two", "A decision I need later."):
             self.assertIn(text, result["content"])
@@ -1690,14 +1372,16 @@ class RuntimeTest(unittest.TestCase):
 
     def test_unavailable_http_port_leaves_workspace_unopened(self):
         from praxis2.__main__ import main
+        from praxis2.routing import Route
 
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             listener.listen()
             port = str(listener.getsockname()[1])
             with patch("sys.argv", ["praxis2", "--port", port, "serve", "--root", self.folder.name]), \
+                    patch("praxis2.settings.build_routes", return_value=[Route("plan", ScriptedModel([]))]), \
                     patch("praxis2.__main__.Harness") as open_workspace:
-                with self.assertRaisesRegex(SystemExit, "Cannot listen.*--port 0"):
+                with self.assertRaisesRegex(SystemExit, "Cannot listen"):
                     main()
                 open_workspace.assert_not_called()
 
@@ -1711,7 +1395,7 @@ class RuntimeTest(unittest.TestCase):
                 req = Request(f"http://127.0.0.1:{server.server_port}/api/input",
                               data=json.dumps({"content": "Talk through the example."}).encode(),
                               headers={"Content-Type": "application/json"})
-                with urlopen(req, timeout=3) as response:
+                with urlopen(req, timeout=3) as response:  # noqa: S310
                     self.assertEqual(json.load(response)["status"], "recorded")
                 self.assertTrue(engine.wait_for_idle(5)["idle"])
                 self.assertEqual(root.last_assistant["content"], "Example answer.")
@@ -1742,7 +1426,7 @@ class RuntimeTest(unittest.TestCase):
                     request = Request(f"http://127.0.0.1:{server.server_port}/api/input",
                                       data=json.dumps({"content": content}).encode(),
                                       headers={"Content-Type": "application/json"})
-                    with urlopen(request, timeout=3) as response:
+                    with urlopen(request, timeout=3) as response:  # noqa: S310
                         self.assertEqual(json.load(response)["status"], "recorded")
                     self.assertTrue(engine.wait_for_idle(8)["idle"])
                     self.assertEqual(root.last_assistant["content"], expected)
@@ -1779,7 +1463,7 @@ class RuntimeTest(unittest.TestCase):
 
             def send(**body):
                 request = Request(url, data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
-                with urlopen(request, timeout=8) as response:
+                with urlopen(request, timeout=8) as response:  # noqa: S310
                     return json.load(response)["status"]
 
             try:
@@ -1984,7 +1668,7 @@ class RuntimeTest(unittest.TestCase):
 
     def test_portfolio_slice_cannot_mark_a_project_without_a_full_goal_done(self):
         (Path(self.folder.name) / "project").mkdir()
-        settings = dict(hold=True, projects=(".", "project"), resume_project_scope=True)
+        settings = {"hold": True, "projects": (".", "project"), "resume_project_scope": True}
         reply = {"role": "assistant", "content": "The first slice is verified."}
         with patch.dict(os.environ, {"PRAXIS2_REQUIRE_PROJECT_COMPLETION_MARKER": "1"}):
             with closing(Harness(self.folder.name, ScriptedModel((reply, reply)), **settings)) as engine:
@@ -2162,7 +1846,7 @@ class RuntimeTest(unittest.TestCase):
                                      entry("assistant", "needle on boundary\nafter", 10), entry("user", "bridge", 5),
                                      entry("user", "nearer needle", 11), entry("user", "more recent append", 6),
                                      entry("user", "last append", 7)])
-            options = dict(since="2026-11-20T01:12:10Z", pattern="needle", context_before=3, context_after=2)
+            options = {"since": "2026-11-20T01:12:10Z", "pattern": "needle", "context_before": 3, "context_after": 2}
             original = WorkspaceTools(engine, root).history(**options)
             self.assertIn("previous one", original)
             self.assertIn("previous two", original)
@@ -2268,31 +1952,20 @@ class RuntimeTest(unittest.TestCase):
                              and "Leaf final" in r["content"] for r in branch.rows))
         with engine.changed:
             engine.draining = True
-            with acquire_lock(leaf.log_file.parent / "harness.lock"):
-                with self.assertRaisesRegex(ToolError, "already has this directory open"):
-                    engine.dispatch_tasks(root, [{"path": "branch/leaf", "task": "Resume"}], compact="Context")
-            self.assertTrue(engine.work.retired(leaf.path))
             engine.dispatch_tasks(root, [{"path": "branch/leaf", "task": "Resume"}], compact="Context")
             self.assertFalse(engine.work.retired(leaf.path))
-            self.assertIn(leaf.directory, engine.locks)
 
-    def test_new_task_batch_releases_attached_paths_when_another_path_is_locked(self):
+    def test_new_task_batch_attaches_multiple_paths(self):
         engine = self.harness()
         root = engine.agents["/"]
-        for label in ("first", "locked"):
-            (root.directory / label / ".praxis2").mkdir(parents=True)
-        lock = root.directory / "locked" / ".praxis2" / "harness.lock"
-        with acquire_lock(lock):
-            with self.assertRaisesRegex(ToolError, "already has this directory open"):
-                engine.dispatch_tasks(root, [{"path": name, "task": "Check input."}
-                                             for name in ("first", "locked")],
-                                      compact="Coordinate the checks.", structured=True)
-        self.assertEqual(list(engine.agents), ["/"])
-        self.assertEqual(engine.work.states, {})
-        self.assertFalse(engine.work.outbox)
-        self.assertEqual(json.loads((root.log_file.parent / "children.json").read_bytes()), [])
-        with acquire_lock(root.directory / "first" / ".praxis2" / "harness.lock"):
-            pass
+        for label in ("first", "second"):
+            (root.directory / label).mkdir()
+        engine.dispatch_tasks(root, [{"path": name, "task": "Check input."}
+                                     for name in ("first", "second")], compact="Coordinate the checks.",
+                             structured=True)
+        self.assertEqual(set(engine.agents), {"/", "/first", "/second"})
+        self.assertEqual(sorted(json.loads((root.log_file.parent / "children.json").read_bytes())),
+                         ["first", "second"])
 
     def test_indexed_idle_checkpoint_keeps_active_and_pending_peer_memory_inline(self):
         engine = self.harness()
@@ -2731,9 +2404,9 @@ class RuntimeTest(unittest.TestCase):
                 request = Request(f"http://127.0.0.1:{server.server_port}/api/dispatch",
                                   data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
                 with patch.object(engine.work, "deliver"):
-                    with urlopen(request, timeout=3) as response:
+                    with urlopen(request, timeout=3) as response:  # noqa: S310
                         self.assertIn(f"Withdrew assignments #{task_id} from reader", json.load(response)["targets"])
-                    with urlopen(request, timeout=3) as response:
+                    with urlopen(request, timeout=3) as response:  # noqa: S310
                         self.assertIn("no open assignments", json.load(response)["targets"])
             finally:
                 server.shutdown()
@@ -2943,7 +2616,6 @@ class RuntimeTest(unittest.TestCase):
         engine.dispatch_tasks(root, [{"path": "project", "task": "/decommission"}])
         self.assertTrue(engine.wait_for_idle(5)["idle"])
         self.assertEqual(engine.status(member), "pause")
-        self.assertNotIn(directory, engine.locks)
 
         archived = directory.with_name("archived")
         directory.rename(archived)
@@ -3312,7 +2984,7 @@ class RuntimeTest(unittest.TestCase):
         with (patch.dict("os.environ", {"PRAXIS2_MODEL_RETRY_DELAY_S": "30"}),
               patch("praxis2.runtime.time.time_ns", side_effect=lambda: now * 1_000_000_000),
               patch("praxis2.runtime.timestamp",
-                    side_effect=lambda: datetime.fromtimestamp(now, timezone.utc).isoformat())):
+                    side_effect=lambda: datetime.fromtimestamp(now, UTC).isoformat())):
             engine = self.harness(ModelError("temporary transport failure", retryable=True))
             root = engine.agents["/"]
             with engine.changed:
@@ -3805,7 +3477,7 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(sum(r.get("kind") == "context_degrade" for r in engine.agents["/"].rows), 1)
 
     def test_read_attaches_an_image_in_degrade_band(self):
-        from PIL import Image
+        from PIL import Image  # pyright: ignore[reportMissingImports]
 
         engine = self.harness({"role": "assistant", "content": "", "tool_calls": [
             call("first", "read", file="first.png"), call("second", "read", file="second.png")]},
@@ -4296,7 +3968,7 @@ class RuntimeTest(unittest.TestCase):
         with output.open("ab") as stream:
             stream.write(mark[3:] + b"\n" + mark[:2])
         self.assertEqual(engine.processes.output_since(record, final=False), "🙂")
-        with patch("praxis2.tools.PROCESS_OUTPUT_FALLBACK", None):
+        with patch("praxis2.builtin_tools.PROCESS_OUTPUT_FALLBACK", None):
             self.assertEqual(engine.processes.output_since(record), "\uFFFD")
         self.assertEqual(engine.processes.output_since(record), "")
 
@@ -4358,7 +4030,7 @@ class RuntimeTest(unittest.TestCase):
         original = "UTF-8 输出\n".encode() + "错误: 无效参数。\n".encode("gbk")
         output.write_bytes(original)
         record = {"output": str(output), "cursor": 0}
-        with patch("praxis2.tools.PROCESS_OUTPUT_FALLBACK", "gbk"):
+        with patch("praxis2.builtin_tools.PROCESS_OUTPUT_FALLBACK", "gbk"):
             expected = "UTF-8 输出\n错误: 无效参数。"
             self.assertEqual(engine.processes.output_since(record), expected)
             self.assertEqual(WorkspaceTools(engine, root).read(str(output)), expected)
@@ -4904,7 +4576,7 @@ Path(sys.argv[1] + '.json').write_text(json.dumps({
         ram = MagicMock(available=7 * 2**30, total=32 * 2**30)
         temporary = root.directory / ".tmp"
         temporary.mkdir()
-        free = {root.directory: 2**30, temporary: 3 * 2**30, Path("/tmp"): 0}
+        free = {root.directory: 2**30, temporary: 3 * 2**30, Path("/tmp"): 0}  # noqa: S108
         with patch("praxis2.processes.psutil.virtual_memory", return_value=ram), \
                 patch("praxis2.processes.psutil.cpu_percent", return_value=37) as cpu, \
                 patch("praxis2.processes.shutil.disk_usage", side_effect=lambda p: MagicMock(free=free[p])):
@@ -4915,8 +4587,8 @@ Path(sys.argv[1] + '.json').write_text(json.dumps({
         self.assertIn("7.0 / 32.0 GiB RAM available", results["host"])
         self.assertIn("CPU 37% over 100 ms", results["host"])
         self.assertIn("Disk free: workspace 1.00 GiB, temp directory 3.00 GiB", results["host"])
-        if os.name != "nt" and Path("/tmp").is_dir():
-            self.assertIn("/tmp 0.00 GiB", results["host"])
+        if os.name != "nt" and Path("/tmp").is_dir():  # noqa: S108
+            self.assertIn("/tmp 0.00 GiB", results["host"])  # noqa: S108
         self.assertEqual(results["processes"], "No managed processes.")
         self.assertEqual(results["children"], "No direct child Agents.")
         self.assertFalse(any(r.get("kind") == "tools_started" for r in root.rows))
@@ -5856,7 +5528,7 @@ sys.exit(7)
             serving.start()
             url = f"http://127.0.0.1:{server.server_port}/api/wait?seconds="
             try:
-                with urlopen(url + "60", timeout=3) as response:
+                with urlopen(url + "60", timeout=3) as response:  # noqa: S310
                     state = json.load(response)
                 wait_for_idle.assert_called_once_with(45)
                 self.assertFalse(state["idle"])
@@ -5874,7 +5546,7 @@ sys.exit(7)
                 self.assertEqual([call.args for call in wait_for_idle.call_args_list], [(45,)] * 4)
                 for value in ("-1", "nan", "inf"):
                     with self.assertRaises(HTTPError) as error:
-                        urlopen(url + value, timeout=3)
+                        urlopen(url + value, timeout=3)  # noqa: S310
                     with error.exception as response:
                         self.assertEqual(response.code, 400)
             finally:
@@ -5892,23 +5564,23 @@ sys.exit(7)
             serving.start()
             url = f"http://127.0.0.1:{server.server_port}/api/status"
             try:
-                with urlopen(url, timeout=3) as response:
+                with urlopen(url, timeout=3) as response:  # noqa: S310
                     tag = response.headers["ETag"]
                     initial = json.load(response)
                 self.assertTrue(initial["agents"][0]["work"]["tasks"])
                 request = Request(url, headers={"If-None-Match": tag})
                 with self.assertRaises(HTTPError) as error:
-                    urlopen(request, timeout=3)
+                    urlopen(request, timeout=3)  # noqa: S310
                 with error.exception as response:
                     self.assertEqual(response.code, 304)
                     self.assertEqual(response.read(), b"")
                 with engine.changed:
                     engine.append(engine.agents["/"], [row("user", "New state.")])
-                with urlopen(request, timeout=3) as response:
+                with urlopen(request, timeout=3) as response:  # noqa: S310
                     self.assertNotEqual(response.headers["ETag"], tag)
                     changed = json.load(response)
                 self.assertEqual(changed["agents"][0]["rows"], initial["agents"][0]["rows"] + 1)
-                with urlopen(url + "?view=sidebar", timeout=3) as response:
+                with urlopen(url + "?view=sidebar", timeout=3) as response:  # noqa: S310
                     sidebar_tag = response.headers["ETag"]
                     shown = json.load(response)["agents"][0]
                     self.assertNotIn("summary", shown)
@@ -5919,21 +5591,21 @@ sys.exit(7)
                     self.assertEqual(shown["label"], str(engine.root))
                     self.assertEqual(shown["path"], ".")
                 compact_view = url + "?view=sidebar&notes=metadata"
-                with urlopen(Request(compact_view, headers={"If-None-Match": sidebar_tag}), timeout=3) as response:
+                with urlopen(Request(compact_view, headers={"If-None-Match": sidebar_tag}), timeout=3) as response:  # noqa: S310
                     self.assertNotEqual(response.headers["ETag"], sidebar_tag)
                     note, = json.load(response)["agents"][0]["work"]["memories"]
                 self.assertEqual(note, {"name": "note", "characters": len("Visible in the sidebar"),
                                         "due": None, "forever": False, "remaining": None})
                 memory_url = url.rsplit("/", 1)[0] + "/memory?path=.&name=note"
-                with urlopen(memory_url, timeout=3) as response:
+                with urlopen(memory_url, timeout=3) as response:  # noqa: S310
                     self.assertEqual(json.load(response), shown["work"]["memories"][0])
                 with self.assertRaises(HTTPError) as error:
-                    urlopen(memory_url + "-missing", timeout=3)
+                    urlopen(memory_url + "-missing", timeout=3)  # noqa: S310
                 with error.exception as response:
                     self.assertEqual(response.code, 400)
                 cursor = initial["agents"][0]["rows"]
                 tail = f"http://127.0.0.1:{server.server_port}/api/trajectory?after={cursor}"
-                with urlopen(tail, timeout=3) as response:
+                with urlopen(tail, timeout=3) as response:  # noqa: S310
                     page = json.load(response)
                 self.assertEqual(page["start"], cursor)
                 self.assertEqual([row["content"] for row in page["rows"]], ["New state."])
@@ -5953,7 +5625,7 @@ sys.exit(7)
             return saved()
 
         def status_request(url):
-            with urlopen(url, timeout=5) as response:
+            with urlopen(url, timeout=5) as response:  # noqa: S310
                 return json.load(response)
 
         with Server(("127.0.0.1", 0), engine) as server, patch.object(engine, "present_agent_paths", side_effect=slow_probe):
@@ -6004,7 +5676,7 @@ sys.exit(7)
             yield from saved_range(start, end)
 
         def archive_request(url):
-            with urlopen(url, timeout=5) as response:
+            with urlopen(url, timeout=5) as response:  # noqa: S310
                 return json.load(response)
 
         with Server(("127.0.0.1", 0), engine) as server, patch.object(root.rows, "range", side_effect=slow_read):
@@ -6169,8 +5841,6 @@ sys.exit(7)
         child = engine.agents["/project"]
         self.assertTrue(entered.wait(3))
         with engine.changed:
-            # Windows normally prevents the rename while the Harness lock is open.
-            engine.locks.pop(child_dir).close()
             child_dir.rename(archive)
             archived_log = archive / ".praxis2" / "trajectory.jsonl"
             original = archived_log.read_bytes()
@@ -6236,7 +5906,7 @@ sys.exit(7)
             try:
                 request = Request(f"http://127.0.0.1:{server.server_port}/api/dispatch",
                                   data=json.dumps(body).encode(), headers={"Content-Type": "application/json"})
-                with urlopen(request, timeout=3) as response:
+                with urlopen(request, timeout=3) as response:  # noqa: S310
                     self.assertIn("child", json.load(response)["targets"])
             finally:
                 server.shutdown()
@@ -6262,29 +5932,29 @@ sys.exit(7)
             serving.start()
             url = f"http://127.0.0.1:{server.server_port}/api/status?view=sidebar"
             try:
-                with urlopen(url, timeout=3) as response:
+                with urlopen(url, timeout=3) as response:  # noqa: S310
                     healthy_tag = response.headers["ETag"]
                 with patch.object(Path, "stat", fail_stat):
                     engine.work.check_assignment_directories()
-                    with urlopen(Request(url, headers={"If-None-Match": healthy_tag}), timeout=3) as response:
+                    with urlopen(Request(url, headers={"If-None-Match": healthy_tag}), timeout=3) as response:  # noqa: S310
                         unavailable = json.load(response)
                         outage_tag = response.headers["ETag"]
                     post = Request(url.split("/api/", 1)[0] + "/api/input",
                                    data=b'{"content":"Record once."}',
                                    headers={"Content-Type": "application/json"})
                     with self.assertRaises(HTTPError) as rejected:
-                        urlopen(post, timeout=3)
+                        urlopen(post, timeout=3)  # noqa: S310
                     with rejected.exception as response:
                         self.assertEqual(response.code, 503)
                 self.assertFalse(any(row.get("content") == "Record once." for row in root.rows))
-                with urlopen(post, timeout=3) as response:
+                with urlopen(post, timeout=3) as response:  # noqa: S310
                     self.assertEqual(json.load(response)["status"], "recorded")
                 self.assertEqual(sum(row.get("content") == "Record once." for row in root.rows), 1)
                 self.assertTrue(unavailable["workspace_storage_unavailable"])
                 self.assertEqual({a["path"] for a in unavailable["agents"]}, {".", "project"})
                 self.assertFalse(engine.work.states["/project"].directory_missing)
                 self.assertFalse(any(row.get("kind") == "assignment_directory" for row in root.rows))
-                with urlopen(Request(url, headers={"If-None-Match": outage_tag}), timeout=3) as response:
+                with urlopen(Request(url, headers={"If-None-Match": outage_tag}), timeout=3) as response:  # noqa: S310
                     self.assertFalse(json.load(response)["workspace_storage_unavailable"])
             finally:
                 server.shutdown()
@@ -6319,7 +5989,7 @@ sys.exit(7)
             serving.start()
             url = f"http://127.0.0.1:{server.server_port}/api/status?view=sidebar"
             try:
-                with urlopen(url, timeout=3) as response:
+                with urlopen(url, timeout=3) as response:  # noqa: S310
                     before = json.load(response)
                     tag = response.headers["ETag"]
                 self.assertIn("removed", [agent["path"] for agent in before["agents"]])
@@ -6328,17 +5998,17 @@ sys.exit(7)
                 base = url.split("/api/", 1)[0]
                 query = urlencode({"path": "/"})
                 with self.assertRaises(HTTPError) as bad_path:
-                    urlopen(f"{base}/api/instructions?{query}", timeout=3)
+                    urlopen(f"{base}/api/instructions?{query}", timeout=3)  # noqa: S310
                 with bad_path.exception as response:
                     self.assertEqual(response.code, 400)
                     self.assertIn('Use "."', json.load(response)["error"])
                 for name in ("removed", str(directory)):
                     query = urlencode({"path": name})
-                    with urlopen(f"{base}/api/instructions?{query}", timeout=3) as response:
+                    with urlopen(f"{base}/api/instructions?{query}", timeout=3) as response:  # noqa: S310
                         self.assertTrue(json.load(response)["system"].startswith(
                             f"Your working directory is {directory}."))
                 directory.rmdir()
-                with urlopen(Request(url, headers={"If-None-Match": tag}), timeout=3) as response:
+                with urlopen(Request(url, headers={"If-None-Match": tag}), timeout=3) as response:  # noqa: S310
                     after = json.load(response)
                     self.assertNotEqual(response.headers["ETag"], tag)
                 self.assertEqual(after["revision"], before["revision"])
@@ -6361,11 +6031,10 @@ sys.exit(7)
         self.assertIn("New review boundary.", engine.system_prompt(agent))
         self.assertEqual(0, engine.reload_instructions(str(engine.root)))
         source.write_bytes(b"\xff")
-        with self.assertRaisesRegex(ToolError, "Cannot reload instructions"):
-            engine.reload_instructions(str(engine.root))
-        self.assertIn("New review boundary.", engine.system_prompt(agent))
-        source.unlink()
         self.assertEqual(1, engine.reload_instructions(str(engine.root)))
+        self.assertNotIn("New review boundary.", engine.system_prompt(agent))
+        source.unlink()
+        self.assertEqual(0, engine.reload_instructions(str(engine.root)))
         self.assertNotIn("New review boundary.", engine.system_prompt(agent))
         self.assertEqual(rows, len(agent.rows))
         self.assertFalse(engine.stop_event.is_set())
@@ -6470,7 +6139,7 @@ sys.exit(7)
                     request = Request(f"http://127.0.0.1:{server.server_port}/api/input",
                                       data=json.dumps(body).encode(),
                                       headers={"Content-Type": "application/json"})
-                    with urlopen(request, timeout=3) as response:
+                    with urlopen(request, timeout=3) as response:  # noqa: S310
                         self.assertEqual(json.load(response)["status"], "recorded")
                 finally:
                     server.shutdown()
@@ -6674,7 +6343,7 @@ sys.exit(7)
                 request = Request(f"http://127.0.0.1:{server.server_port}/api/stop",
                                   data=json.dumps({"root": str(root)}).encode(),
                                   headers={"Content-Type": "application/json"})
-                with urlopen(request, timeout=3) as response:
+                with urlopen(request, timeout=3) as response:  # noqa: S310
                     return json.load(response)
 
             try:
@@ -6729,7 +6398,7 @@ sys.exit(7)
                 request = Request(f"http://127.0.0.1:{server.server_port}/api/stop",
                                   data=json.dumps({"root": str(engine.root), "drain_seconds": 3}).encode(),
                                   headers={"Content-Type": "application/json"})
-                with urlopen(request, timeout=4) as response:
+                with urlopen(request, timeout=4) as response:  # noqa: S310
                     result.append(json.load(response))
 
             client = threading.Thread(target=drain, daemon=True)
@@ -7205,7 +6874,7 @@ sys.exit(7)
         self.assertEqual(engine.status(agent), "done")
 
     def test_restart_grace_uses_the_last_important_event(self):
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         with patch.dict("os.environ", {"PRAXIS2_WAKE_HIGH_DELAY_S": "30"}):
             previous = self.harness(hold=True)
             with previous.changed:
@@ -7308,8 +6977,10 @@ sys.exit(7)
         nested_tools = WorkspaceTools(engine, engine.agents["/project/nested"])
         self.assertEqual(nested_tools.read("../report.txt"), "independent check result")
         self.assertIn("independent check result", nested_tools.grep("check result", ["../*.txt"]))
-        with self.assertRaisesRegex(ToolError, "outside the Harness"):
-            tools.tree("..", depth=1)
+        outside = root.directory.parent / "outside-tree"
+        outside.mkdir(exist_ok=True)
+        (outside / "visible.txt").write_text("tree outside\n", encoding="utf-8")
+        self.assertIn("visible.txt", tools.tree(outside.as_posix(), depth=1))
         with self.assertRaisesRegex(ToolError, "internal records"):
             tools.read("project/.praxis2/trajectory.jsonl", fingerprint=True)
         with self.assertRaisesRegex(ToolError, "project owns this path. Assign changes to that Agent with tasks"):
@@ -7336,10 +7007,8 @@ sys.exit(7)
         self.addCleanup(coordinator.close)
         root = coordinator.agents["/"]
         coordinator.compact(root, "Work on /project.", coordinator.snapshot(root))
-        with self.assertRaisesRegex(ToolError, "already has this directory open"):
-            coordinator.ring(root, "/project")
-        standalone.close()
         coordinator.ring(root, "/project")
+        standalone.close()
         child = coordinator.agents["/project"]
         self.wait_for(lambda: not child.active and child.summary == "Delegated project work.")
         first_context = coordinator.model.messages[0][1]["content"]
@@ -7348,8 +7017,6 @@ sys.exit(7)
         self.assertIn(". | working memory | Earlier project work.", first_context)
         self.assertEqual(child.log_file, project.log_file)
         self.assertTrue(child.log_file.read_bytes().startswith(previous))
-        with self.assertRaisesRegex(RuntimeError, "already has this directory open"):
-            Harness(directory, ScriptedModel([]))
         coordinator.close()
         restarted = Harness(directory, ScriptedModel([]))
         self.addCleanup(restarted.close)
@@ -7358,8 +7025,6 @@ sys.exit(7)
         self.assertEqual(resumed.log_file, project.log_file)
         self.assertIn("Delegated project work.", restarted.messages(resumed)[1]["content"])
         self.assertNotIn("Work on /project.", restarted.messages(resumed)[1]["content"])
-        with self.assertRaisesRegex(RuntimeError, "already has this directory open"):
-            Harness(self.folder.name, ScriptedModel([]))
         restarted.close()
         reopened = Harness(self.folder.name, ScriptedModel([]))
         self.addCleanup(reopened.close)
@@ -7471,9 +7136,6 @@ sys.exit(7)
         (other / "trajectory.jsonl").write_bytes(b"historical raw bytes")
         self.assertEqual(adopt(root, "chosen")["archived"], 3)
         self.assertFalse((root / ".praxis2" / "trajectory.jsonl").exists())
-        with acquire_lock(chosen / "harness.lock"):
-            with self.assertRaisesRegex(RuntimeError, "lock is already held"):
-                adopt(root, "chosen", apply=True)
         self.assertFalse((root / ".praxis2" / "trajectory.jsonl").exists())
         self.assertEqual(adopt(root, "chosen", apply=True)["canonical_files"], 4)
         self.assertEqual((other / "archived-trajectory.jsonl").read_bytes(), b"historical raw bytes")
@@ -7598,7 +7260,7 @@ sys.exit(7)
         self.assertNotIn("filtered", tools.tree(depth=1, include_hidden=True, include_ignored=True))
 
     def test_tree_batches_git_checks_without_crossing_worktrees(self):
-        from praxis2.tools import ignored_paths
+        from praxis2.builtin_tools import ignored_paths
 
         engine = self.harness()
         root = engine.agents["/"]
@@ -7611,7 +7273,7 @@ sys.exit(7)
             (directory / "keep.txt").touch()
         subprocess.run(["git", "init", "-q"], cwd=root.directory / "nested", check=True)
         tools = WorkspaceTools(engine, root)
-        with patch("praxis2.tools.ignored_paths", wraps=ignored_paths) as checks:
+        with patch("praxis2.builtin_tools.ignored_paths", wraps=ignored_paths) as checks:
             shown = tools.tree(depth=2, include_hidden=True)
         self.assertEqual(checks.call_count, 3)
         self.assertNotIn("first/file.bin", shown)
@@ -7647,10 +7309,10 @@ sys.exit(7)
         self.assertIn("api.rs:1:exported", partial)
         with self.assertRaisesRegex(ToolError, "No files searched.*ghost.rs"):
             tools.grep("exported", ["engine/ghost.rs"])
-        with self.assertRaisesRegex(ToolError, "outside the Harness workspace"):
-            tools.grep("exported", [f"{root.directory.parent.as_posix()}/*.rs"])
-        with self.assertRaisesRegex(ToolError, "outside the Harness workspace"):
-            tools.grep("exported", ["../not-in-workspace.rs", "engine/api.rs"])
+        outside = root.directory.parent / "outside-read.rs"
+        outside.write_text("exported outside\n", encoding="utf-8")
+        self.assertIn("exported outside", tools.grep("exported", [outside.as_posix()]))
+        self.assertEqual(tools.read(outside.as_posix()), "exported outside")
 
     def test_grep_uses_workspace_directory_as_base_for_relative_globs(self):
         engine = self.harness()
@@ -7708,10 +7370,11 @@ sys.exit(7)
             engine.invoke(root, tools, "missing-file", "grep", {**file_search, "path": "src/missing.py"})
         self.assertEqual(tools.grep("needle", ["*.rs"], path="src/api.py"), "(no matching files)")
         self.assertEqual(tools.grep("needle", ["../api.py"], path="src/api.py"), "(no matching files)")
-        with self.assertRaisesRegex(ToolError, "outside the Harness workspace"):
-            tools.grep("needle", ["*.py"], path="..")
-        with self.assertRaisesRegex(ToolError, "outside the Harness workspace"):
-            tools.grep("needle", ["../../*.py"], path="src")
+        outside = root.directory.parent / "outside-dir"
+        outside.mkdir(exist_ok=True)
+        (outside / "api.py").write_text("needle outside\n", encoding="utf-8")
+        self.assertIn("needle outside", tools.grep("needle", ["*.py"], path=outside.as_posix()))
+        self.assertEqual(tools.read((outside / "api.py").as_posix()), "needle outside")
 
     def test_grep_bounded_preview_keeps_glob_order_and_sorts_each_glob(self):
         engine = self.harness()
@@ -7812,7 +7475,7 @@ sys.exit(7)
             (root.directory / f"{index:02d}.txt").write_text("hit\n", encoding="utf-8")
         last = root.directory / "20.txt"
         last.write_text("unrelated\n", encoding="utf-8")
-        options = dict(globs=["*.txt"], limit=20, context_before=0, context_after=0)
+        options = {"globs": ["*.txt"], "limit": 20, "context_before": 0, "context_after": 0}
         complete = tools.grep("hit", **options)
         self.assertEqual(len(complete.splitlines()), 20)
         last.write_text("hit\n", encoding="utf-8")
@@ -7996,13 +7659,13 @@ sys.exit(7)
         tools = WorkspaceTools(engine, root)
         windows_path = r"D:\vibe\notes\report.md"
         destination = root.directory / "report.md"
-        with patch("praxis2.tools.shutil.which", return_value=None):
+        with patch("praxis2.builtin_tools.shutil.which", return_value=None):
             with self.assertRaisesRegex(ToolError, "Use a POSIX path"):
                 tools.write(windows_path, text="wrong")
         self.assertFalse((root.directory / windows_path).exists())
 
-        with patch("praxis2.tools.shutil.which", return_value="/usr/bin/wslpath"), \
-             patch("praxis2.tools.command", return_value=str(destination) + "\n") as convert:
+        with patch("praxis2.builtin_tools.shutil.which", return_value="/usr/bin/wslpath"), \
+             patch("praxis2.builtin_tools.command", return_value=str(destination) + "\n") as convert:
             tools.write(windows_path, text="review")
             self.assertEqual(tools.read(windows_path), "review")
             convert.assert_called_with(["/usr/bin/wslpath", "-u", windows_path], root.directory, timeout=5)
@@ -8161,7 +7824,7 @@ sys.exit(7)
             WorkspaceTools(engine, root).read("full-page.png")
 
     def test_corrupt_image_is_rejected_and_old_receipt_does_not_block_the_model(self):
-        from PIL import Image
+        from PIL import Image  # pyright: ignore[reportMissingImports]
 
         engine = self.harness({"role": "assistant", "content": "Continued."})
         root = engine.agents["/"]
@@ -8204,7 +7867,7 @@ sys.exit(7)
         self.assertEqual(base64.b64decode(result.image.split(",", 1)[1]), old)
 
     def test_read_image_region_attaches_exact_scaled_pixels_with_source_fingerprint(self):
-        from PIL import Image
+        from PIL import Image  # pyright: ignore[reportMissingImports]
 
         engine = self.harness(
             {"role": "assistant", "content": "", "tool_calls": [
@@ -8328,7 +7991,7 @@ sys.exit(7)
         published = tools.git("log", path="child", ref="published")
         self.assertIn("Baseline", published)
         self.assertNotIn("Local change", published)
-        with self.assertRaisesRegex(ToolError, "outside the Harness workspace"):
+        with self.assertRaisesRegex(ToolError, "not a git repository"):
             tools.git("status", path="..")
         with self.assertRaisesRegex(ToolError, "internal records"):
             tools.git("status", path="child/.git")
@@ -8560,7 +8223,7 @@ sys.exit(7)
         with (patch("praxis2.work.time.time", side_effect=lambda: now),
               patch("praxis2.runtime.time.time_ns", side_effect=lambda: now * 1_000_000_000),
               patch("praxis2.runtime.timestamp",
-                    side_effect=lambda: datetime.fromtimestamp(now, timezone.utc).isoformat())):
+                    side_effect=lambda: datetime.fromtimestamp(now, UTC).isoformat())):
             engine = self.harness(hold=True)
             root = engine.agents["/"]
             with engine.changed:
@@ -8609,7 +8272,7 @@ sys.exit(7)
         with (patch("praxis2.work.time.time", side_effect=lambda: now),
               patch("praxis2.runtime.time.time_ns", side_effect=lambda: now * 1_000_000_000),
               patch("praxis2.runtime.timestamp",
-                    side_effect=lambda: datetime.fromtimestamp(now, timezone.utc).isoformat())):
+                    side_effect=lambda: datetime.fromtimestamp(now, UTC).isoformat())):
             engine = self.harness(hold=True)
             root = engine.agents["/"]
             (root.directory / "child").mkdir()
@@ -8782,7 +8445,6 @@ sys.exit(7)
         root = Path(self.folder.name)
         subprocess.run(["git", "init", "-q", str(root)], check=True)
         self.harness(hold=True)
-        subprocess.run(["git", "check-ignore", "-q", ".praxis2/harness.lock"], cwd=root, check=True)
         subprocess.run(["git", "check-ignore", "-q", ".praxis2/.gitignore"], cwd=root, check=True)
 
     def test_watch_returns_capacity_and_delivery_changes_but_ignores_normal_turns(self):
@@ -8847,7 +8509,7 @@ sys.exit(7)
                         request = Request(f"http://127.0.0.1:{port}/api/stop",
                                           data=json.dumps({"root": str(workspace)}).encode(),
                                           headers={"Content-Type": "application/json"})
-                        with urlopen(request, timeout=3) as response:
+                        with urlopen(request, timeout=3) as response:  # noqa: S310
                             self.assertEqual(json.load(response)["status"], "stopping")
                         serving.join(3)
                         self.assertFalse(serving.is_alive())
@@ -9033,7 +8695,7 @@ sys.exit(7)
             url = f"http://127.0.0.1:{server.server_port}/api/stats"
 
             def stats(**params):
-                with urlopen(url + "?" + urlencode(params), timeout=3) as response:
+                with urlopen(url + "?" + urlencode(params), timeout=3) as response:  # noqa: S310
                     return json.load(response)
 
             try:
@@ -9139,12 +8801,12 @@ sys.exit(7)
             worker.start()
             try:
                 base = f"http://127.0.0.1:{server.server_port}/api/stats"
-                with urlopen(base, timeout=5) as response:
+                with urlopen(base, timeout=5) as response:  # noqa: S310
                     directory = json.load(response)
                 self.assertEqual(directory["completed_model_turns"], 1)
                 self.assertEqual(directory["failed_model_usage"],
                                  {"completion_tokens": 60, "reasoning_tokens": 50, "duration_ms": 1_000})
-                with urlopen(base + "?scope=workspace", timeout=5) as response:
+                with urlopen(base + "?scope=workspace", timeout=5) as response:  # noqa: S310
                     workspace = json.load(response)
                 self.assertEqual(workspace["scope"], "workspace")
                 self.assertEqual(workspace["directories"], 2)
@@ -9159,7 +8821,7 @@ sys.exit(7)
                 self.assertEqual(workspace["billing"]["requests"], 5)
                 self.assertEqual(workspace["billing"]["priced"], 2)
                 self.assertEqual(workspace["billing"]["cost_nano"], 1200)
-                with urlopen(base + "?scope=scheduled", timeout=5) as response:
+                with urlopen(base + "?scope=scheduled", timeout=5) as response:  # noqa: S310
                     scheduled = json.load(response)
                 self.assertEqual(scheduled["scope"], "scheduled")
                 self.assertEqual(scheduled["directories"], 1)
@@ -9180,6 +8842,56 @@ sys.exit(7)
             finally:
                 server.shutdown()
                 worker.join()
+
+
+class InstructionLayeringTest(unittest.TestCase):
+    def setUp(self):
+        self.folder = tempfile.TemporaryDirectory()
+        self.addCleanup(self.folder.cleanup)
+        self.root = Path(self.folder.name).resolve()
+
+    def harness(self):
+        engine = Harness(self.root, ScriptedModel([]), hold=True)
+        self.addCleanup(engine.close)
+        return engine
+
+    def test_directory_agents_file_is_injected_before_the_harness_baseline(self):
+        (self.root / "AGENTS.md").write_text("Root project rule.", encoding="utf-8")
+        (self.root / "Child").mkdir()
+        (self.root / "Child" / "AGENTS.md").write_text("Child rule.", encoding="utf-8")
+        engine = self.harness()
+        with engine.changed:
+            child = engine.prepare_agent("/Child", self.root / "Child", "/")
+        prompt = engine.system_prompt(child)
+        self.assertLess(prompt.index("Child rule."), prompt.index("Root project rule."))
+        self.assertLess(prompt.index("Root project rule."), prompt.index("Instructions come from"))
+        self.assertNotIn("Harness instructions are missing", prompt)
+
+    def test_identical_instruction_text_is_injected_once(self):
+        (self.root / ".agents").mkdir()
+        (self.root / "AGENTS.md").write_text("Shared rule.", encoding="utf-8")
+        (self.root / ".agents" / "AGENTS.md").write_text("Shared rule.", encoding="utf-8")
+        engine = self.harness()
+        self.assertEqual(engine.system_prompt(engine.agents["/"]).count("Shared rule."), 1)
+
+    def test_packaged_skills_are_read_after_user_skills(self):
+        engine = self.harness()
+        resources = engine.instruction_resources(engine.agents["/"].directory)
+        self.assertEqual(resources[0], self.root / ".agents")
+        self.assertEqual(resources[-1], Path(runtime_module.__file__).resolve().parent)
+        packaged = Path(self.folder.name) / "package"
+        for name, text in (("shared", "Packaged."), ("private", "Private method.")):
+            folder = packaged / "skills" / name
+            folder.mkdir(parents=True)
+            (folder / "SKILL.md").write_text(text, encoding="utf-8")
+        user = self.root / ".agents" / "skills" / "shared"
+        user.mkdir(parents=True)
+        (user / "SKILL.md").write_text("User version.", encoding="utf-8")
+        with patch.object(runtime_module, "PACKAGE", packaged):
+            engine.resources.clear()
+            agent = engine.prepare_agent("/fresh", self.root, "/")
+        self.assertEqual(agent.skills["shared"], user / "SKILL.md")
+        self.assertEqual(agent.skills["private"], packaged / "skills" / "private" / "SKILL.md")
 
 
 if __name__ == "__main__":

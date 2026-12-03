@@ -1,0 +1,17 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Run this checkout with the active Python environment (or python3 on PATH).
+# The caller's directory stays the workspace root, so `./run` starts Praxis2
+# for the directory you are in.
+project="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+python="${VIRTUAL_ENV:+$VIRTUAL_ENV/bin/python}"
+[[ -x "$python" ]] || python="python3"
+
+if ! "$python" -c "import praxis2" >/dev/null 2>&1; then
+    echo "praxis2 is not installed in $python" >&2
+    echo "Install it into that environment with: uv pip install --python \"$python\" -e \"$project\"" >&2
+    exit 1
+fi
+
+exec "$python" -m praxis2 "$@"

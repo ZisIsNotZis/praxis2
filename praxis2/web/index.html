@@ -56,47 +56,23 @@
   </main>
   <dialog id="connection-settings" aria-labelledby="settings-title">
     <form id="connection-form">
-      <h2 id="settings-title">Model connection</h2>
-      <p>Saved connections are used the next time Praxis2 starts. Requests may consume quota or cost money.</p>
-      <label>Connection
-        <select name="kind">
-          <option value="auto">Automatic · subscription routes</option>
+      <h2 id="settings-title">Providers</h2>
+      <p>Requests try these entries from top to bottom. A failed entry cools down for five minutes and the next one is tried.</p>
+      <div id="entry-list" class="entry-list"></div>
+      <div class="entry-add">
+        <select id="entry-kind" aria-label="New provider entry">
+          <option value="chatgpt">ChatGPT subscription</option>
           <option value="volcengine">Volcengine Coding Plan</option>
-          <option value="deepseek">DeepSeek · pay as you go, off-peak only</option>
+          <option value="deepseek">DeepSeek API</option>
           <option value="custom">Custom or local server</option>
         </select>
-      </label>
-      <section id="automatic-connection">
-        <p id="chatgpt-connection"></p>
-        <button id="chatgpt-login" type="button">Sign in to ChatGPT</button>
-        <p>Automatic order: ChatGPT → Coding Plan → optional local fallback → optional official DeepSeek.</p>
-        <label>ChatGPT weekly quota to keep available (%)
-          <input name="reserve" type="number" min="0" max="100" step="1" value="15">
-        </label>
-        <label class="settings-checkbox"><input name="allow_paid" type="checkbox">
-          Allow official DeepSeek as a paid, off-peak fallback
-        </label>
-      </section>
-      <section id="connection-fields" hidden>
-        <div id="custom-connection" hidden>
-          <label>Protocol
-            <select name="protocol">
-              <option value="chat">Chat Completions</option>
-              <option value="responses">Responses</option>
-            </select>
-          </label>
-          <label>Base URL <input name="base_url" type="url" placeholder="http://127.0.0.1:8080/v1"></label>
-        </div>
-        <label>Model <input name="model" type="text"></label>
-        <label>Reasoning effort <input name="effort" type="text" placeholder="Provider default"></label>
-        <label>API key <input name="token" type="password" autocomplete="off"></label>
-      </section>
+        <button id="add-entry" type="button">Add entry</button>
+      </div>
       <p id="settings-result" role="status"></p>
       <div class="settings-actions">
-        <button id="test-connection" type="button" hidden>Test connection</button>
         <button id="stop-workbench" type="button">Stop Praxis2</button>
         <button id="close-settings" type="button">Close</button>
-        <button type="submit">Save connection</button>
+        <button type="submit">Save providers</button>
       </div>
     </form>
   </dialog>

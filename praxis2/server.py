@@ -1,20 +1,21 @@
 """Loopback HTTP UI and diagnostics API."""
 
-from datetime import datetime
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import logging
+import socket
+from contextlib import suppress
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from math import isfinite
 from pathlib import Path
-import socket
 from threading import Thread
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 from uuid import uuid4
 
-from .settings import public_settings, save_settings, test_connection
 from .metrics import Activity
-from .tools import ToolError, write_atomic
-
+from .settings import public_settings, save_settings, test_connection
+from .builtin_tools import ToolError, write_atomic
 
 LOG = logging.getLogger(__name__)
 MAX_WAIT_SECONDS = 45
@@ -49,12 +50,23 @@ def stats_bound(value, name):
 
 class Server(ThreadingHTTPServer):
     daemon_threads = True
+    engine: Any
+    review_path: Path
+    review: dict | None
+    login_status: str
+    instance_id: str
+    inspect_root: bool
+    track_root_tasks: bool
 
     def server_bind(self):
         if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             # Winsock's SO_REUSEADDR permits a second listener on an occupied port.
             self.allow_reuse_address = False
-            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            self.socket.setsockopt(
+                socket.SOL_SOCKET,
+                socket.SO_EXCLUSIVEADDRUSE,  # type: ignore[attr-defined]
+                1,
+            )
         super().server_bind()
 
     def __init__(self, address, engine=None, *, inspect_root=False, track_root_tasks=True):
@@ -69,7 +81,11 @@ class Server(ThreadingHTTPServer):
     def attach_engine(self, engine):
         self.engine = engine
         self.review_path = engine.internal / "review.json"
-        self.review = json.loads(self.review_path.read_bytes()) if self.review_path.is_file() else None
+        try:
+            self.review = json.loads(self.review_path.read_bytes()) if self.review_path.is_file() else None
+        except (OSError, ValueError) as exc:
+            LOG.warning("Could not read %s: %s", self.review_path, exc)
+            self.review = None
 
     def update_review(self, body):
         if set(body) == {"dismiss"}:
@@ -95,8 +111,9 @@ class Server(ThreadingHTTPServer):
         return {"review": review}
 
 class Handler(BaseHTTPRequestHandler):
-    def log_message(self, message, *args):
-        LOG.debug("%s %s", self.address_string(), message % args)
+    server: Any
+    def log_message(self, format, *args):
+        LOG.debug("%s %s", self.address_string(), format % args)
 
     def send_bytes(self, status, data, kind, *, etag=None):
         self.send_response(status)
@@ -111,10 +128,8 @@ class Handler(BaseHTTPRequestHandler):
         if etag is not None:
             self.send_header("ETag", etag)
         self.end_headers()
-        try:
+        with suppress(BrokenPipeError, ConnectionResetError):
             self.wfile.write(data)
-        except (BrokenPipeError, ConnectionResetError):
-            pass
 
     def send_json(self, value, status=200, *, etag=None):
         self.send_bytes(status, json.dumps(value, ensure_ascii=False).encode(), "application/json; charset=utf-8",
@@ -150,7 +165,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(engine.account_balance(path))
                 return
             if url.path == "/api/settings":
-                self.send_json({**public_settings(), "login_status": self.server.login_status})
+                self.send_json({**public_settings(), "login_status": self.server.login_status,
+                                "login_entry": getattr(self.server, "login_entry", None)})
                 return
             if url.path == "/api/feedback":
                 with engine.changed:
@@ -260,16 +276,17 @@ class Handler(BaseHTTPRequestHandler):
                 return {"scope": scope or "directory", "since": since, "until": until,
                         "paths": sorted(agent.path.lstrip("/") or "." for agent in agents),
                         **Activity.usage_in_range(activities, start, end)}
-            value = Activity.workspace_view(activities, scope=scope)
+            value = Activity.workspace_view(activities, scope=scope or "directory")
             if scope in {"scheduled", "subtree"}:
                 value["paths"] = sorted(agent.path.lstrip("/") or "." for agent in agents)
             return value
 
-    def login_chatgpt(self):
+    def login_chatgpt(self, entry_id=None):
         from .chatgpt_auth import ChatGPTAuthError, login
+        from .provider_config import chatgpt_auth_path
 
         try:
-            login()
+            login(path=chatgpt_auth_path(entry_id) if entry_id else None)
         except (ChatGPTAuthError, OSError, ValueError):
             self.server.login_status = "failed"
         else:
@@ -294,11 +311,15 @@ class Handler(BaseHTTPRequestHandler):
                 raise ToolError("Expected a JSON object.")
             engine = self.server.engine
             if self.path == "/api/chatgpt-login":
+                entry_id = body.get("entry")
+                if entry_id is not None and not isinstance(entry_id, str):
+                    raise ToolError("Provide a ChatGPT entry to sign in.")
                 with engine.changed:
                     if self.server.login_status != "pending":
                         self.server.login_status = "pending"
-                        Thread(target=self.login_chatgpt, daemon=True).start()
-                self.send_json({"status": self.server.login_status})
+                        self.server.login_entry = entry_id
+                        Thread(target=self.login_chatgpt, args=(entry_id,), daemon=True).start()
+                self.send_json({"status": self.server.login_status, "entry": self.server.login_entry})
                 return
             if self.path == "/api/test-connection":
                 self.send_json(test_connection(body))
@@ -306,6 +327,7 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/api/settings":
                 with engine.changed:
                     result = save_settings(body)
+                    engine.reload_provider_entries()
                 self.send_json(result)
                 return
             path = body.get("path", ".")

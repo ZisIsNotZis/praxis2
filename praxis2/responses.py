@@ -1,16 +1,28 @@
 """ChatGPT-plan inference with the public Responses API."""
 
-from hashlib import sha256
 import json
 import time
+from hashlib import sha256
 from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 from .chatgpt_auth import ChatGPTAuthError, TokenError, chatgpt_opener
-from .model import (ACCOUNT_BALANCE_CODES, CONNECTION_ERRORS, DEFAULT_REASONING_EFFORT, RESPONSES_REPLAY, RETRYABLE_HTTP_STATUSES,
-                    CredentialsUnavailable, InsufficientBalance, ModelError, ModelTransportError,
-                    api_error, error_diagnostics, rate_limit_telemetry, setting, usage_record)
-
+from .model import (
+    ACCOUNT_BALANCE_CODES,
+    CONNECTION_ERRORS,
+    DEFAULT_REASONING_EFFORT,
+    RESPONSES_REPLAY,
+    RETRYABLE_HTTP_STATUSES,
+    CredentialsUnavailable,
+    InsufficientBalance,
+    ModelError,
+    ModelTransportError,
+    api_error,
+    error_diagnostics,
+    rate_limit_telemetry,
+    setting,
+    usage_record,
+)
 
 ENDPOINT = "https://api.openai.com/v1/responses"
 TERMINAL_EVENTS = {"response.completed", "response.failed", "response.incomplete", "error"}
@@ -75,7 +87,8 @@ def responses_input(messages, tools, *, fingerprint=None, replayed=None, reset=F
                 if original["content"] == content and original.get("tool_calls") == message.get("tool_calls"):
                     for item in output:
                         add(item)
-                    replayed.extend(output)
+                    if replayed is not None:
+                        replayed.extend(output)
                     continue
         if content or role != "assistant":
             add({"role": "developer" if role == "system" else role, "content": input_content(content)})
@@ -104,7 +117,10 @@ def terminal_event(stream, started, timeout):
             if line.startswith(b"data:"):
                 data.append(line[5:].removeprefix(b" "))
             elif not line and data:
-                event = json.loads(b"\n".join(data))
+                try:
+                    event = json.loads(b"\n".join(data))
+                except ValueError as exc:
+                    raise ModelError("Invalid Responses event.", retryable=True, protocol_error=True) from exc
                 data.clear()
                 if event["type"] in TERMINAL_EVENTS:
                     return event
@@ -126,7 +142,7 @@ def assistant_message(output):
                           "function": {"name": item["name"], "arguments": item["arguments"]}})
         elif item["type"] == "reasoning":
             summaries.extend(part["text"] for part in item.get("summary", []) if part["type"] == "summary_text")
-    reply = {"role": "assistant", "content": "\n".join(text)}
+    reply: dict[str, object] = {"role": "assistant", "content": "\n".join(text)}
     if calls:
         reply["tool_calls"] = calls
     if summaries:
@@ -135,17 +151,23 @@ def assistant_message(output):
     return reply
 
 
+def default_model():
+    """Return the ChatGPT model id used when an entry does not name one."""
+    return setting("CHATGPT_MODEL_ID", "gpt-6.2-sol")
+
+
 class ResponsesModel:
+    provider = ""
     chatgpt = True
     official = False
     endpoint = ENDPOINT
     public_api = False
     mode = "strip"
 
-    def __init__(self, auth, *, effort=None, route_scope=None):
+    def __init__(self, auth, *, effort=None, route_scope=None, model=None):
         self.auth = auth
         self.opener = chatgpt_opener()
-        self.model = setting("CHATGPT_MODEL_ID", "gpt-6.2-sol")
+        self.model = model or default_model()
         self.effort = setting("CHATGPT_REASONING_EFFORT", DEFAULT_REASONING_EFFORT) if effort is None else effort
         self.window = setting("CONTEXT_WINDOW_TOKENS", 922_000, int)
         self.timeout = setting("MODEL_TIMEOUT_S", 300, float)
@@ -269,6 +291,7 @@ class ResponsesModel:
                 telemetry = rate_limit_telemetry(stream.headers)
                 event = terminal_event(stream, started, self.timeout)
         except HTTPError as exc:
+            detail = ""
             with exc:
                 try:
                     detail = exc.read(8192).decode("utf-8", errors="replace")
@@ -315,7 +338,8 @@ class ResponsesModel:
                 and any(part["type"] == "output_text" and part["text"].strip() for part in item["content"])
                 for item in response["output"]
             )
-            usage["returned_reasoning_chars"] = len(reply.get("reasoning_content", ""))
+            reasoning = reply.get("reasoning_content")
+            usage["returned_reasoning_chars"] = len(reasoning) if isinstance(reasoning, str) else 0
             usage["thinking_enabled"] = "reasoning" in body or bool(reply.get("reasoning_content"))
             if event["type"] == "response.incomplete":
                 reason = (response.get("incomplete_details") or {}).get("reason", "unknown reason")

@@ -16,25 +16,10 @@ With [uv](https://docs.astral.sh/uv/getting-started/installation/) installed, op
 uvx praxis2
 ```
 
-Praxis2 opens the local workbench in your browser. The browser tab can close while the process continues. Stop it with Ctrl+C in the terminal, then launch it in the same project directory to return to your work.
+Praxis2 opens the workbench in your browser. Prefer double-click installation or a bundled runtime? [Download Praxis2](https://github.com/ZisIsNotZis/praxis2/releases/latest).
 
-[Download from GitHub Releases](https://github.com/ZisIsNotZis/praxis2/releases/latest) if you prefer a bundled runtime.
-
-- **Windows x64.** Run the user-level Setup executable and open Praxis2 from Start. The workspace is `Praxis2` in Documents. The preview installer is unsigned.
-- **Linux x64.** Extract the archive, then run its `praxis2` launcher with the working directory set to your project.
-- **macOS arm64.** The portable archive is a preview. Extract it and run its launcher from your project directory.
-
-The launcher uses your regular browser. For the `uvx` route, add Git and ripgrep to your system when your projects need version control and fast file search.
-
-Open **Settings** to sign in to ChatGPT, add a Volcengine or DeepSeek key, or connect an OpenAI-compatible server. The first run opens this panel when no connection is discovered. For llama.cpp, choose **Custom or local server**, choose **Chat Completions**, and enter the server’s `/v1` base URL and model ID. Choose **Test connection** to check tool support, then **Save connection** and reopen Praxis2. Testing and running may use quota or incur charges. [Provider configuration](docs/PROVIDERS.zh.md#本机配置)
-
-![Praxis2 connection settings with a local model endpoint](docs/media/connection.png)
-
-## Give it a first goal
-
-> Make an offline HTML index for the notes in this directory. Group related notes, link to the source files, and tell me how to open the result and spot-check it.
-
-Use a workspace with a few non-sensitive Markdown notes. Send the goal, then open the HTML file the team hands back and follow one of its source links. Return to the same directory to review the saved trajectory, outcomes, and remaining work.
+- **Windows x64.** Run Setup and open Praxis2 from Start. It opens the `Praxis2` folder under Documents. The preview installer is unsigned.
+- **Linux x64 and macOS arm64.** Extract the archive and run its `praxis2` launcher from your project directory. The macOS package is a preview.
 
 <details>
 <summary>See a first result without connecting an account</summary>
@@ -45,6 +30,26 @@ This is a recorded run of the packaged workbench against a scripted local model.
 
 </details>
 
+## Your first project
+
+1. **Connect a model.** Open **Settings**. Sign in to ChatGPT, enter a Volcengine or DeepSeek key, or use **Custom or local server**. For llama.cpp, select **Chat Completions** and enter your server’s `/v1` base URL and model ID. Add one entry per account, order them by preference, and try **Test connection** before **Save providers**. Saved entries apply to the next request without a restart. Testing and running may use quota or incur charges. [Provider configuration](docs/PROVIDERS.zh.md#本机配置)
+2. **Give it a small goal.** Put a few non-sensitive Markdown notes in the workspace. Send this goal:
+
+   > Make an offline HTML index for the notes in this directory. Group related notes, link to their source files, and tell me how to open and spot-check the result.
+
+3. **Check the result and return.** Open the resulting HTML and follow one source link. To stop the workbench, choose **Settings → Stop Praxis2**, or press Ctrl+C in the launch terminal. Closing the browser tab leaves the process running. Reopen the same workspace to see the saved work and continue.
+
+<details>
+<summary>Installation and startup help</summary>
+
+- **The package mirror can’t find Praxis2.** Use the official PyPI index: `uvx --default-index https://pypi.org/simple praxis2`.
+- **Need a specific port?** Praxis2 scans upward from 8787 by default. Pass `--port 9000` to require one, or `--noopen` to keep the browser closed.
+- **A project needs Git or fast file search.** With the `uvx` install, add Git and ripgrep to your system as needed.
+
+</details>
+
+![Praxis2 connection settings with a local model endpoint](docs/media/connection.png)
+
 ## How it works
 
 - A directory owns its context and work history. Teammates can inspect shared evidence and independently review results.
@@ -53,3 +58,7 @@ This is a recorded run of the packaged workbench against a scripted local model.
 - The harness runs locally with workspace tools that can execute commands. Use directories and credentials appropriate for the work you assign.
 
 [Operations and recovery](docs/OPERATIONS.zh.md) · [Design index](docs/INDEX.zh.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [AGPL-3.0](LICENSE)
+
+## Feedback
+
+[Open an issue](https://github.com/ZisIsNotZis/praxis2/issues/new) with the task you tried, where you got stuck, your platform and version, and a short way to reproduce it. Remove credentials and private workspace content. Send vulnerability details through the [private reporting channel](SECURITY.md).

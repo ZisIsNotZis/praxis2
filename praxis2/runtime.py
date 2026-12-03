@@ -1,51 +1,76 @@
 """One serial loop and one append-only trajectory for each path."""
 
-from bisect import bisect_right
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation
-from hashlib import sha256
-from itertools import chain
 import json
 import logging
 import os
-from pathlib import Path
 import posixpath
 import random
 import re
-from reprlib import Repr
-from textwrap import shorten
 import threading
 import time
+from bisect import bisect_right
+from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from hashlib import sha256
+from itertools import chain
+from pathlib import Path
+from reprlib import Repr
+from textwrap import shorten
 from urllib.error import HTTPError
 
+from . import running
 from .metrics import Activity, TimeIndex, UsageIndex, milliseconds
-from .model import (RESPONSES_REPLAY, ConcurrencyLimit, CredentialsUnavailable, InsufficientBalance,
-                    Model, ModelError, ModelTransportError, context_parts, setting)
+from .model import (
+    RESPONSES_REPLAY,
+    ConcurrencyLimit,
+    CredentialsUnavailable,
+    InsufficientBalance,
+    Model,
+    ModelError,
+    ModelTransportError,
+    context_parts,
+    setting,
+)
 from .processes import Processes
 from .routed_model import REASONING_ROUTE, RoutedModel, RoutesWaiting
-from .tools import (REASONED_TOOLS, REASON_LIMIT, SPECS, Assignment, ToolError, ToolResult, WorkspaceTools,
-                    check_tool_arguments, checkpoint_text, default_process_action, inline_image_error,
-                    limit_text, write_atomic)
+from .tool_catalog import CATALOG, prompt_text, read_text
+from .builtin_tools import (
+    REASON_LIMIT,
+    Assignment,
+    ToolError,
+    ToolResult,
+    WorkspaceTools,
+    check_tool_arguments,
+    checkpoint_text,
+    default_process_action,
+    inline_image_error,
+    limit_text,
+    write_atomic,
+)
 from .trajectory import TURN_BOUNDARIES, Trajectory, TrajectoryReadUnavailable
-from .work import COMMANDS, DIRECTORY_CHECK_S, RELEASE, Work, display_time, task_text, timer_started_at
-
+from .work import (
+    COMMANDS,
+    DIRECTORY_CHECK_S,
+    RELEASE,
+    Work,
+    display_time,
+    task_text,
+    timer_started_at,
+)
 
 LOG = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parent.parent
 PACKAGED_RESOURCES = Path(__file__).resolve().parent / "resources"
+HARNESS = "HARNESS.md"
+PACKAGE = Path(__file__).resolve().parent
 if PACKAGED_RESOURCES.is_dir():
     ROOT = PACKAGED_RESOURCES
 MODEL_FIELDS = {"role", "content", "tool_calls", "tool_call_id", "reasoning_content"}
-METHODS = {spec["function"]["name"]: spec["function"]["parameters"] for spec in SPECS}
 LEGACY_TOOL_NAMES = {"message": "message_parent"}
 INSPECTION_METHODS = {"tree", "read", "grep", "history", "skill", "git"}
-INSPECTION_SPECS = [tool for tool in SPECS if tool["function"]["name"] in INSPECTION_METHODS]
-READ_ONLY_METHODS = INSPECTION_METHODS | {"git_status", "git_diff", "git_show", "git_blame"}
-BALANCE_RESERVE_POLL_S = 30
-BALANCE_RETRY_S = 60
+BALANCE_POLL_S = 300
 CREDENTIALS_RECHECK_S = 3
 CONCURRENCY_RECOVERY_S = 120
 REFERENCE_MIN_CHARS = 256
@@ -65,7 +90,7 @@ def is_confirmation_event(entry):
 
 def tool_changes_workspace(name, args):
     name = LEGACY_TOOL_NAMES.get(name, name)
-    if not isinstance(args, dict) or name not in METHODS:
+    if not isinstance(args, dict) or CATALOG.parameters(name) is None:
         return False
     if name == "process":
         return default_process_action(args.get("action"), args.get("argv")) not in ("status", "resources")
@@ -73,11 +98,11 @@ def tool_changes_workspace(name, args):
         return args.get("tasks") != []
     if name == "schedule_projects":
         return args.get("projects") is not None
-    return name not in READ_ONLY_METHODS
+    return not CATALOG.read_only(name)
 
 
 def timestamp():
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+    return datetime.now(UTC).isoformat(timespec="milliseconds")
 
 
 def row(role, content, **meta):
@@ -87,22 +112,6 @@ def row(role, content, **meta):
 def directory_key(root, directory):
     relative = directory.relative_to(root).as_posix()
     return "/" if relative == "." else "/" + relative
-
-
-def acquire_lock(path):
-    stream = path.open("a+b")
-    stream.seek(0)
-    try:
-        if os.name == "nt":
-            import msvcrt
-            msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
-        else:
-            import fcntl
-            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
-        stream.close()
-        raise RuntimeError(f"Praxis2 lock is already held: {path}") from None
-    return stream
 
 
 def readable_args(call):
@@ -211,7 +220,6 @@ class Agent:
     memory_release_version: int = 0
     context_bands: set = field(default_factory=set)
     skills: dict = field(default_factory=dict)
-    skill_descriptions: str = ""
     loaded_skills: set = field(default_factory=set)
     instruction_sources: list = field(default_factory=list)
     process_logs: set = field(default_factory=set)
@@ -392,22 +400,21 @@ class Agent:
 
 class Harness:
     def __init__(self, root, model=None, *, entry_skill=None, entry_skill_root=False, hold=False,
-                 reserve_cny=None, paid_hour_cny=None, projects=(), resume_project_scope=False, quota_status=None):
+                 paid_hour_cny=None, projects=(), resume_project_scope=False, quota_status=None, port=None):
         if entry_skill_root and not entry_skill:
             raise ValueError("entry_skill_root requires an entry_skill name.")
         self.root = Path(root).resolve(strict=True)
+        if blocked := running.conflicts(self.root):
+            other = blocked[0]
+            raise ToolError(f"Praxis2 already has a Harness for {other['root']} (pid {other['pid']}, port {other['port']}).")
         self.internal = self.root / ".praxis2"
         self.project_scope_state = self.internal / "project-scope.json" if resume_project_scope else None
         self.require_project_completion_marker = bool(setting("REQUIRE_PROJECT_COMPLETION_MARKER", 0, int))
-        self.locks = {}
         self.model = model or Model()
         self.quota_status = quota_status
         self.provider = getattr(self.model, "provider", None) or (
             "chatgpt" if getattr(self.model, "chatgpt", False) else "deepseek"
         )
-        if reserve_cny is not None and not getattr(self.model, "official", False):
-            raise ToolError("A balance reserve requires the official DeepSeek endpoint.")
-        self.reserve_cny = reserve_cny
         self.paid_hour_nano = int(paid_hour_cny * 1_000_000_000) if paid_hour_cny is not None else None
         if self.paid_hour_nano is not None:
             if not isinstance(self.model, RoutedModel) or self.paid_hour_nano <= 0:
@@ -415,15 +422,11 @@ class Harness:
             self.model.paid_retry_at = self.paid_spending_retry
         self.balance = {}
         self.balance_due = 0
-        self.balance_lock = threading.Lock()
-        self.balance_hold = "checking" if reserve_cny is not None else None
-        self.balance_retry_at = None
-        self.balance_probe = None
         self.credentials_hold = None
-        self.prompt = (ROOT / "AGENTS.md").read_text(encoding="utf-8-sig").strip()
-        self.entry_skill = None
         self.entry_skill_info = None
+        self.entry_skill_raw = False
         self.resources = {}
+        self.instruction_digests = {}
         self.skill_metadata = {}
         self.high_delay = setting("WAKE_HIGH_DELAY_S", 1, float)
         self.low_delay = setting("WAKE_NORMAL_DELAY_S", 600, float)
@@ -459,9 +462,10 @@ class Harness:
         self._image_checks = {}
         self.processes = Processes(self)
         self.revision = 0
+        self.running_claimed = None
         try:
             with self.changed:
-                self.take_directory_lock(self.root)
+                self.prepare_directory(self.root)
                 self.scheduling_projects = self._project_scope(self.restore_project_scope(projects))
                 self.work = Work(self)
                 self.load_agents(entry_skill=entry_skill, entry_skill_root=entry_skill_root)
@@ -477,13 +481,13 @@ class Harness:
                 self.work.deliver()
                 self.work.start()
                 self.scheduler.start()
-                if reserve_cny is not None and not hold:
-                    threading.Thread(target=self.watch_balance, daemon=True, name="praxis2-balance").start()
+                if port is not None:
+                    self.running_claimed = running.claim(self.root, port)
         except BaseException:
             self.close()
             raise
 
-    def take_directory_lock(self, directory):
+    def prepare_directory(self, directory):
         internal = directory / ".praxis2"
         if next(internal.glob("sessions/*/trajectory.jsonl"), None) is not None:
             raise RuntimeError(f"Found separate legacy trajectories in {internal / 'sessions'}. "
@@ -494,16 +498,12 @@ class Harness:
                 ignore.write("# Local Praxis2 state\n*\n")
         except FileExistsError:
             pass
-        try:
-            self.locks[directory] = acquire_lock(internal / "harness.lock")
-        except RuntimeError:
-            raise RuntimeError(f"Praxis2 already has this directory open: {directory}") from None
 
     @property
     def non_probe_hold_reason(self):
         if self.hold:
             return "manual"
-        return "credentials_unavailable" if self.credentials_hold else self.balance_hold
+        return "credentials_unavailable" if self.credentials_hold else None
 
     def paid_spending_retry(self):
         with self.changed:
@@ -513,10 +513,7 @@ class Harness:
 
     @property
     def hold_reason(self):
-        reason = self.non_probe_hold_reason
-        if reason or self.balance_retry_at is None:
-            return reason
-        return "chatgpt_usage_limit" if getattr(self.model, "chatgpt", False) else "balance_insufficient"
+        return self.non_probe_hold_reason
 
     def interrupt_pending_grace(self):
         if self.hold_reason is not None:
@@ -542,19 +539,13 @@ class Harness:
             status = self.model.status(path)
             if any(getattr(route.model, "chatgpt", False) for route in self.model.router.routes.values()):
                 status["usage_url"] = chatgpt_usage_url
-            for route in status["routes"]:
-                model = self.model.router.routes[route["label"]].model
-                if getattr(model, "official", False):
-                    route["balance"] = self.deepseek_balance(model)
-                    break
-            return {"supported": True, "provider": "auto", **status}
+            return {"supported": True, "provider": "entries", **status}
         if getattr(self.model, "chatgpt", False):
             routes = self.quota_status(path)["routes"] if self.quota_status else ()
             weekly = next((window for route in routes for window in route["windows"]
                            if window["name"] == "weekly"), None)
             remaining = weekly["remaining_percent"] if weekly and (weekly["fresh"] or weekly["exhausted"]) else None
             return {"supported": True, "provider": "chatgpt",
-                    "usage_limited": self.balance_retry_at is not None,
                     "remaining_percent": remaining, "usage_url": chatgpt_usage_url,
                     **({"weekly": weekly} if weekly is not None else {})}
         if not getattr(self.model, "official", False):
@@ -562,19 +553,18 @@ class Harness:
         return {"supported": True, **self.deepseek_balance(self.model)}
 
     def deepseek_balance(self, model):
-        with self.balance_lock:
-            if time.monotonic() >= self.balance_due:
-                try:
-                    self.balance = {**model.account_balance(), "checked_at": time.time(), "stale": False}
-                except CredentialsUnavailable:
-                    self.balance = {**self.balance, "stale": True, "error": "credentials_unavailable"}
-                except HTTPError as exc:
-                    error = "credentials_rejected" if exc.code in (401, 403) else "query_failed"
-                    self.balance = {**self.balance, "stale": True, "error": error}
-                except (OSError, ValueError, KeyError, TypeError, ModelError):
-                    self.balance = {**self.balance, "stale": True, "error": "query_failed"}
-                self.balance_due = time.monotonic() + (BALANCE_RESERVE_POLL_S if self.reserve_cny is not None else 60)
-            return self.balance.copy()
+        if time.monotonic() >= self.balance_due:
+            try:
+                self.balance = {**model.account_balance(), "checked_at": time.time(), "stale": False}
+            except CredentialsUnavailable:
+                self.balance = {**self.balance, "stale": True, "error": "credentials_unavailable"}
+            except HTTPError as exc:
+                error = "credentials_rejected" if exc.code in (401, 403) else "query_failed"
+                self.balance = {**self.balance, "stale": True, "error": error}
+            except (OSError, ValueError, KeyError, TypeError, ModelError):
+                self.balance = {**self.balance, "stale": True, "error": "query_failed"}
+            self.balance_due = time.monotonic() + BALANCE_POLL_S
+        return self.balance.copy()
 
     def select_route(self, agent, label):
         if not isinstance(self.model, RoutedModel):
@@ -588,28 +578,26 @@ class Harness:
         self.changed.notify_all()
         return status
 
-    def watch_balance(self):
-        while not self.stop_event.is_set():
-            balance = self.account_balance()
-            reason = "balance_unavailable"
-            if not balance.get("stale") and balance.get("available") is False:
-                reason = "balance_insufficient"
-            elif not balance.get("stale") and balance.get("available") is True:
-                try:
-                    cny = next((Decimal(str(item["total_balance"])) for item in balance["balances"]
-                                if item["currency"] == "CNY"), None)
-                    if cny is not None and cny.is_finite():
-                        reason = "balance_reserve" if cny <= self.reserve_cny else None
-                except (InvalidOperation, KeyError, TypeError):
-                    pass
-            with self.changed:
-                if self.balance_hold != reason:
-                    if reason is not None:
-                        self.interrupt_pending_grace()
-                    self.balance_hold = reason
-                    self.revision += 1
-                    self.changed.notify_all()
-            self.stop_event.wait(max(0, self.balance_due - time.monotonic()))
+    def reload_provider_entries(self):
+        """Apply edited Settings entries to the live router without a restart."""
+        if not isinstance(self.model, RoutedModel):
+            raise ToolError("Provider entries apply after restarting without --provider.")
+        from .settings import build_routes, load_settings
+
+        routes = build_routes(load_settings())
+        if not routes:
+            raise ToolError("Keep at least one enabled provider entry.")
+        self.model.router.replace_routes(routes)
+        self.revision += 1
+        self.changed.notify_all()
+
+    @staticmethod
+    def route_wait_view(agent):
+        if agent.capacity_wait is None or agent.capacity_wait[0] >= len(agent.rows):
+            return None
+        entry = agent.rows[agent.capacity_wait[0]]
+        return {"state": entry.get("route_wait_state"), "detail": entry.get("route_wait_detail"),
+                "entry": entry.get("route_wait_entry"), "next_at": agent.capacity_wait[1]}
 
     def close(self):
         with self.changed:
@@ -622,16 +610,10 @@ class Harness:
             self.processes.thread.join(timeout=.5)
         if (work := getattr(self, "work", None)) and work.thread and work.thread is not threading.current_thread():
             work.thread.join(timeout=.2)
-        with self.changed:
-            self.release_locks_when_stopped()
-
-    def release_locks_when_stopped(self):
-        if self.stop_event.is_set() and not any(agent.active for agent in self.agents.values()):
-            if self.locks and (work := getattr(self, "work", None)):
-                work.store.close()
-            for stream in self.locks.values():
-                stream.close()
-            self.locks.clear()
+        if work := getattr(self, "work", None):
+            work.close()
+        if self.running_claimed is not None:
+            running.release(self.root)
 
     def _wait_for_turn_boundary(self, root, seconds, *, projects=None):
         """Called with changed held through the caller's boundary operation."""
@@ -772,33 +754,57 @@ class Harness:
         return summary
 
     def instruction_resources(self, directory):
+        """Skill sources for one agent, nearest first, packaged skills last."""
         hierarchy = [directory, *(p for p in directory.parents if p.is_relative_to(self.root))]
-        return [*(p / ".agents" for p in hierarchy), Path.home() / ".agents", ROOT]
+        return [*(p / ".agents" for p in hierarchy), Path.home() / ".agents", PACKAGE]
+
+    def instruction_files(self, directory):
+        """Instruction files for one agent, nearest first, the harness baseline last."""
+        hierarchy = [directory, *(p for p in directory.parents if p.is_relative_to(self.root))]
+        files = [path for base in hierarchy for path in (base / "AGENTS.md", base / ".agents" / "AGENTS.md")]
+        home = Path.home() / ".agents"
+        files.extend((home / "AGENTS.md", home / ".agents" / "AGENTS.md", ROOT / HARNESS))
+        return files
+
+    def agent_instructions(self, directory):
+        """Read each applicable instruction file once; identical text keeps the nearer path."""
+        sources, seen = [], set()
+        for path in self.instruction_files(directory):
+            if not path.is_file():
+                continue
+            text = read_text(path)
+            if not text:
+                continue
+            digest = sha256(text.encode()).digest()
+            if digest in seen:
+                continue
+            seen.add(digest)
+            sources.append((path, text))
+        return sources
+
+    @staticmethod
+    def read_skills(resource):
+        return {source.parent.name: source for source in sorted((resource / "skills").glob("*/SKILL.md"))
+                if re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", source.parent.name)}
 
     def reload_instructions(self, root, seconds=0):
         with self.changed:
             self._wait_for_turn_boundary(root, seconds)
-            # Read every source before publishing changes to any agent.
-            instructions = {}
-            for resource in self.resources:
-                path = resource / "AGENTS.md"
-                try:
-                    instructions[resource] = path.read_text(encoding="utf-8-sig").strip()
-                except FileNotFoundError:
-                    if resource == ROOT:
-                        raise ToolError(f"Harness instructions are missing: {path}") from None
-                    instructions[resource] = ""
-                except (OSError, UnicodeError) as exc:
-                    raise ToolError(f"Cannot reload instructions from {path}: {exc}") from None
-            count = sum(instructions[resource] != stored[1] for resource, stored in self.resources.items())
+            baseline = ROOT / HARNESS
+            if not baseline.is_file():
+                raise ToolError(f"Harness instructions are missing: {baseline}")
+            digests = {}
+            for agent in self.agents.values():
+                for resource in self.instruction_resources(agent.directory):
+                    self.resources[resource] = self.read_skills(resource)
+                digests.update({path: sha256(text.encode()).hexdigest()
+                                for path, text in self.agent_instructions(agent.directory)})
+            count = sum(digests.get(path) != self.instruction_digests.get(path)
+                        for path in digests.keys() | self.instruction_digests.keys())
+            self.instruction_digests = digests
+            for agent in self.agents.values():
+                agent.instruction_sources = [(path, "") for path, _ in self.agent_instructions(agent.directory)]
             if count:
-                self.prompt = instructions[ROOT]
-                self.resources = {resource: (skills, instructions[resource])
-                                  for resource, (skills, _) in self.resources.items()}
-                for agent in self.agents.values():
-                    agent.instruction_sources = [(resource / "AGENTS.md", instructions[resource])
-                                                 for resource in self.instruction_resources(agent.directory)
-                                                 if instructions[resource]]
                 self.revision += 1
                 self.changed.notify_all()
             return count
@@ -809,34 +815,27 @@ class Harness:
         resources = self.instruction_resources(directory)
         for resource in resources:
             if resource not in self.resources:
-                instruction = resource / "AGENTS.md"
-                self.resources[resource] = (
-                    {source.parent.name: source for source in sorted((resource / "skills").glob("*/SKILL.md"))
-                     if re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_-]*", source.parent.name)},
-                    self.prompt if resource == ROOT else
-                    (instruction.read_text(encoding="utf-8-sig").strip() if instruction.is_file() else ""),
-                )
-            skills, instructions = self.resources[resource]
-            for name, source in skills.items():
+                self.resources[resource] = self.read_skills(resource)
+            for name, source in self.resources[resource].items():
                 agent.skills.setdefault(name, source)
-            if instructions:
-                agent.instruction_sources.append((resource / "AGENTS.md", instructions))
+        for source, text in self.agent_instructions(directory):
+            agent.instruction_sources.append((source, ""))
+            self.instruction_digests[source] = sha256(text.encode()).hexdigest()
         local_skills = WorkspaceTools.local_skill(directory)
         for name, source in local_skills.items():
             agent.skills.setdefault(name, source)
         if entry_skill:
             self.bind_entry_skill(agent, entry_skill, entry_skill_root, local_skills, resources)
         descriptions = []
-        for name, path in sorted(agent.skills.items()):
-            if path not in self.skill_metadata:
-                self.skill_metadata[path] = WorkspaceTools.skill_metadata(path)
-            description = self.skill_metadata[path].get("description")
+        for name, skill_path in sorted(agent.skills.items()):
+            if skill_path not in self.skill_metadata:
+                self.skill_metadata[skill_path] = WorkspaceTools.skill_metadata(skill_path)
+            description = self.skill_metadata[skill_path].get("description")
             detail = " ".join(description.split()) if isinstance(description, str) else ""
             if len(detail) > SKILL_HINT_CHARS:
                 room = SKILL_HINT_CHARS - 1
                 detail = (shorten(detail, width=room, placeholder="") or detail[:room]) + "…"
             descriptions.append(f"- {name}: {detail}" if detail else f"- {name}")
-        agent.skill_descriptions = "\n".join(descriptions)
         return agent
 
     @staticmethod
@@ -848,13 +847,19 @@ class Harness:
             internal = directory / ".praxis2"
             local = internal / "children.json"
             if local.exists():
-                names = json.loads(local.read_bytes())
+                try:
+                    names = json.loads(local.read_bytes())
+                except (OSError, ValueError) as exc:
+                    raise ToolError(f"Invalid Agent child list: {local}") from exc
                 if not isinstance(names, list) or any(not isinstance(name, str) for name in names):
                     raise ToolError(f"Invalid Agent child list: {local}")
             else:
                 registry = internal / "agents.json"
                 if registry.exists():
-                    known = json.loads(registry.read_bytes())
+                    try:
+                        known = json.loads(registry.read_bytes())
+                    except (OSError, ValueError) as exc:
+                        raise ToolError(f"Invalid Agent registry: {registry}") from exc
                     if not isinstance(known, dict) or known.get("/", False) is not None:
                         raise ToolError(f"Invalid Agent registry: {registry}")
                     for child, previous_parent in known.items():
@@ -895,8 +900,9 @@ class Harness:
         if not require_root:
             # Preserve the historical named-mode text and its status fingerprint.
             skill = skill.replace("\r\n", "\n").replace("\r", "\n")
-        info = {"name": name, "path": str(source), "sha256": sha256(skill.encode("utf-8")).hexdigest()}
-        candidates = dict.fromkeys([*(self.resources[resource][0].get(name) for resource in resources),
+        info: dict[str, object] = {
+            "name": name, "path": str(source), "sha256": sha256(skill.encode("utf-8")).hexdigest()}
+        candidates = dict.fromkeys([*(self.resources[resource].get(name) for resource in resources),
                                     local_skills.get(name)])
         shadowed = []
         for candidate in candidates:
@@ -911,7 +917,25 @@ class Harness:
             info["shadowed"] = shadowed
         agent.skills[name] = source
         self.entry_skill_info = info
-        self.entry_skill = f"Skill selected by the user: {name}\n\n{skill}"
+        self.entry_skill_raw = require_root
+
+    def entry_skill_text(self):
+        if not self.entry_skill_info:
+            return ""
+        name = str(self.entry_skill_info["name"])
+        path = Path(str(self.entry_skill_info["path"]))
+        if self.entry_skill_raw:
+            try:
+                skill = path.read_bytes().decode("utf-8", errors="ignore")
+            except OSError:
+                skill = ""
+        else:
+            skill = read_text(path)
+        return f"Skill selected by the user: {name}\n\n{skill}"
+
+    @property
+    def entry_skill(self):
+        return self.entry_skill_text()
 
     def load_agents(self, *, entry_skill=None, entry_skill_root=False):
         for directory, parent_directory in self.directory_topology(self.root):
@@ -924,7 +948,7 @@ class Harness:
                 # The durable assignment survives, but its former trajectory cannot be reconstructed here.
                 continue
             if path != "/" and not self.work.retired(path):
-                self.take_directory_lock(directory)
+                self.prepare_directory(directory)
             self.agents[path] = self.prepare_agent(path, directory, parent,
                                                    entry_skill=entry_skill if path == "/" else None,
                                                    entry_skill_root=entry_skill_root)
@@ -941,8 +965,6 @@ class Harness:
         for agent in self.agents.values():
             children_by_parent.setdefault(agent.parent, []).append(agent)
         agents = {path: agent for path, agent in self.agents.items() if agent.directory.is_dir()}
-        registry = {path: agent.parent for path, agent in agents.items()}
-        mounts = [record for agent in agents.values() if (record := self.work.mount_record(agent)) is not None]
         children = {path: [] for path in agents}
         for agent in agents.values():
             if agent.parent is not None:
@@ -953,9 +975,6 @@ class Harness:
             data = json.dumps(sorted(children[agent.path]), ensure_ascii=False).encode()
             if not path.exists() or path.read_bytes() != data:
                 write_atomic(path, data)
-        for path, data in mounts:
-            write_atomic(path, data)
-        write_atomic(self.internal / "agents.json", json.dumps(registry, ensure_ascii=False, indent=2).encode())
         self.children_by_parent = children_by_parent
         self.agents_by_directory = {agent.directory: agent for agent in self.agents.values()}
 
@@ -985,12 +1004,6 @@ class Harness:
             raise ToolError('Use "." for the workspace root, or pass a path from /api/status.')
         return self.lookup(self.resolve_agent_path(self.agents["/"], path))
 
-    def release_retired_lock(self, agent):
-        if agent.directory in {self.root, self.work.anchor}:
-            return
-        if stream := self.locks.pop(agent.directory, None):
-            stream.close()
-
     def relative_agent_path(self, receiver, path):
         directory = self.root / path.lstrip("/")
         return Path(os.path.relpath(directory, receiver.directory)).as_posix()
@@ -1017,9 +1030,12 @@ class Harness:
     def check_path(self, agent, path, *, records=False, read_only=False):
         if self.work.retired(agent.path):
             raise ToolError("This Agent is decommissioned.")
-        scope = self.root if read_only else agent.directory
+        # Reads are filesystem-wide; writes stay inside this Agent's subtree.
+        if read_only and self.is_credential_path(path):
+            raise ToolError("Credential files are not readable by Agents.")
+        scope = Path(path.anchor) if read_only else agent.directory
         if not path.is_relative_to(scope):
-            raise ToolError("Path is outside the Harness workspace." if read_only else "Path is outside the Agent's directory.")
+            raise ToolError("Path is outside the Agent's directory.")
         parts = path.relative_to(scope).parts
         readable_record = records and agent.is_readable_record(path)
         if not readable_record and any(piece.casefold() in {".praxis2", ".git"} for piece in parts):
@@ -1040,10 +1056,21 @@ class Harness:
             for part in parts:
                 directory /= part
                 other = self.agents_by_directory.get(directory)
-                if other is not None and not self.work.retired(other.path) and self.owner_parent(other) == agent.path:
+                if other is not None and not self.work.retired(other.path) and other.path != agent.path:
                     label = self.relative_agent_path(agent, other.path)
                     raise ToolError(f"{label} owns this path. Assign changes to that Agent with tasks. "
                                     "For file inspection, use read, grep, or tree directly.")
+
+    @staticmethod
+    def is_credential_path(path):
+        home = Path.home()
+        blocked = [
+            home / ".ssh", home / ".aws", home / ".gnupg", home / ".kube",
+            home / ".netrc", home / ".git-credentials", home / ".docker" / "config.json",
+            home / ".config" / "gh" / "hosts.yml", home / ".config" / "praxis2",
+            home / ".pi" / "agent" / "auth.json", home / ".agents" / "auth.json",
+        ]
+        return any(path == item or path.is_relative_to(item) for item in blocked)
 
     def owner_parent(self, agent):
         parent = agent.parent
@@ -1075,13 +1102,13 @@ class Harness:
 
     def visible_descendants(self, agent, depth):
         queue = [(agent, depth)]
-        for parent, depth in queue:
-            if depth:
+        for parent, level in queue:
+            if level:
                 for child in self.children_by_parent.get(parent.path, ()):
                     if not child.directory.is_dir():
                         continue
                     yield child
-                    queue.append((child, depth - int(not self.work.retired(child.path))))
+                    queue.append((child, level - int(not self.work.retired(child.path))))
 
     def visible_ancestors(self, agent, depth):
         parents = []
@@ -1102,10 +1129,10 @@ class Harness:
             state = self.work.states.get(path)
             wake = member.wake_at
             scheduled = wake is not None and not member.paused
-            starting = (scheduled and not held and self.in_scheduling_scope(path)
+            starting = (scheduled and wake is not None and not held and self.in_scheduling_scope(path)
                         and not self.turn_draining(path) and member.queued_started_ms is None
                         and (member.grace_due is not None or wake <= now))
-            executing = member.turn_started_ms is not None or (member.active and self.balance_probe is not member)
+            executing = member.turn_started_ms is not None or member.active
             if starting or executing:
                 running[path] = busy[path] = member.turn_started_ms or member.grace_started_ms or wall
             if scheduled:
@@ -1176,9 +1203,9 @@ class Harness:
                 status, reason = "run", "unscheduled"
             states[path] = {"status": status, "status_reason": reason,
                             "waiting_for": waiting if status == "wait" else []}
-            if status in {"run", "wait"} and (parent := self.owner_parent(agent)) is not None:
+            if (status in {"run", "wait"} and (parent := self.owner_parent(agent)) is not None
+                    and reason != "unscheduled"):
                 # An orphan with no planned wake cannot justify suspending its parent.
-                if reason != "unscheduled":
                     dependencies.setdefault(parent, []).append({"kind": "agent", "path": path})
         return states
 
@@ -1260,9 +1287,7 @@ class Harness:
             return Harness.context_timeline(path, snapshot, own_summary, own_time)
         parts = ["Your Harness state", "Working memory:"]
         if own_summary is not None:
-            parts.insert(1, "You are taking over from a previous turn's saved memory. Check its decisions, "
-                            "actions, and plans against the actual goal and evidence. Keep what still holds "
-                            "and correct the rest.")
+            parts.insert(1, prompt_text("takeover"))
         if any(member["path"] != path and member["summary"] for member in snapshot["agents"]):
             parts.insert(-1, "Peer checkpoints are their authors' judgments. Check consequential claims against "
                              "evidence and use them to catch errors early. Raise corrections through message "
@@ -1376,8 +1401,8 @@ class Harness:
                 name = json.dumps(memory["name"], ensure_ascii=False)
                 content = f"Read the active note with history(note_name={name})."
             add(memory.get("updated_at"), ".", "private note", f"{memory['name']}{timer}: {content}")
-        return "\n".join(["Working context, oldest first. Saved memories are judgments. "
-                          "Check consequential claims against the goal and evidence.",
+        return "\n".join([("Working context, oldest first. Saved memories are judgments. "
+                          "Check consequential claims against the goal and evidence."),
                           *(text for _, text in sorted(items))])
 
     def bind_context(self, agent):
@@ -1530,10 +1555,8 @@ class Harness:
             return
         if restore_provider_hold:
             self.interrupt_pending_grace()
-            if credential_error:
+            if credential_error or balance_error:
                 self.credentials_hold = object()
-            if balance_error:
-                self.balance_retry_at = time.monotonic() + BALANCE_RETRY_S
         if usage.get("follow"):
             self.schedule(agent, 0)
         if kind == "error" and not requires_tool_review:
@@ -1565,7 +1588,7 @@ class Harness:
                 "wait" if "Active dependencies:" in confirmation["content"] else "deliver")
         if not agent.forced and any(event.get("kind") == "context_extreme" for event in pending):
             agent.forced = "compact" if usage.get("follow") else "pressure"
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         high = [event for event in pending if event.get("priority") == "high"]
         if high:
             latest = max(datetime.fromisoformat(event["time"]) for event in high)
@@ -1737,8 +1760,8 @@ class Harness:
             peer_versions = {member["path"]: member.get("summary_version") or 0
                              for member in snapshot.get("agents", ()) if not member.get("summary_indexed")}
             for event in agent.pending:
-                if event.get("kind") == "memory" and (observed := event.get("version")) is not None:
-                    if observed <= peer_versions.get(event.get("source"), 0):
+                if (event.get("kind") == "memory" and (observed := event.get("version")) is not None
+                        and observed <= peer_versions.get(event.get("source"), 0)):
                         event["covered_by_compact"] = version
         if summary == previous:
             return version
@@ -1747,18 +1770,14 @@ class Harness:
         return version
 
     def attach_subtrees(self, directories, parent):
-        attached, locked, prior_work = {}, [], {}
+        attached, prior_work = {}, {}
         try:
             for directory in directories:
                 for location, previous_parent in self.directory_topology(directory):
                     path = directory_key(self.root, location)
                     if path in self.agents:
                         raise ToolError(f"Agent directory already attached: {location}")
-                    try:
-                        self.take_directory_lock(location)
-                    except RuntimeError as exc:
-                        raise ToolError(str(exc)) from None
-                    locked.append(location)
+                    self.prepare_directory(location)
                     parent_path = parent.path if previous_parent is None else attached[previous_parent].path
                     agent = self.prepare_agent(path, location, parent_path)
                     agent.replay_trajectory()
@@ -1786,8 +1805,6 @@ class Harness:
                     self.work.reminders.pop(path, None)
                 else:
                     self.work.reminders[path] = reminders
-            for location in locked:
-                self.locks.pop(location).close()
             raise
         for agent in attached.values():
             self.index_activity(agent)
@@ -1851,9 +1868,9 @@ class Harness:
                 if not children:
                     return "No direct child Agents."
                 states = self.agent_states(present)
-                lines = ["Direct child status:", "run = executing or automatically continuing; "
+                lines = ["Direct child status:", ("run = executing or automatically continuing; "
                          "wait = awaiting a named dependency; pause = suspended; done = delivered. "
-                         "Deliveries arrive separately with the child's evidence."]
+                         "Deliveries arrive separately with the child's evidence.")]
                 for child in children:
                     details = states[child.path]
                     status = details["status"]
@@ -1909,7 +1926,7 @@ class Harness:
                     raise ToolError('Use a structured task entry with state="withdraw".')
                 if operation == "run" and (not isinstance(task, str) or not task.strip()):
                     raise ToolError(f'Task entry {index} needs nonempty task text for state="run".')
-                if operation == "run" and len(task) > 16_000:
+                if operation == "run" and isinstance(task, str) and len(task) > 16_000:
                     raise ToolError(f"Task entry {index} exceeds 16,000 characters. Give the outcome and essential constraints.")
                 if operation != "run" and task not in (None, ""):
                     raise ToolError(f'state="{operation}" does not take task text.')
@@ -1933,10 +1950,12 @@ class Harness:
                 if (operation != "run" or (not structured and task in COMMANDS)) and (
                         target is None or self.work.retired(path)):
                     raise ToolError(f"{self.relative_agent_path(agent, path)} has no commissioned Agent.")
-                if not structured and task == "/compact" and not self.work.active(path) and not target.active and target.wake_at is None:
+                if (not structured and task == "/compact" and not self.work.active(path)
+                        and (target is None or (not target.active and target.wake_at is None))):
                     raise ToolError(f"{self.relative_agent_path(agent, path)} is idle. Append a task to engage it.")
                 if operation == "decommission" and (
-                        path in self.live_state(time.time_ns() // 1_000_000)[1] or target.wake_at is not None):
+                        path in self.live_state(time.time_ns() // 1_000_000)[1]
+                        or (target is not None and target.wake_at is not None)):
                     raise ToolError(f'Cannot decommission "{self.relative_agent_path(agent, path)}" while it is running or waiting.')
                 if (operation == "run" and (structured or task not in COMMANDS)
                         and compact is None and not reuse_memory and not brief_only):
@@ -1977,15 +1996,7 @@ class Harness:
                 raise ToolError("A decommission entry cannot be combined with other entries for the same Agent.")
             if any(a != b and a.is_relative_to(b) for a in locations.values() for b in locations.values()):
                 raise ToolError("Dispatch direct children in one batch. Their paths cannot overlap.")
-            recommissioned = []
             try:
-                for path, location in locations.items():
-                    if self.work.retired(path) and location not in self.locks:
-                        try:
-                            self.take_directory_lock(location)
-                        except RuntimeError as exc:
-                            raise ToolError(str(exc)) from None
-                        recommissioned.append(self.agents[path])
                 new_paths = locations.keys() - self.agents.keys()
                 new_directories = [location for path, location in locations.items() if path in new_paths]
                 if new_directories:
@@ -2009,10 +2020,7 @@ class Harness:
                               (not structured or any(op == "run" for _, _, _, op, _ in prepared)) else None)
                 accepted = self.work.append_batch(agent, targets, structured=structured,
                                                   checkpoint=checkpoint, reason=reason, brief_paths=brief_paths)
-            except BaseException:
-                for member in recommissioned:
-                    if self.work.retired(member.path):
-                        self.release_retired_lock(member)
+            except BaseException:  # noqa: TRY203
                 raise
             for path in locations:
                 if not self.work.retired(path):
@@ -2146,14 +2154,18 @@ class Harness:
             parts.insert(0, "Rings actually sent in this compacted turn: " + (", ".join(rings) if rings else "none"))
         return "\n".join(parts)
 
+    @property
+    def prompt(self):
+        return read_text(ROOT / HARNESS)
+
     def system_prompt(self, agent):
-        sections = [f"Your working directory is {agent.directory}.",
-                    "Workspace instructions are listed from highest to lowest priority."]
-        for path, instructions in agent.instruction_sources:
+        sections = [prompt_text("working_directory", directory=agent.directory), prompt_text("agreements")]
+        for path, _ in agent.instruction_sources:
+            instructions = read_text(path)
             fence = "`" * max(4, 1 + max((len(run) for run in re.findall(r"`+", instructions)), default=0))
-            sections.append(f"AGENTS.md — {path}\n{fence}\n{instructions}\n{fence}")
-        if agent.path == "/" and self.entry_skill:
-            sections.append("Use the skill explicitly selected by the user in the first user message.")
+            sections.append(prompt_text("instruction_block", path=path, fence=fence, instructions=instructions))
+        if agent.path == "/" and self.entry_skill_info:
+            sections.append(prompt_text("entry_skill"))
         return "\n\n".join(sections)
 
     def requires_project_completion(self, agent):
@@ -2164,8 +2176,8 @@ class Harness:
         return self.requires_project_completion(agent) and agent.project_completion_commit is None
 
     def tool_specs(self, agent, *, inspect=False):
-        specs = INSPECTION_SPECS if inspect else SPECS
-        result = []
+        specs = CATALOG.specs(inspect=inspect)
+        result: list[dict[str, object]] = []
         for tool in specs:
             function = tool["function"]
             if function["name"] in {"search", "fetch"} and not getattr(self.model, "official", False):
@@ -2185,8 +2197,16 @@ class Harness:
                                   if key != "completion_commit"}
                     tool = {**tool, "function": {**function, "parameters": {**parameters, "properties": properties}}}
             if function["name"] == "skill":
+                descriptions = []
+                for skill_name, skill_path in sorted(agent.skills.items()):
+                    metadata = WorkspaceTools.skill_metadata(skill_path)
+                    detail = " ".join((metadata.get("description") or "").split())
+                    if len(detail) > SKILL_HINT_CHARS:
+                        room = SKILL_HINT_CHARS - 1
+                        detail = (shorten(detail, width=room, placeholder="") or detail[:room]) + "…"
+                    descriptions.append(f"- {skill_name}: {detail}" if detail else f"- {skill_name}")
                 tool = {**tool, "function": {**function, "description": function["description"] +
-                                            "\nAvailable skills:\n" + (agent.skill_descriptions or "(none)")}}
+                                            "\nAvailable skills:\n" + ("\n".join(descriptions) or "(none)")}}
             result.append(tool)
         return result
 
@@ -2220,8 +2240,8 @@ class Harness:
         return projected
 
     def messages(self, agent, *, projected_user_rows=None, categories=None, native_replay=False):
-        result = [{"role": "system", "content": self.system_prompt(agent)}]
-        entry_skill = self.entry_skill if agent.path == "/" else None
+        result: list[dict[str, object]] = [{"role": "system", "content": self.system_prompt(agent)}]
+        entry_skill = self.entry_skill_text() if agent.path == "/" else None
         records = agent.rows
         start = agent.summary_version - 1 if agent.summary_version else 0
         binding = records[agent.binding_index] if agent.binding_index is not None and agent.binding_index >= start else None
@@ -2244,8 +2264,8 @@ class Harness:
             body += "\n\nFrom the compacted turn:\n" + receipt
             if entry_skill:
                 body = entry_skill + "\n\n" + body
-            images = [part for entry in block if entry["role"] == "user"
-                      for part in entry["content"] if part["type"] == "image_url"]
+            images: list[dict] = [part for entry in block if entry["role"] == "user"
+                                  for part in entry["content"] if part["type"] == "image_url"]
             if categories is not None:
                 categories[len(result)] = "compact"
             content = self.project_attachment_parts([{"type": "text", "text": body}, *images]) if images else body
@@ -2283,8 +2303,9 @@ class Harness:
                                 "batch_stats", "related_memory", "related_process", "work_release"}):
                 continue
             if ((kind == "task_assignment" and entry.get("task_id") in initial_tasks) or
-                    (kind == "memory" and index <= initial_through and (version := entry.get("version")) is not None
-                     and version <= initial_memory.get(entry.get("source"), -1))):
+                    (kind == "memory" and initial_through is not None and index <= initial_through and (version := entry.get("version")) is not None
+                     and isinstance(version, int)
+                     and version <= int(initial_memory.get(entry.get("source")) or -1))):
                 continue
             if kind in {"ring", "task_delivery"}:
                 entry = self.display_entry(agent, entry)
@@ -2308,8 +2329,8 @@ class Harness:
                 message["content"] = self.project_task_delivery(entry)
             if kind == "tool_image":
                 message["content"] = self.project_attachment_parts(entry["content"])
-            if kind == "process" and (release_start := entry.get("process_release_start")) is not None:
-                if launch := process_calls.get(entry.get("call_id")):
+            if (kind == "process" and (release_start := entry.get("process_release_start")) is not None
+                    and (launch := process_calls.get(entry.get("call_id")))):
                     message["content"] = self.project_process_exit(
                         entry["content"], release_start, launch, pid=entry.get("pid"))
             if categories is not None and entry["role"] == "user" and kind not in {None, "input"}:
@@ -2420,7 +2441,7 @@ class Harness:
                 if not isinstance(call_id, str) or not call_id or call_id in seen:
                     raise ValueError("invalid or repeated tool-call ID")
                 if not isinstance(name, str):
-                    raise ValueError("invalid tool name")
+                    raise ValueError("invalid tool name")  # noqa: TRY004
                 seen.add(call_id)
                 try:
                     raw = function["arguments"]
@@ -2433,7 +2454,7 @@ class Harness:
                         args = json.loads(raw, strict=False, object_pairs_hook=unique_tool_fields)
                         call = {**call, "function": {**function, "arguments": json.dumps(args, ensure_ascii=False)}}
                     if not isinstance(args, dict):
-                        raise ValueError("arguments must be an object")
+                        raise ValueError("arguments must be an object")  # noqa: TRY004
                     if name == "process":
                         recovered = recover_process_options(args, directory)
                         if recovered is not args:
@@ -2458,18 +2479,18 @@ class Harness:
         name = LEGACY_TOOL_NAMES.get(name, name)
         if isinstance(args, str):
             raise ToolError(args)
-        if name not in METHODS:
+        parameters = CATALOG.parameters(name)
+        if parameters is None:
             raise ToolError(f"Unknown tool: {name}")
         args = dict(args)
         reason = self.check_reason(args.pop("reason", ""))
         if name == "compact":
             args.setdefault("compact", args.pop("summary", None))
-        if name == "grep":
-            if "glob" in args:
-                if "globs" in args:
-                    raise ToolError("Supply the search paths once, using globs.")
-                glob = args.pop("glob")
-                args["globs"] = [glob] if isinstance(glob, str) else glob
+        if name == "grep" and "glob" in args:
+            if "globs" in args:
+                raise ToolError("Supply the search paths once, using globs.")
+            glob = args.pop("glob")
+            args["globs"] = [glob] if isinstance(glob, str) else glob
         if (name == "process" and "chars" in args and type(args.get("output_chars")) is int
                 and default_process_action(args.get("action"), args.get("argv")) == "spawn"):
             # Some provider transcripts send an extra chars field alongside the documented
@@ -2492,21 +2513,26 @@ class Harness:
         if name == "feedback":
             args.setdefault("name", None)
             args.setdefault("content", None)
-        handler = getattr(workspace, name)
-        check_tool_arguments(name, args, METHODS[name], handler)
+        if not isinstance(name, str):
+            raise ToolError("Tool name must be a string.")
+        plugin = CATALOG.is_plugin(name)
+        function = CATALOG.function(name) if plugin else getattr(workspace, name)
+        check_tool_arguments(name, args, parameters, function)
         if name == "skill":
             skill_name = args.get("name")
             if isinstance(skill_name, str) and (skill_name in agent.loaded_skills
                                                 or (agent.parent is None and self.entry_skill_info
                                                     and skill_name == self.entry_skill_info["name"])):
                 return f'Skill "{skill_name}" is already loaded in the current context.'
-            response = handler(**args)
+            response = CATALOG.call(name, workspace, args) if plugin else getattr(workspace, name)(**args)
             return ToolResult(response, loaded_skill=args["name"])
         if name == "process":
             args["call_id"] = call_id
-        if name in REASONED_TOOLS:
+        if CATALOG.reasoned(name):
             args["reason"] = reason
-        return handler(**args)
+        if plugin:
+            return CATALOG.call(name, workspace, args)
+        return getattr(workspace, name)(**args)
 
     @staticmethod
     def repeated_output_limits(records):
@@ -2559,15 +2585,10 @@ class Harness:
             assistant, usage = self.model.complete(messages, tools, short_retry=short_retry, **route_options)
         except ModelError as exc:
             if exc.usage is not None:
-                if (not isinstance(exc, (CredentialsUnavailable, InsufficientBalance)) and
-                        not exc.usage.get("native_replay_retry_usage_unavailable")):
-                    self.accept_balance_probe(agent)
                 exc.usage["context_parts"] = context_parts(messages, tools, categories)
             if forced and exc.output_limited:
                 exc.retryable = True
             raise
-        else:
-            self.accept_balance_probe(agent)
         native_replay = usage.pop(RESPONSES_REPLAY, None)
         if self.discard_unavailable_turn(agent, assistant, usage):
             return False
@@ -2786,8 +2807,8 @@ class Harness:
                              retryable=True, empty_reply=True, usage=usage, reply=assistant)
         with self.changed:
             state = self.work.states.get(agent.path)
-            request = state.commands[0] if forced == "work_compact" else None
-            follow = forced == "compact" or (forced == "work_compact" and
+            request = state.commands[0] if forced == "work_compact" and state else {}
+            follow = forced == "compact" or (forced == "work_compact" and state is not None and
                      (not request.get("requested") or (bool(state.tasks) and not self.work.can_wait(agent))))
             usage.update(compacted=True, follow=follow, tool_calls=0,
                          work_ms=round((time.monotonic() - started) * 1000), checkpoint=forced)
@@ -2808,7 +2829,7 @@ class Harness:
                     label = self.relative_agent_path(target, agent.path)
                     self.receive(target, f"Working memory from Agent {label}:\n{text}", "high", agent.path,
                                  kind="memory", version=version)
-                if forced == "work_compact":
+                if forced == "work_compact" and state is not None:
                     state.commands.pop(0)
                     self.work.save((agent.path,))
             agent.usage = usage
@@ -2888,8 +2909,8 @@ class Harness:
                           "condition needs rechecking.\n"
                           "If ready to deliver, use no tools. Write the checkpoint as your own working memory "
                           "for a future return to this directory. This is also the handoff to whoever assigned "
-                          "the work. Give the verdict, the evidence link and any consequential limits or lessons. "
-                          "Your assignments and all Harness-held notes will be "
+                          "the work. " + prompt_text("delivery") +
+                          " Your assignments and all Harness-held notes will be "
                           "released on delivery. Carry forward any information from them you would need again.")
             if changed:
                 prompt = "The active dependencies changed. The previous confirmation is invalid.\n" + prompt
@@ -2926,7 +2947,7 @@ class Harness:
                     return
                 if self.credentials_hold and not self.hold:
                     continue
-                if self.non_probe_hold_reason or self.draining or self.balance_probe is not None:
+                if self.non_probe_hold_reason or self.draining:
                     self.changed.wait()
                     continue
                 now = time.monotonic()
@@ -2941,11 +2962,6 @@ class Harness:
                 if free <= 0:
                     self.changed.wait(None if self.concurrency_probe_at is None else self.concurrency_probe_at - now)
                     continue
-                if self.balance_retry_at is not None:
-                    if self.balance_retry_at > now:
-                        self.changed.wait(min(3600, self.balance_retry_at - now))
-                        continue
-                    free = 1
                 started, next_due = self.schedule_ready_turns(now, free)
                 if not started:
                     recovery_due = self.schedule_unsourced_work()
@@ -3033,21 +3049,11 @@ class Harness:
         started = 0
         for _, _, agent in sorted(ready):
             self.set_active(agent, True)
-            if self.balance_retry_at is not None:
-                self.balance_probe = agent
             self.workers.submit(self.execute_scheduled_turn, agent)
             started += 1
             if started == free:
                 break
         return started, next_due
-
-    def accept_balance_probe(self, agent):
-        if self.balance_probe is agent:
-            with self.changed:
-                self.balance_probe = None
-                self.balance_retry_at = None
-                self.revision += 1
-                self.changed.notify_all()
 
     def defer_storage_turn(self, agent):
         with self.changed:
@@ -3056,17 +3062,11 @@ class Harness:
                 agent.queued_started_ms = agent.turn_started_ms or agent.grace_started_ms or time.time_ns() // 1_000_000
             agent.turn_started_ms = None
             agent.grace_started_ms = None
-            if self.balance_probe is agent:
-                self.balance_probe = None
 
     def execute_scheduled_turn(self, agent):
         try:
             if self.stop_event.is_set():
                 return
-            if self.balance_probe is agent and hasattr(self.model, "account_balance"):
-                balance = self.account_balance()
-                if not balance.get("stale") and balance.get("available") is False:
-                    return
             # A slow workspace should occupy only its worker slot, never the scheduler lock.
             try:
                 storage_ready = agent.log_file.parent.is_dir()
@@ -3090,11 +3090,7 @@ class Harness:
                                   "before resuming, or withdraw superseded assignments.")
         finally:
             with self.changed:
-                if self.balance_probe is agent:
-                    self.balance_probe = None
-                    self.balance_retry_at = time.monotonic() + BALANCE_RETRY_S
                 self.set_active(agent, False)
-                self.release_locks_when_stopped()
                 self.changed.notify_all()
 
     def run_turn(self, agent):
@@ -3107,10 +3103,7 @@ class Harness:
             deadline = agent.wake_at
             now = time.monotonic()
             if (deadline is None or deadline > now or self.non_probe_hold_reason or self.turn_draining(agent.path)
-                    or self.concurrency_resume_at > now
-                    or (self.balance_retry_at is not None and self.balance_probe is not agent)):
-                if self.balance_probe is agent:
-                    self.balance_probe = None
+                    or self.concurrency_resume_at > now):
                 return
             if (queued := agent.queued_started_ms) is not None:
                 when = timestamp()
@@ -3130,6 +3123,7 @@ class Harness:
             categories = {}
             forced = agent.forced
             cutoff = self.work.sequence
+            messages = []
             if waiting is None:
                 native_replay = getattr(self.model, "replay", None) == "native"
                 messages = self.messages(agent, projected_user_rows=projected_user_rows, categories=categories,
@@ -3165,15 +3159,12 @@ class Harness:
             with self.changed:
                 run_started_ms = agent.turn_started_ms
                 agent.turn_started_ms = None
-                deferred = {}
-                if isinstance(exc, CredentialsUnavailable):
+                deferred: dict[str, object] = {}
+                if isinstance(exc, (CredentialsUnavailable, InsufficientBalance)):
                     self.interrupt_pending_grace()
                     self.credentials_hold = object()
-                    deferred = {"credentials_unavailable": True, "balance_insufficient": False}
-                elif isinstance(exc, InsufficientBalance):
-                    self.interrupt_pending_grace()
-                    self.balance_retry_at = time.monotonic() + BALANCE_RETRY_S
-                    deferred = {"credentials_unavailable": False, "balance_insufficient": True}
+                    deferred = {"credentials_unavailable": isinstance(exc, CredentialsUnavailable),
+                                "balance_insufficient": isinstance(exc, InsufficientBalance)}
                 elif isinstance(exc, ConcurrencyLimit):
                     now = time.monotonic()
                     self.provider_turn_limit = min(self.provider_turn_limit, exc.limit)
@@ -3203,7 +3194,7 @@ class Harness:
                             if route_wait and agent.last_turn_row is not None else {})
                 repeated_wait = (previous.get("route_wait") and previous.get("content") == str(exc)
                                  and previous.get("retry_checkpoint") == forced
-                                 and previous.get("capacity_available_at") == exc.available_at)
+                                 and previous.get("capacity_available_at") == getattr(exc, "available_at", None))
                 transport_receipt = {}
                 if transport:
                     if not repeated_wait:
@@ -3289,7 +3280,9 @@ class Harness:
                     # The live timer carries the later check without another trajectory row.
                     return
                 if isinstance(exc, RoutesWaiting) and not exc.draining:
-                    transport_receipt.update(model_capacity_wait=True, capacity_available_at=exc.available_at)
+                    transport_receipt.update(model_capacity_wait=True, capacity_available_at=exc.available_at,
+                                             route_wait_state=exc.state, route_wait_detail=exc.detail,
+                                             route_wait_entry=exc.entry)
                 if route_wait:
                     transport_receipt["route_wait"] = True
                 self.append(agent, [row("_meta", str(exc), kind="error", usage=exc.usage,
@@ -3449,6 +3442,7 @@ class Harness:
                                "model_retry_at": (wall / 1000 + agent.transport_retry_at - now
                                                   if agent.transport_retry_at > now else None),
                                "capacity_available_at": agent.capacity_wait[1] if agent.capacity_wait else None,
+                               "route_wait": self.route_wait_view(agent),
                                "latest": agent.rows.last_time,
                                "usage": agent.usage, "rows": len(agent.rows)}
                 if previews:

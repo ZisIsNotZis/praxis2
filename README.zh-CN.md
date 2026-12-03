@@ -16,25 +16,10 @@ Praxis2 是给 AI 团队用的本地工作台。给它一个项目目录和一�
 uvx praxis2
 ```
 
-Praxis2 会在浏览器打开本地工作台。关闭标签页后进程仍可继续工作。需要停止时在终端按 Ctrl+C。下次在同一个项目目录启动，就能看到原来的工作。
+Praxis2 会在浏览器打开本地工作台。想双击安装，或使用自带运行时的包？[下载 Praxis2](https://github.com/ZisIsNotZis/praxis2/releases/latest)。
 
-也可以从 [GitHub Releases](https://github.com/ZisIsNotZis/praxis2/releases/latest) 下载自带运行时的包。
-
-- **Windows x64** 双击用户级 Setup 安装器，再从开始菜单打开 Praxis2。工作区是「文档」中的 `Praxis2` 文件夹。预览版安装器未签名。
-- **Linux x64** 解压后，以你的项目为当前目录运行包里的 `praxis2` 启动器。
-- **macOS arm64** 便携包为预览。解压后在项目目录运行启动器。
-
-工作台使用系统浏览器。如果走 `uvx` 路径，项目需要版本管理或快速文件搜索时，请在系统安装 Git 和 ripgrep。
-
-在工作台打开 **Settings** 登录 ChatGPT、填写火山引擎或 DeepSeek 的 key，或连接兼容端点。首次启动检测不到连接时会打开这个面板。用 llama.cpp 时选 **Custom or local server** 和 **Chat Completions**，填写服务的 `/v1` 地址及模型 ID。点 **Test connection** 验证工具能力，再点 **Save connection** 并重开。测试和使用可能消耗额度或产生费用。 [供应商配置](docs/PROVIDERS.zh.md#本机配置)
-
-![Praxis2 的本地模型连接设置](docs/media/connection.png)
-
-## 交给它第一个目标
-
-> 给这个目录里的笔记做一页离线 HTML 索引。按主题整理，链接到原始文件，并告诉我怎样打开和抽查结果。
-
-选一个有几份非敏感 Markdown 笔记的工作区。发出目标后，打开交付的 HTML，再顺着一条链接核对原文。下次回到同一个目录，可以查看轨迹、成果和待办。
+- **Windows x64** 双击 Setup 安装器，再从开始菜单打开 Praxis2。工作区是「文档」中的 `Praxis2` 文件夹。预览版安装器未签名。
+- **Linux x64 和 macOS arm64** 解压后，以项目目录为当前目录运行包里的 `praxis2` 启动器。macOS 包目前为预览。
 
 <details>
 <summary>无需配置账号，先看一份交付</summary>
@@ -45,6 +30,26 @@ Praxis2 会在浏览器打开本地工作台。关闭标签页后进程仍可继
 
 </details>
 
+## 跑通第一个项目
+
+1. **连接模型。** 打开 **Settings**，登录 ChatGPT、填写火山引擎或 DeepSeek 的 key，或者选择 **Custom or local server**。用 llama.cpp 时选 **Chat Completions**，填服务的 `/v1` 地址和模型 ID。每个账号添加一条条目，用上移下移决定先后，可以先点 **Test connection**，再点 **Save providers**；保存后下一个请求就按新顺序走，不用重启。测试和使用可能消耗额度或产生费用。 [供应商配置](docs/PROVIDERS.zh.md#本机配置)
+2. **交代一个小目标。** 在工作区放几份非敏感的 Markdown 笔记，然后发送：
+
+   > 给这个目录里的笔记做一页离线 HTML 索引。按主题整理，链接到原始文件，并告诉我怎样打开和抽查结果。
+
+3. **验收，下次接着做。** 打开交付的 HTML，顺着一条链接核对原文。需要停止时，选 **Settings → Stop Praxis2**，或在启动终端按 Ctrl+C。关闭标签页后进程仍会运行。下次打开同一个工作区，就能看到原来的工作并继续。
+
+<details>
+<summary>安装和启动排错</summary>
+
+- **镜像找不到 Praxis2。** 指定官方 PyPI 索引：`uvx --default-index https://pypi.org/simple praxis2`。
+- **需要固定端口？** 默认从 8787 向上找空闲端口；用 `--port 9000` 指定端口，或用 `--noopen` 不自动打开浏览器。
+- **项目需要 Git 或快速文件搜索。** 走 `uvx` 路径时，按项目需要在系统安装 Git 和 ripgrep。
+
+</details>
+
+![Praxis2 的本地模型连接设置](docs/media/connection.png)
+
 ## 它怎么工作
 
 - 每个目录拥有自己的上下文和工作记录。同伴可以查看共享证据，也可以独立复核交付。
@@ -53,3 +58,7 @@ Praxis2 会在浏览器打开本地工作台。关闭标签页后进程仍可继
 - Harness 在本地运行，工作区工具可以执行命令。请为派出的工作选择适当的目录和凭据。
 
 [运行与恢复](docs/OPERATIONS.zh.md) · [设计索引](docs/INDEX.zh.md) · [版本记录](CHANGELOG.md) · [参与贡献](CONTRIBUTING.md) · [AGPL-3.0](LICENSE)
+
+## 反馈
+
+欢迎[提交问题](https://github.com/ZisIsNotZis/praxis2/issues/new)。写下你想做什么、在哪一步卡住、平台与版本，以及最短的复现步骤。发出前移除凭据和私有工作区内容。安全问题请走[私下报告渠道](SECURITY.md)。

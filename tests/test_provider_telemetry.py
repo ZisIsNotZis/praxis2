@@ -1,14 +1,20 @@
+# pyright: reportAttributeAccessIssue=false, reportArgumentType=false, reportOptionalMemberAccess=false, reportCallIssue=false, reportIndexIssue=false, reportOperatorIssue=false, reportGeneralTypeIssues=false
+import json
+import unittest
 from email.message import Message
 from email.utils import formatdate
 from io import BytesIO
-import json
 from types import SimpleNamespace
-import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError
 
 from praxis2.model import (
-    VOLCENGINE_CODING_URL, ConcurrencyLimit, InsufficientBalance, Model, ModelError, rate_limit_telemetry,
+    VOLCENGINE_CODING_URL,
+    ConcurrencyLimit,
+    InsufficientBalance,
+    Model,
+    ModelError,
+    rate_limit_telemetry,
 )
 from praxis2.responses import ResponsesModel
 

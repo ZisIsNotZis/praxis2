@@ -1,15 +1,17 @@
 """Chat Completions transport, reasoning replay and measured usage."""
 
-from datetime import datetime, timezone
-from email.utils import parsedate_to_datetime
-from http.client import IncompleteRead
-from hashlib import sha256
 import json
 import os
-from pathlib import Path
 import re
-from ssl import SSLError
 import time
+from collections.abc import Callable
+from datetime import UTC, datetime
+from email.utils import parsedate_to_datetime
+from hashlib import sha256
+from http.client import IncompleteRead
+from pathlib import Path
+from ssl import SSLError
+from typing import Any, ClassVar, TypeVar
 from urllib.error import HTTPError, URLError
 from urllib.request import ProxyHandler, Request, build_opener, urlopen
 
@@ -35,8 +37,11 @@ CODING_PLAN_EXHAUSTED = re.compile(
 )
 
 
-def setting(name, default, cast=str):
-    return cast(os.environ.get("PRAXIS2_" + name, default))
+T = TypeVar("T")
+
+
+def setting(name: str, default: T, cast: Callable[[str], Any] = str) -> T:
+    return cast(os.environ.get("PRAXIS2_" + name, str(default)))
 
 
 class ModelError(Exception):
@@ -67,23 +72,27 @@ class ModelTransportError(ModelError):
 
 
 class RoutesWaiting(ModelTransportError):
-    def __init__(self, retry_at, attempts=(), *, draining=False, available_at=None):
+    def __init__(self, retry_at, attempts=(), *, draining=False, available_at=None, state=None, detail=None,
+                 entry=None):
         message = ("The service is draining. This turn will resume when scheduling returns." if draining else
-                   "All eligible model routes are waiting. Work will resume automatically.")
+                   "All eligible provider entries are waiting. Work resumes automatically.")
         super().__init__(message)
         self.retry_at = retry_at
         self.available_at = available_at
         self.draining = draining
+        self.state = state
+        self.detail = detail
+        self.entry = entry
         self.usage = {"route_attempts": attempts} if attempts else None
 
 
 class CredentialsUnavailable(ModelError):
     rejected_message = "HTTP 401: DeepSeek rejected the configured API key."
-    legacy_messages = {
+    legacy_messages: ClassVar[frozenset[str]] = frozenset({
         "Set PRAXIS2_MODEL_API_KEY for this endpoint.",
         "No DeepSeek key found in Pi auth.json.",
         "The DeepSeek key in Pi auth.json is empty.",
-    }
+    })
 
 
 class InsufficientBalance(ModelError):
@@ -114,7 +123,7 @@ def rate_limit_telemetry(headers, *, now=None):
             try:
                 date = parsedate_to_datetime(retry)
                 if date.tzinfo is None:
-                    date = date.replace(tzinfo=timezone.utc)
+                    date = date.replace(tzinfo=UTC)
                 result["retry_after"] = max(0, date.timestamp() - now)
             except (TypeError, ValueError, OverflowError, OSError):
                 pass
@@ -228,6 +237,9 @@ def context_parts(messages, tools, categories=None):
 
 
 class Model:
+    provider = ""
+    protocol = "chat"
+
     def __init__(self, *, base_url=None, model=None, effort=None, reasoning_replay=None,
                  credential_supplier=None, deepseek_compatible=None, allow_unauthenticated=False,
                  timeout=None, off_peak_only=False, window=None, opener=None):
@@ -262,15 +274,18 @@ class Model:
             raise ValueError("Balance is only available for the official DeepSeek endpoint.")
         request = Request("https://api.deepseek.com/user/balance")
         request.add_unredirected_header("Authorization", f"Bearer {self.key()}")
-        with urlopen(request, timeout=8) as response:
-            payload = json.load(response)
+        try:
+            with urlopen(request, timeout=8) as response:  # noqa: S310
+                payload = json.load(response)
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"Could not read DeepSeek balance: {exc}") from exc
         if (not isinstance(payload, dict) or type(payload.get("is_available")) is not bool
                 or not isinstance(payload.get("balance_infos"), list)):
-            raise ValueError("Invalid DeepSeek balance response.")
+            raise TypeError("Invalid DeepSeek balance response.")
         balances = []
         for item in payload["balance_infos"]:
             if not isinstance(item, dict):
-                raise ValueError("Invalid DeepSeek balance entry.")
+                raise TypeError("Invalid DeepSeek balance entry.")
             if item["currency"] not in {"CNY", "USD"}:
                 continue
             balances.append({key: item[key] for key in ("currency", "total_balance", "granted_balance",
@@ -348,7 +363,7 @@ class Model:
         wall_started = time.time_ns() // 1_000_000
         telemetry = {}
         try:
-            open_request = self.opener.open if self.opener is not None else urlopen
+            open_request = self.opener.open if self.opener is not None else urlopen  # noqa: S310
             with open_request(request, timeout=self.timeout) as response:
                 telemetry = rate_limit_telemetry(getattr(response, "headers", None))
                 response_body = bytearray()

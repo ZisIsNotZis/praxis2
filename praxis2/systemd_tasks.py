@@ -1,13 +1,13 @@
 """Carry a dedicated systemd service's delegated PID limits across restart."""
 
 import argparse
-from contextlib import suppress
 import json
 import os
+from contextlib import suppress
 from pathlib import Path
 
-from .process_exit import COMMAND_POOL, C_GROUP_ROOT, cgroup_membership
-from .tools import write_atomic
+from .process_exit import C_GROUP_ROOT, COMMAND_POOL, cgroup_membership
+from .builtin_tools import write_atomic
 
 
 def controllers(group):

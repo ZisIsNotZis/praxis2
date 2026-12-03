@@ -1,17 +1,32 @@
-"""Persistent project selection and account availability for configured model routes."""
+"""Ordered provider entries and the account state they share.
 
+One Harness owns one Router. The route list is ordered: the first eligible
+entry gets the request. Account state (quota windows, cooldown, balance and
+today's usage) is shared by every entry that uses the same credential, so a
+second entry can never spend the first one's limits twice.
+"""
+
+import json
+import threading
+import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-import json
+from datetime import datetime, timedelta
 from math import isfinite
-import os
 from pathlib import Path
-import random
-import tempfile
-import time
 from uuid import uuid4
 
-from .deepseek_tariff import next_off_peak
+from .deepseek_tariff import BEIJING, next_off_peak
+
+RETRY_COOLDOWN_S = 300
+RECHECK_S = 300
+KNOWN_RECHECK_S = 900
+BALANCE_RECHECK_S = 300
+
+STATE_LABELS = frozenset({
+    "ready", "active", "waiting_off_peak", "cooling", "quota_exhausted", "quota_low",
+    "balance_low", "auth_failed", "model_missing", "daily_cap", "disabled", "unconfigured",
+})
 
 
 @dataclass(frozen=True)
@@ -21,11 +36,12 @@ class Route:
     priority: int = 0
     account: str | None = None
     reserve: float = 0
-    automatic: bool = True
-    require_quota: bool = False
     quota_window_names: tuple[str, ...] = ()
-    tier: int = 0
     off_peak_only: bool = False
+    reserve_cny: float = 0
+    daily_cny: float = 0
+    daily_calls: int = 0
+    daily_tokens: int = 0
 
     @property
     def account_key(self):
@@ -46,58 +62,70 @@ class Selection:
     retry_at: float | None = None
     probe: str | None = None
     available_at: float | None = None
+    state: str | None = None
+
+
+def day_key(timestamp):
+    return datetime.fromtimestamp(timestamp, BEIJING).date().isoformat()
+
+
+def next_day(timestamp):
+    local = datetime.fromtimestamp(timestamp, BEIJING)
+    return (local + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
 
 
 class Router:
-    """Share state between local processes using stable, non-secret labels.
+    """Keep project selection and account availability in one Harness.
 
-    A smaller priority sorts first. Manual selection bypasses the automatic
-    reserve and still honors actual exhaustion and account cooldowns.
+    The configured order decides which entry is tried first. Manual selection
+    bypasses the quota reserve but still honors exhaustion, balance floors,
+    daily caps and account cooldowns.
     """
 
-    def __init__(self, path, routes, *, clock=time.time, jitter=random.uniform,
-                 quota_max_age=300, quota_recheck=30, backoff_start=5, backoff_cap=300):
+    def __init__(self, path, routes, *, clock=time.time, quota_max_age=BALANCE_RECHECK_S,
+                 backoff_start=RETRY_COOLDOWN_S, backoff_cap=RETRY_COOLDOWN_S):
         self.path = Path(path)
+        self._lock = threading.Lock()
         self.routes = {}
         self._reserves = {}
-        self._strict_accounts = set()
         self._quota_window_names = {}
         for route in routes:
             if not route.label or route.label in self.routes or not route.account_key:
                 raise ValueError("Route labels must be unique, and account labels must be nonempty.")
             if not isfinite(route.reserve) or not 0 <= route.reserve <= 100:
                 raise ValueError("Route reserve must be a percentage from 0 to 100.")
+            for value, name in ((route.reserve_cny, "reserve_cny"), (route.daily_cny, "daily_cny")):
+                if not isfinite(value) or value < 0:
+                    raise ValueError(f"Route {name} must be a non-negative amount.")
+            for value, name in ((route.daily_calls, "daily_calls"), (route.daily_tokens, "daily_tokens")):
+                if type(value) is not int or value < 0:
+                    raise ValueError(f"Route {name} must be a non-negative whole number.")
             self.routes[route.label] = route
-            account = route.account_key
-            self._quota_window_names.setdefault(account, set()).update(route.quota_window_names)
-            if route.automatic:
-                self._reserves[account] = max(route.reserve, self._reserves.get(account, 0))
-                if route.require_quota:
-                    self._strict_accounts.add(account)
-        self._ordered = sorted((route for route in self.routes.values() if route.automatic),
-                               key=lambda route: (route.tier, route.priority))
+            self._quota_window_names.setdefault(route.account_key, set()).update(route.quota_window_names)
+            self._reserves[route.label] = route.reserve
+        self._ordered = tuple(self.routes.values())
         if not all(isfinite(value) and value > 0 for value in
-                   (quota_max_age, quota_recheck, backoff_start, backoff_cap)) or backoff_cap < backoff_start:
+                   (quota_max_age, backoff_start, backoff_cap)) or backoff_cap < backoff_start:
             raise ValueError("Routing timing values must be positive and the backoff cap must cover its start.")
         self._clock = clock
-        self._jitter = jitter
         self._quota_max_age = quota_max_age
-        self._quota_recheck = quota_recheck
         self._backoff_start = backoff_start
         self._backoff_cap = backoff_cap
 
+    def replace_routes(self, routes):
+        """Adopt edited Settings entries without discarding persisted state."""
+        fresh = Router(self.path, routes, clock=self._clock, quota_max_age=self._quota_max_age,
+                       backoff_start=self._backoff_start, backoff_cap=self._backoff_cap)
+        with self._lock:
+            self.routes = fresh.routes
+            self._reserves = fresh._reserves
+            self._quota_window_names = fresh._quota_window_names
+            self._ordered = fresh._ordered
+
     @contextmanager
     def _locked_state(self):
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        lock_path = self.path.with_suffix(self.path.suffix + ".lock")
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
-        with os.fdopen(fd, "r+b") as lock:
-            if os.name == "nt":
-                import msvcrt
-                msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
-            else:
-                import fcntl
-                fcntl.flock(lock, fcntl.LOCK_EX)
+        with self._lock:
+            self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             try:
                 with self.path.open(encoding="utf-8") as source:
                     state = json.load(source)
@@ -110,21 +138,32 @@ class Router:
             yield state
 
     def _write(self, state):
-        fd, name = tempfile.mkstemp(dir=self.path.parent, prefix=self.path.name + ".")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as target:
-                json.dump(state, target, separators=(",", ":"), allow_nan=False)
-                target.flush()
-                os.fsync(target.fileno())
-            os.replace(name, self.path)
-            if os.name != "nt":
-                directory = os.open(self.path.parent, os.O_RDONLY | os.O_DIRECTORY)
-                try:
-                    os.fsync(directory)
-                finally:
-                    os.close(directory)
-        finally:
-            Path(name).unlink(missing_ok=True)
+        from .builtin_tools import write_atomic
+        write_atomic(self.path, json.dumps(state, separators=(",", ":"), allow_nan=False).encode())
+
+    @staticmethod
+    def _usage_today(account, now):
+        bucket = account.get("usage", {}).get(day_key(now), {})
+        calls = bucket.get("calls", 0)
+        tokens = bucket.get("tokens", 0)
+        nano = bucket.get("nano", 0)
+        return {"calls": calls, "tokens": tokens, "nano": nano}
+
+    def _daily_block(self, route, account, now):
+        used = self._usage_today(account, now)
+        capped = ((route.daily_cny and used["nano"] >= route.daily_cny * 1_000_000_000)
+                  or (route.daily_calls and used["calls"] >= route.daily_calls)
+                  or (route.daily_tokens and used["tokens"] >= route.daily_tokens))
+        return next_day(now) if capped else None
+
+    def _balance_block(self, route, account, now):
+        if not route.reserve_cny:
+            return None
+        balance = account.get("balance_cny")
+        observed = account.get("balance_at")
+        if balance is None or observed is None or now - observed >= self._quota_max_age:
+            return None
+        return now + 30 if balance <= route.reserve_cny else None
 
     def _quota_hold_until(self, window, reserve):
         remaining = window["remaining_percent"]
@@ -135,45 +174,41 @@ class Router:
         return reset if reset is not None else window["observed_at"] + self._quota_max_age
 
     def _readiness(self, route, account, now, manual, held_until=None):
+        """Return the earliest deadline, the next known reset, and the blocking state."""
         blocked_until = max(now, account.get("retry_at", now), held_until if held_until is not None else now)
+        state = account.get("last_state") or "cooling"
         recheck_at = now
         if account.get("probe_until", 0) > now:
             recheck_at = min(account["probe_until"], now + 30)
-        strict = not manual and route.account_key in self._strict_accounts
-        reserve = 0 if manual else self._reserves.get(route.account_key, 0)
-        windows = account.get("windows", [])
-        known_names = {window.get("name") for window in windows}
-        if strict and (not windows or self._quota_window_names[route.account_key] - known_names):
-            recheck_at = max(recheck_at, now + self._quota_recheck)
-        for window in windows:
+        reserve = 0 if manual else self._reserves.get(route.label, 0)
+        for window in account.get("windows", []):
             reset_at = window["reset_at"]
             if reset_at is not None and reset_at <= now:
-                if strict:
-                    recheck_at = max(recheck_at, now + self._quota_recheck)
                 continue
-            remaining = window["remaining_percent"]
             until = self._quota_hold_until(window, reserve)
-            if until is not None:
-                blocked_until = max(blocked_until, until)
-                if strict and until <= now:
-                    recheck_at = max(recheck_at, now + self._quota_recheck)
-            elif strict and (remaining is None or now - window["observed_at"] >= self._quota_max_age):
-                recheck_at = max(recheck_at, now + self._quota_recheck)
-        deadline = max(blocked_until, recheck_at)
+            if until is not None and until > blocked_until:
+                blocked_until = until
+                state = "quota_exhausted" if window["remaining_percent"] == 0 else "quota_low"
+        balance = self._balance_block(route, account, now)
+        if balance is not None and balance > blocked_until:
+            blocked_until, state = balance, "balance_low"
+        daily = self._daily_block(route, account, now)
+        if daily is not None and daily > blocked_until:
+            blocked_until, state = daily, "daily_cap"
         if route.off_peak_only:
             blocked_until = next_off_peak(blocked_until)
-            deadline = next_off_peak(deadline)
-        return deadline, blocked_until if blocked_until > now else None
+            if blocked_until > now:
+                state = "waiting_off_peak" if blocked_until > max(now, account.get("retry_at", now)) else state
+        deadline = max(blocked_until, recheck_at)
+        return deadline, (blocked_until if blocked_until > now else None), state
 
     def _candidates(self, active, manual):
         if manual is not None:
             return [self.routes[manual]]
-        if active in self.routes and self.routes[active].automatic:
-            return sorted(self._ordered, key=lambda route: (route.tier, route.label != active))
         return self._ordered
 
     def select(self, project, *, manual=None, exclude=(), probe_seconds=None, preview=False, holds=None):
-        """Return the sticky eligible route, or the earliest probe deadline.
+        """Return the first eligible route, or the earliest probe deadline.
 
         Exclusions apply to this call only. The caller owns the single timer and
         may call again sooner when an observation or configuration changes.
@@ -187,10 +222,13 @@ class Router:
                 pinned = state["manual"].get(project)
                 if pinned in self.routes:
                     manual = pinned
-            wait = available_at = None
+            if not self.routes:
+                return Selection(None, now + RETRY_COOLDOWN_S, state="unconfigured")
+            wait = available_at = state_name = None
             for route in self._candidates(state["projects"].get(project), manual):
                 account = state["accounts"].get(route.account_key, {})
-                deadline, known = self._readiness(route, account, now, manual is not None, holds.get(route.label))
+                deadline, known, blocker = self._readiness(route, account, now, manual is not None,
+                                                           holds.get(route.label))
                 if route.label in excluded and deadline <= now:
                     continue
                 if deadline <= now:
@@ -202,16 +240,17 @@ class Router:
                         probe = uuid4().hex
                         account.update(probe=probe, probe_until=now + probe_seconds)
                         dirty = True
-                    if manual is None and state["projects"].get(project) != route.label:
+                    if state["projects"].get(project) != route.label:
                         state["projects"][project] = route.label
                         dirty = True
                     if dirty:
                         self._write(state)
                     return Selection(route, probe=probe)
-                wait = deadline if wait is None else min(wait, deadline)
+                if wait is None or deadline < wait:
+                    wait, state_name = deadline, blocker
                 if known is not None:
                     available_at = known if available_at is None else min(available_at, known)
-            return Selection(None, wait, available_at=available_at)
+            return Selection(None, wait, available_at=available_at, state=state_name)
 
     def release_probe(self, label, probe):
         if probe is None:
@@ -224,7 +263,7 @@ class Router:
                 self._write(state)
 
     def set_manual(self, project, label):
-        """Pin a project to a configured route, or resume automatic selection."""
+        """Pin a project to a configured route, or resume list order."""
         if label is not None and label not in self.routes:
             raise ValueError("Unknown route label.")
         project = str(project)
@@ -239,7 +278,7 @@ class Router:
             self._write(state)
 
     def status(self, project, *, holds=None):
-        """Describe configured routes and last observed account state."""
+        """Describe configured entries and last observed account state."""
         project = str(project)
         holds = holds or {}
         with self._locked_state() as state:
@@ -248,7 +287,7 @@ class Router:
             manual = pinned if pinned in self.routes else None
             active = manual if manual is not None else state["projects"].get(project)
             routes = []
-            for route in self.routes.values():
+            for route in self._ordered:
                 account = state["accounts"].get(route.account_key, {})
                 windows = [
                     {**window, "fresh": (window["reset_at"] is None or window["reset_at"] > now)
@@ -260,32 +299,45 @@ class Router:
                 current = [window["remaining_percent"] for window in windows
                            if window["exhausted"] or (window["fresh"] and window["remaining_percent"] is not None)]
                 hold = holds.get(route.label)
-                deadline, available_at = self._readiness(route, account, now, manual == route.label, hold)
+                deadline, available_at, blocker = self._readiness(route, account, now, manual == route.label, hold)
                 off_peak_at = next_off_peak(now) if route.off_peak_only else now
                 cooldown = account.get("retry_at", now)
                 expected = self._quota_window_names.get(route.account_key, ())
-                reserve = self._reserves.get(route.account_key, route.reserve)
-                reserve_held = manual is None and route.automatic and reserve > 0 and any(
+                reserve = 0 if manual == route.label else self._reserves.get(route.label, route.reserve)
+                reserve_held = manual is None and reserve > 0 and any(
                     (until := self._quota_hold_until(window, reserve)) is not None and until > now
                     for window in windows
                 )
+                eligible = deadline <= now
+                if not eligible:
+                    state_name = blocker or account.get("last_state") or "cooling"
+                else:
+                    state_name = "active" if route.label == active else "ready"
+                balance = account.get("balance_cny")
                 routes.append({
                     "label": route.label,
                     "account": route.account_key,
                     "model": getattr(route.model, "model", None),
                     "reasoning_effort": getattr(route.model, "effort", None),
                     "priority": route.priority,
-                    "tier": route.tier,
-                    "automatic": route.automatic,
                     "reserve": reserve,
+                    "reserve_cny": route.reserve_cny,
+                    "daily_cny": route.daily_cny,
+                    "daily_calls": route.daily_calls,
+                    "daily_tokens": route.daily_tokens,
                     "reserve_held": reserve_held,
-                    "require_quota": route.account_key in self._strict_accounts,
                     "active": route.label == active,
-                    "eligible": deadline <= now and (manual == route.label or manual is None and route.automatic),
+                    "eligible": eligible,
+                    "state": state_name,
+                    "detail": account.get("last_detail"),
                     "remaining_percent": min(current, default=None),
                     "windows": windows,
                     "expected_windows": sorted(expected),
                     "checked_at": account.get("observed_at"),
+                    "balance_cny": balance,
+                    "balance_at": account.get("balance_at"),
+                    "balance_error": account.get("balance_error"),
+                    "usage_today": self._usage_today(account, now),
                     "cooldown_until": cooldown if cooldown > now else None,
                     "cooldown_reason": account.get("cooldown_reason") if cooldown > now else None,
                     **({"spending_hold_until": hold} if hold is not None and hold > now else {}),
@@ -336,40 +388,70 @@ class Router:
                 account["observed_at"] = observed_at
                 self._write(state)
 
-    def cooldown(self, label, retry_at=None, *, quota=False, reason=None):
-        """Hold the shared account, extending fallback delays between failures."""
+    def observe_balance(self, label, cny=None, *, error=None):
+        """Record a balance reading, keeping the last known amount on failure."""
+        account_key = self.routes[label].account_key
+        now = self._clock()
+        with self._locked_state() as state:
+            account = state["accounts"].setdefault(account_key, {})
+            if cny is not None:
+                account["balance_cny"] = float(cny)
+            account["balance_at"] = now
+            account["balance_error"] = error
+            self._write(state)
+
+    def observe_usage(self, label, *, calls=1, tokens=0, nano=0):
+        """Add one request to the account's daily ledger."""
+        account_key = self.routes[label].account_key
+        now = self._clock()
+        day = day_key(now)
+        with self._locked_state() as state:
+            account = state["accounts"].setdefault(account_key, {})
+            usage = account.setdefault("usage", {})
+            bucket = usage.setdefault(day, {"calls": 0, "tokens": 0, "nano": 0})
+            bucket["calls"] += max(0, int(calls))
+            bucket["tokens"] += max(0, int(tokens))
+            bucket["nano"] += max(0, int(nano))
+            for stale in [key for key in usage if key < day][:-1]:
+                usage.pop(stale, None)
+            self._write(state)
+
+    def cooldown(self, label, retry_at=None, *, reason=None, state=None, detail=None):
+        """Hold the shared account for one retry interval, or until a known reset."""
         if retry_at is not None and not isfinite(retry_at):
             raise ValueError("Retry deadline must be finite.")
         account_key = self.routes[label].account_key
-        with self._locked_state() as state:
-            account = state["accounts"].setdefault(account_key, {})
+        with self._locked_state() as store:
+            account = store["accounts"].setdefault(account_key, {})
             now = self._clock()
-            delay_key = "quota_backoff_delay" if quota else "backoff_delay"
-            start, cap = (3600, 14400) if quota else (self._backoff_start, self._backoff_cap)
-            previous_delay = account.get(delay_key, 0)
-            delay = min(cap, max(start, 2 * previous_delay))
-            fallback = delay if quota else self._jitter(delay / 2, delay)
-            next_retry = retry_at if retry_at is not None and retry_at > now else now + fallback
+            delay = min(self._backoff_cap, max(self._backoff_start, self._backoff_start))
+            next_retry = retry_at if retry_at is not None and retry_at > now else now + delay
             if next_retry >= account.get("retry_at", now):
                 account["retry_at"] = next_retry
-                if reason:
-                    account["cooldown_reason"] = reason
-                else:
-                    account.pop("cooldown_reason", None)
-            if not quota or retry_at is None or retry_at <= now:
-                account[delay_key] = delay
-            self._write(state)
+                account["cooldown_reason"] = reason
+                account["last_state"] = state if state in STATE_LABELS else "cooling"
+                account["last_detail"] = detail
+            self._write(store)
             return account["retry_at"]
 
     def success(self, label):
-        """Reset automatic backoff without clearing another request's active hold."""
+        """Clear a finished cooldown without disturbing another request's hold."""
         account_key = self.routes[label].account_key
         with self._locked_state() as state:
             account = state["accounts"].get(account_key)
             now = self._clock()
             if account and 0 < account.get("retry_at", 0) <= now:
-                account.pop("retry_at", None)
-                account.pop("cooldown_reason", None)
-                account.pop("backoff_delay", None)
-                account.pop("quota_backoff_delay", None)
+                for key in ("retry_at", "cooldown_reason", "last_state", "last_detail"):
+                    account.pop(key, None)
+                self._write(state)
+
+    def clear_account(self, label):
+        """Forget a cooldown after the credential behind it changed."""
+        account_key = self.routes[label].account_key
+        with self._locked_state() as state:
+            account = state["accounts"].get(account_key)
+            if account:
+                for key in ("retry_at", "cooldown_reason", "last_state", "last_detail",
+                            "backoff_delay", "quota_backoff_delay"):
+                    account.pop(key, None)
                 self._write(state)
