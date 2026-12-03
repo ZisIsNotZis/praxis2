@@ -24,6 +24,8 @@ Windows 进程通过 `\\wsl.localhost` 读取 ChatGPT 凭据时，文件可读�
 
 Windows 下文件工具及受管进程的工作目录可接续旧轨迹中的 `/mnt/<盘符>/...` 路径。先转成对应盘符的原生路径，再检查目录所有权和内部文件访问规则。
 
+Windows 受管进程运行系统自带 WSL `bash.exe -c` 或 `-lc` 的内联脚本时，转由 `wsl.exe --exec bash` 启动，保留 Bash 变量和退出码表达式。
+
 后台服务使用自己的 PATH。工具找不到时，从受管命令核对版本与路径。应用入口可用 `serve --entry-skill NAME`。绑定工作区根的 `SKILL.md` 时加 `--entry-skill-root`。有效入口和冲突来源见 `/api/overview`。轮次边界可用 `reload-instructions --root ROOT --drain-seconds 30` 重读常驻指令。它保留任务、观察与进程。技能描述、技能正文、工具说明和提示文件在每次使用时重新读取，修改后下一回合生效；插件工具在描述哈希变化后由普通 `importlib.reload` 更新。核心状态和需要重启才能安全替换的代码仍按蓝绿方式切换。
 
 ## 观察与调度

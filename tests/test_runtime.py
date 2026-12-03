@@ -4759,6 +4759,24 @@ Path(sys.argv[1] + '.json').write_text(json.dumps({
         self.assertIn("ACCESS LOG", receipt["content"])
         self.assertIn('"report_interval_s": 300', receipt["content"])
 
+    @unittest.skipUnless(os.name == "nt", "requires Windows WSL launchers")
+    def test_process_preserves_legacy_wsl_bash_script_arguments(self):
+        import shutil
+
+        wsl = shutil.which("wsl.exe")
+        bash = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32" / "bash.exe"
+        if not wsl or not bash.is_file() or subprocess.run([wsl, "--exec", "true"], capture_output=True,
+                                                           timeout=15).returncode:
+            self.skipTest("WSL is not available.")
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        tools = WorkspaceTools(engine, root)
+        script = """value=$(printf '%s' kept); false; code=$?; printf '%s|%s\\n' "$value" "$code" """
+        tools.process(name="literal", argv=[str(bash), "-lc", script], call_id="wsl-literal")
+        self.wait_for(lambda: any(x.get("process_exit_name") == "literal" for x in root.rows), timeout=15)
+        receipt = next(x for x in root.rows if x.get("process_exit_name") == "literal")
+        self.assertIn("kept|1", receipt["content"])
+
     def test_process_can_limit_automatic_output_without_changing_the_log(self):
         engine = self.harness()
         root = engine.agents["/"]

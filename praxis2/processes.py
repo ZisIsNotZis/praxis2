@@ -29,6 +29,20 @@ BACKGROUND_NOTICE_S = 3600
 WSL_HOST = os.name == "posix" and "microsoft" in os.uname().release.casefold()
 
 
+def windows_wsl_argv(argv):
+    """Keep inline scripts literal through the Windows WSL launcher."""
+    if os.name != "nt" or len(argv) < 3 or argv[1] not in {"-c", "-lc", "-cl"}:
+        return argv
+    if Path(argv[0]).name.casefold() not in {"bash", "bash.exe"}:
+        return argv
+    system = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+    bash = shutil.which(argv[0])
+    wsl = system / "wsl.exe"
+    if bash and Path(bash).resolve() == (system / "bash.exe").resolve() and wsl.is_file():
+        return [str(wsl), "--exec", "bash", *argv[1:]]
+    return argv
+
+
 def incomplete_utf8_bytes(data):
     decoder = UTF8Decoder(errors="replace")
     decoder.decode(data[-3:])
@@ -205,6 +219,7 @@ class Processes:
         launch_argv = argv
         if not program.is_absolute() and ("/" in argv[0] or "\\" in argv[0]):
             launch_argv = [str(tools.resolve(str(workdir / program), existing=True)), *argv[1:]]
+        launch_argv = windows_wsl_argv(launch_argv)
         interval = setting("PROCESS_REPORT_INTERVAL_S", 300, int) if report_interval_s is None else report_interval_s
         default_deadline = WAIT_NOTICE_S if wait_for_event else BACKGROUND_NOTICE_S
         deadline = setting("PROCESS_SOFT_TIMEOUT_S", default_deadline, int) if soft_timeout_s is None else soft_timeout_s
