@@ -8431,7 +8431,7 @@ sys.exit(7)
                                        "assistant_text_chars": 12, "compacted": True}),
                 row("_meta", "", usage={"prompt_tokens": 200, "tool_calls": 1, "route_attempts": [
                     {"route": "coding", "status": 429, "error_type": "ModelError", "duration_ms": 10},
-                    {"route": "coding", "code": "provider_limit", "status": 429, "usage": {"prompt_tokens": 8}},
+                    {"entry": "coding", "code": "provider_limit", "status": 429, "usage": {"prompt_tokens": 8}},
                     {"route": "legacy", "duration_ms": 20},
                 ]}),
                 row("tool", "page", name="fetch", billing_nano={"fetch": 5_000_000}),
@@ -8718,7 +8718,7 @@ sys.exit(7)
                                                          "route": "fixture", "model": "model-a",
                                                          "reasoning_effort": "medium", "completion_tokens": 7,
                                                          "route_attempts": [
-                                                             {"route": "ChatGPT", "duration_ms": 7,
+                                                             {"entry": "ChatGPT", "duration_ms": 7,
                                                               "code": "subscription_sharing_usage_limit_exceeded"},
                                                              {"route": "fixture", "status": 503, "duration_ms": 11,
                                                               "usage": {"completion_tokens": 7}},

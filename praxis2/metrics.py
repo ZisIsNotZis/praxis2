@@ -35,7 +35,7 @@ class FailedRouteAttempt:
             return ()
         attempts = []
         for attempt in records:
-            route = attempt.get("route")
+            route = attempt.get("entry") or attempt.get("route")
             if not isinstance(route, str) or not route:
                 continue
             reason = attempt.get("transport_reason") or attempt.get("code")
