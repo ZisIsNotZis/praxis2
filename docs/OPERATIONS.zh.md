@@ -16,7 +16,7 @@ python -m praxis2 stop --drain-seconds 60   # 在 Harness 根目录或其子目�
 
 工作区位于 Windows 盘时，启动的子树冲突检查可能受 WSL 挂载的逐目录读取拖慢。Vibe 在 `/mnt/d/vibe` 出现过这一情况，使用 Windows Python 从 `D:\vibe` 启动后恢复了工作台与保存的调度范围。换运行环境前先确认旧进程已退出。用与服务相同的运行环境执行 `status` 和 `watch`，使进程标识、本机端口和工作区路径与服务一致。供应商配置、Git 和 ripgrep 也要在该运行环境中核对。
 
-Windows 进程通过 `\\wsl.localhost` 读取 ChatGPT 凭据时，文件可读也可能无法取得刷新所需的锁。遇到此故障，用 Windows Python 的 `chatgpt-login` 在 Windows 用户配置中完成授权。
+Windows 进程通过 `\\wsl.localhost` 读取 ChatGPT 凭据时，文件可读也可能无法取得刷新所需的锁。遇到此故障，从 Windows 用户配置启动工作台，在设置页登录 ChatGPT。授权成功会立即复查处于线路等待的已调度工单。
 
 ### 读写边界
 
