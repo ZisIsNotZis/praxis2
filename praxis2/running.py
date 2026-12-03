@@ -106,15 +106,25 @@ def conflicts(root):
         if record is not None:
             return [record]
     found = []
-    for directory, children, _ in os.walk(root):
-        if Path(directory) != root:
-            record = read(directory)
-            if record is not None:
-                found.append(record)
-                children[:] = []
-                continue
-        children[:] = [name for name in children
-                       if name not in IGNORED_DIRECTORIES and name != ".praxis2"]
+    root_name = os.fspath(root)
+    pending = [root_name]
+    while pending:
+        directory = pending.pop()
+        children = []
+        has_marker_directory = False
+        try:
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    if entry.name.casefold() == ".praxis2":
+                        has_marker_directory = True
+                    elif entry.name not in IGNORED_DIRECTORIES and entry.is_dir(follow_symlinks=False):
+                        children.append(entry.path)
+        except OSError:
+            continue
+        if has_marker_directory and directory != root_name and (record := read(directory)):
+            found.append(record)
+        else:
+            pending.extend(reversed(children))
     return found
 
 

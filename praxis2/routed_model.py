@@ -9,6 +9,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable
+from contextlib import suppress
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
@@ -237,7 +238,10 @@ class RoutedModel:
                         failed["transport_reason"] = exc.transport_reason
                     attempts.append(failed)
                     state = failure_state(exc)
-                    key = route.model.key() if callable(getattr(route.model, "key", None)) else None
+                    key = None
+                    if callable(getattr(route.model, "key", None)):
+                        with suppress(CredentialsUnavailable):
+                            key = route.model.key()
                     detail = error_diagnostics(key, exc.status and f"HTTP {exc.status}", exc.code, exc)
                     self.router.cooldown(route.label, time.time() + RETRY_COOLDOWN_S,
                                          reason=exc.code or type(exc).__name__, state=state, detail=detail)

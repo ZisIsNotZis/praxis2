@@ -103,6 +103,15 @@ class RoutedModelTest(TestCase):
             with self.subTest(expected):
                 self.assertEqual(failure_state(error), expected)
 
+    def test_missing_credential_during_diagnostics_still_falls_through(self):
+        error = CredentialsUnavailable("No key available")
+        first = FakeModel(error=error)
+        model = self.model(route("first", first), route("second", FakeModel()))
+        with patch.object(first, "key", side_effect=error):
+            _, usage = model.complete([], [], project="/project")
+        self.assertEqual(usage["route"], "second")
+        self.assertEqual(self.status(model)["routes"][0]["state"], "auth_failed")
+
     def test_every_failure_is_one_cooldown_without_a_special_branch(self):
         for index, error in enumerate((CredentialsUnavailable("no key"), InsufficientBalance("empty"))):
             with self.subTest(type(error).__name__):

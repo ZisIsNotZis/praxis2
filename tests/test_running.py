@@ -24,15 +24,29 @@ class RunningTest(TestCase):
     def test_child_marker_blocks_its_parent(self):
         child = self.root / "child"
         child.mkdir()
+        (self.root / "assets" / "images").mkdir(parents=True)
         self.addCleanup(running.release, child)
         running.claim(child, 8788)
-        self.assertEqual([item["root"] for item in running.conflicts(self.root)], [str(child)])
+        with patch.object(running, "read", wraps=running.read) as read:
+            self.assertEqual([item["root"] for item in running.conflicts(self.root)], [str(child)])
+        self.assertEqual([Path(call.args[0]) for call in read.call_args_list],
+                         [self.root, *self.root.parents, child])
 
     def test_release_removes_only_the_current_process_marker(self):
         running.claim(self.root, 8787)
         running.release(self.root)
         self.assertIsNone(running.find(self.root))
         self.assertFalse(running.path(self.root).exists())
+
+    def test_conflicts_does_not_descend_through_directory_symlinks(self):
+        other = Path(self.enterContext(TemporaryDirectory()))
+        try:
+            (self.root / "alias").symlink_to(other, target_is_directory=True)
+        except (NotImplementedError, OSError):
+            self.skipTest("Directory symlinks are unavailable.")
+        self.addCleanup(running.release, other)
+        running.claim(other, 8788)
+        self.assertEqual(running.conflicts(self.root), [])
 
     def test_stale_marker_is_ignored(self):
         marker = running.path(self.root)

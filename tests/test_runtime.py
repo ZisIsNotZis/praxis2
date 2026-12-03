@@ -38,7 +38,8 @@ from praxis2.model import (
     usage_record,
 )
 from praxis2.processes import Processes, child_environment, create_command_scratch
-from praxis2.routed_model import RoutesWaiting
+from praxis2.routed_model import RoutedModel, RoutesWaiting
+from praxis2.routing import Router
 from praxis2 import runtime as runtime_module
 from praxis2.runtime import Agent, Harness, row
 from praxis2.server import Handler, Server
@@ -133,6 +134,24 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual([row["kind"] for row in rows if row.get("kind") in notice_kinds],
                          ["context_focused", "context_economic"])
         self.assertFalse(any(row.get("usage", {}).get("compacted") for row in rows))
+
+    def test_read_blocks_configured_provider_files_outside_the_workspace(self):
+        directory = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        protected = {
+            "PRAXIS2_CHATGPT_AUTH_FILE": directory / "sign-in.json",
+            "PRAXIS2_PI_AUTH_FILE": directory / "pi-accounts.json",
+            "PRAXIS2_AUTH_FILE": directory / "deepseek-account.json",
+        }
+        files = [*protected.values(), directory / "workbench.json", directory / "chatgpt-secondary.json"]
+        for file in [*files, directory / "readable.txt"]:
+            file.write_text("fixture", encoding="utf-8")
+        with patch.dict(os.environ, {key: str(value) for key, value in protected.items()}):
+            engine = self.harness(hold=True)
+            tools = WorkspaceTools(engine, engine.agents["/"])
+            for file in files:
+                with self.subTest(file=file.name), self.assertRaisesRegex(ToolError, "Credential files"):
+                    tools.read(str(file))
+            self.assertIn("fixture", tools.read(str(directory / "readable.txt")))
 
     def test_economic_context_notice_identifies_large_notes_without_repeating_them(self):
         engine = self.harness(
@@ -451,6 +470,22 @@ class RuntimeTest(unittest.TestCase):
                                 self.assertEqual(str(model.messages[0]).count("Include the late clarification."), 1)
                         finally:
                             engine.close()
+
+    def test_router_only_waits_for_entries_after_replaying_a_legacy_credentials_hold(self):
+        directory = Path(self.folder.name)
+        with closing(Harness(directory, ScriptedModel([]), hold=True)) as previous:
+            previous.user_input("/", "Review the original task.", track_task=True)
+            with previous.changed:
+                root = previous.agents["/"]
+                previous.append(root, [row("_meta", "No DeepSeek key found in Pi auth.json.",
+                                           kind="error", paused=True, faults=1,
+                                           input_through=len(root.rows))])
+
+        model = RoutedModel(Router(directory / "routing.json", []))
+        with closing(Harness(directory, model)) as engine:
+            self.wait_for(lambda: engine.agents["/"].capacity_wait is not None)
+            self.assertTrue(engine.scheduler.is_alive())
+            self.assertIsNone(engine.credentials_hold)
 
     def test_checking_for_restored_credentials_does_not_block_new_input(self):
         checking, finish = threading.Event(), threading.Event()

@@ -21,6 +21,7 @@ from textwrap import shorten
 from urllib.error import HTTPError
 
 from . import running
+from .chatgpt_auth import ChatGPTAuth
 from .metrics import Activity, TimeIndex, UsageIndex, milliseconds
 from .model import (
     RESPONSES_REPLAY,
@@ -410,6 +411,12 @@ class Harness:
         self.internal = self.root / ".praxis2"
         self.project_scope_state = self.internal / "project-scope.json" if resume_project_scope else None
         self.require_project_completion_marker = bool(setting("REQUIRE_PROJECT_COMPLETION_MARKER", 0, int))
+        chatgpt_file = ChatGPTAuth().path
+        self.chatgpt_credential_directory = chatgpt_file.parent.resolve()
+        self.configured_credential_files = {chatgpt_file.resolve(), chatgpt_file.with_name("workbench.json").resolve()}
+        for variable in ("PI_AUTH_FILE", "AUTH_FILE", "MODEL_AUTH_FILE"):
+            if configured := setting(variable, "").strip():
+                self.configured_credential_files.add(Path(configured).expanduser().resolve())
         self.model = model or Model()
         self.quota_status = quota_status
         self.provider = getattr(self.model, "provider", None) or (
@@ -1061,8 +1068,10 @@ class Harness:
                     raise ToolError(f"{label} owns this path. Assign changes to that Agent with tasks. "
                                     "For file inspection, use read, grep, or tree directly.")
 
-    @staticmethod
-    def is_credential_path(path):
+    def is_credential_path(self, path):
+        if (path in self.configured_credential_files
+                or (path.parent == self.chatgpt_credential_directory and path.match("chatgpt-*.json"))):
+            return True
         home = Path.home()
         blocked = [
             home / ".ssh", home / ".aws", home / ".gnupg", home / ".kube",
@@ -1555,7 +1564,7 @@ class Harness:
             return
         if restore_provider_hold:
             self.interrupt_pending_grace()
-            if credential_error or balance_error:
+            if not isinstance(self.model, RoutedModel) and (credential_error or balance_error):
                 self.credentials_hold = object()
         if usage.get("follow"):
             self.schedule(agent, 0)
