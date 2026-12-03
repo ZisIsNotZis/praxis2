@@ -7710,6 +7710,22 @@ sys.exit(7)
         self.assertEqual(destination.read_text(), "review")
         self.assertFalse((root.directory / windows_path).exists())
 
+    @unittest.skipUnless(os.name == "nt", "requires Windows path handling")
+    def test_wsl_mounted_drive_paths_are_translated_before_workspace_checks(self):
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        tools = WorkspaceTools(engine, root)
+        drive = root.directory.drive
+        self.assertRegex(drive, r"^[A-Za-z]:$")
+        wsl_root = "/mnt/" + root.directory.as_posix().replace(":", "", 1)
+        tools.write(wsl_root + "/report.md", text="review")
+        self.assertEqual(tools.read(wsl_root + "/report.md"), "review")
+        self.assertEqual(tools.resolve(wsl_root, existing=True), root.directory)
+        with self.assertRaisesRegex(ToolError, "internal records"):
+            tools.read(wsl_root + "/.praxis2/.gitignore")
+        with self.assertRaisesRegex(ToolError, "outside the Agent"):
+            tools.write(wsl_root + "/../outside.md", text="outside")
+
     def test_file_tool_rejects_serialized_parameter_instead_of_creating_a_directory(self):
         engine = self.harness()
         root = engine.agents["/"]

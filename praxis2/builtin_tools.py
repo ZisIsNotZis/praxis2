@@ -410,6 +410,9 @@ class WorkspaceTools:
             path = Path(command([converter, "-u", name], self.base, timeout=5).rstrip("\r\n"))
             if not path.is_absolute():
                 raise ToolError("Use a POSIX path or a path relative to your working directory.")
+        elif os.name == "nt" and (mounted := re.fullmatch(r"/mnt/([A-Za-z])(/.*)?", name)):
+            drive, suffix = mounted.groups()
+            path = Path(f"{drive}:{suffix or '/'}")
         candidate = self.base / path
         resolved = candidate.resolve(strict=existing)
         self.engine.check_path(self.agent, resolved, records=records, read_only=read_only)
