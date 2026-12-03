@@ -178,7 +178,7 @@ class RoutedModelTest(TestCase):
             model._credential_mtimes = model._credential_snapshot()
             time.sleep(0.01)
             credential.write_text('{"deepseek": {"key": "new"}}', encoding="utf-8")
-            model.refresh_credentials()
+            self.assertIsNone(model.recheck_wait("/project"))
             status = self.status(model)["routes"][0]
             self.assertIsNone(status["cooldown_until"])
             self.assertEqual(status["state"], "ready")

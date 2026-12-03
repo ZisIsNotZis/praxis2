@@ -199,6 +199,7 @@ class RoutedModel:
     def recheck_wait(self, project):
         """Refresh a pending route wait without preparing input or claiming a probe."""
         try:
+            self.refresh_credentials()
             selection = self.router.select(self.workspace + self.project(project), preview=True,
                                            holds=self.spending_holds(), disabled=self.disabled_paid_routes(project))
         except (OSError, ValueError):
