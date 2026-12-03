@@ -2195,6 +2195,11 @@ class Harness:
                 continue
             if function["name"] == "schedule_projects" and (agent.path != "/" or self.project_scope_state is None):
                 continue
+            if function["name"] == "process" and os.name == "nt":
+                parameters = function["parameters"]
+                properties = {key: value for key, value in parameters["properties"].items()
+                              if key != "hard_timeout_s"}
+                tool = {**tool, "function": {**function, "parameters": {**parameters, "properties": properties}}}
             if function["name"] == "compact":
                 parameters = function["parameters"]
                 if self.requires_project_completion(agent):

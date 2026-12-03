@@ -4738,6 +4738,10 @@ Path(sys.argv[1] + '.json').write_text(json.dumps({
         process_spec = next(item["function"] for item in engine.tool_specs(root)
                             if item["function"]["name"] == "process")
         self.assertEqual(process_spec["parameters"]["properties"]["output_chars"]["minimum"], 0)
+        self.assertEqual("hard_timeout_s" in process_spec["parameters"]["properties"], os.name != "nt")
+        if os.name == "nt":
+            with self.assertRaisesRegex(ToolError, "set a deadline in the command and omit hard_timeout_s"):
+                engine.invoke(root, tools, "unsupported-timeout", "process", {"argv": argv, "hard_timeout_s": 1})
         with engine.changed:
             engine.draining = True
             with self.assertRaisesRegex(ToolError, "output_chars"):

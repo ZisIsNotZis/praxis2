@@ -214,7 +214,8 @@ class Processes:
                 or not 0 <= hard_timeout_s <= process_exit.MAX_HARD_TIMEOUT_S):
             raise ToolError("Process hard_timeout_s must be an integer from 0 through 2147483647.")
         if hard_timeout_s and os.name == "nt":
-            raise ToolError("A hard timeout requires Linux process-tree supervision.")
+            raise ToolError("A hard timeout requires Linux process-tree supervision. On Windows, set a deadline "
+                            "in the command and omit hard_timeout_s. soft_timeout_s only sends a reminder.")
         if output_chars is not None and (type(output_chars) is not int or output_chars < 0):
             raise ToolError("Process output_chars must be a nonnegative integer.")
         if type(capture_output) is not bool:
