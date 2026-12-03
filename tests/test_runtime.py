@@ -4344,7 +4344,7 @@ class RuntimeTest(unittest.TestCase):
 
         def release_probes():
             (root.directory / "release").touch()
-            self.wait_for(lambda: not engine.processes.running)
+            self.assertTrue(engine.wait_for_idle(5)["idle"])
 
         self.addCleanup(release_probes)
         script = ("from pathlib import Path\nimport time\n"
