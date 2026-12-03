@@ -207,7 +207,7 @@ class Router:
             return [self.routes[manual]]
         return self._ordered
 
-    def select(self, project, *, manual=None, exclude=(), probe_seconds=None, preview=False, holds=None):
+    def select(self, project, *, manual=None, exclude=(), probe_seconds=None, preview=False, holds=None, disabled=()):
         """Return the first eligible route, or the earliest probe deadline.
 
         Exclusions apply to this call only. The caller owns the single timer and
@@ -224,8 +224,12 @@ class Router:
                     manual = pinned
             if not self.routes:
                 return Selection(None, now + RETRY_COOLDOWN_S, state="unconfigured")
+            candidates = [route for route in self._candidates(state["projects"].get(project), manual)
+                          if route.label not in disabled]
+            if not candidates:
+                return Selection(None, now + KNOWN_RECHECK_S, state="disabled")
             wait = available_at = state_name = None
-            for route in self._candidates(state["projects"].get(project), manual):
+            for route in candidates:
                 account = state["accounts"].get(route.account_key, {})
                 deadline, known, blocker = self._readiness(route, account, now, manual is not None,
                                                            holds.get(route.label))
@@ -278,7 +282,7 @@ class Router:
                 manual[project] = label
             self._write(state)
 
-    def status(self, project, *, holds=None):
+    def status(self, project, *, holds=None, disabled=()):
         """Describe configured entries and last observed account state."""
         project = str(project)
         holds = holds or {}
@@ -310,7 +314,9 @@ class Router:
                     for window in windows
                 )
                 eligible = deadline <= now
-                if not eligible:
+                if route.label in disabled:
+                    eligible, state_name, available_at = False, "disabled", None
+                elif not eligible:
                     state_name = blocker or account.get("last_state") or "cooling"
                 else:
                     state_name = "active" if route.label == active else "ready"
@@ -330,7 +336,8 @@ class Router:
                     "active": route.label == active,
                     "eligible": eligible,
                     "state": state_name,
-                    "detail": account.get("last_detail"),
+                    "detail": ("Metered requests are outside this project's configured scope."
+                               if route.label in disabled else account.get("last_detail")),
                     "remaining_percent": min(current, default=None),
                     "windows": windows,
                     "expected_windows": sorted(expected),

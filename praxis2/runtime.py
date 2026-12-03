@@ -401,7 +401,8 @@ class Agent:
 
 class Harness:
     def __init__(self, root, model=None, *, entry_skill=None, entry_skill_root=False, hold=False,
-                 paid_hour_cny=None, projects=(), resume_project_scope=False, quota_status=None, port=None):
+                 paid_hour_cny=None, paid_projects=(), projects=(), resume_project_scope=False, quota_status=None,
+                 port=None):
         if entry_skill_root and not entry_skill:
             raise ValueError("entry_skill_root requires an entry_skill name.")
         self.root = Path(root).resolve(strict=True)
@@ -427,6 +428,10 @@ class Harness:
             if not isinstance(self.model, RoutedModel) or self.paid_hour_nano <= 0:
                 raise ToolError("A paid hourly threshold needs automatic routing and a positive CNY amount.")
             self.model.paid_retry_at = self.paid_spending_retry
+        if paid_projects:
+            if not isinstance(self.model, RoutedModel):
+                raise ToolError("A paid project scope needs automatic routing.")
+            self.model.paid_projects = self._project_scope(paid_projects)
         self.balance = {}
         self.balance_due = 0
         self.credentials_hold = None

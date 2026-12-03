@@ -225,6 +225,8 @@ def main():
                        help="Default quota reserve for entries that do not set their own.")
     serve.add_argument("--paid-hour-cny", type=positive_cny,
                        help="Defer new metered requests when known workspace cost reaches this CNY amount in one hour.")
+    serve.add_argument("--paid-project", action="append", default=[], metavar="PATH",
+                       help="Allow metered requests only in this project. Repeat to allow more projects.")
     serve.add_argument("--verbose", action="store_true")
     sign_in = sub.add_parser("chatgpt-login", help="Sign in to use your ChatGPT plan in Praxis2.")
     sign_in.add_argument("--client-id", help="Reuse an issued Praxis OAuth client ID.")
@@ -367,6 +369,7 @@ def main():
                     engine = Harness(args.root, model=model, entry_skill=args.entry_skill,
                                      entry_skill_root=args.entry_skill_root, hold=args.hold,
                                      paid_hour_cny=args.paid_hour_cny,
+                                     paid_projects=args.paid_project,
                                      projects=args.project,
                                      resume_project_scope=args.resume_project_scope,
                                      quota_status=quota_status, port=server.server_port)

@@ -275,6 +275,29 @@ class RoutedModelTest(TestCase):
         self.assertFalse(status["eligible"])
         self.assertEqual(status["state"], "cooling")
 
+    def test_paid_project_scope_blocks_only_metered_fallback(self):
+        plan, paid = FakeModel(), FakeModel()
+        paid.official = True
+        model = self.model(route("plan", plan), route("paid", paid))
+        model.paid_projects = frozenset({"/pilot"})
+        model.router.cooldown("plan", time.time() + 60)
+
+        with self.assertRaises(RoutesWaiting):
+            model.complete([], [], project="/pilot-other")
+        self.assertEqual(paid.calls, [])
+        status = model.status("/pilot-other")["routes"][1]
+        self.assertEqual(status["state"], "disabled")
+        self.assertFalse(status["eligible"])
+        with self.assertRaises(ValueError):
+            model.choose("/pilot-other", "paid")
+
+        _, usage = model.complete([], [], project="/pilot/review")
+        self.assertEqual(usage["route"], "paid")
+        model.router.clear_account("plan")
+        _, usage = model.complete([], [], project="/pilot-other")
+        self.assertEqual(usage["route"], "plan")
+        self.assertEqual(len(paid.calls), 1)
+
     def test_usage_cost_is_recorded_in_nano_yuan_for_official_pricing(self):
         evening = datetime(2026, 11, 27, 20, tzinfo=BEIJING).timestamp() * 1000
         model = self.model(route("deepseek", FakeModel(usage={

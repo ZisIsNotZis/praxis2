@@ -56,6 +56,7 @@ class RoutedModel:
         self.router = router
         self.workspace = workspace
         self.paid_retry_at: Callable[[], float | None] | None = None
+        self.paid_projects: frozenset[str] = frozenset()
         self._balance_lock = threading.Lock()
         self._balances_at = 0.0
         self._credential_mtimes = self._credential_snapshot()
@@ -65,6 +66,12 @@ class RoutedModel:
             return {}
         return {route.label: retry_at for route in self.router.routes.values()
                 if getattr(route.model, "official", False)}
+
+    def disabled_paid_routes(self, path):
+        if not self.paid_projects or any(path == project or path.startswith(project + "/")
+                                         for project in self.paid_projects):
+            return frozenset()
+        return frozenset(route.label for route in self.router.routes.values() if getattr(route.model, "official", False))
 
     def _credential_files(self):
         paths = {pi_auth_path()}
@@ -141,9 +148,12 @@ class RoutedModel:
     def status(self, path="/"):
         self.refresh_credentials()
         self.refresh_balances()
-        return self.router.status(self.workspace + self.project(path), holds=self.spending_holds())
+        return self.router.status(self.workspace + self.project(path), holds=self.spending_holds(),
+                                  disabled=self.disabled_paid_routes(path))
 
     def choose(self, path, label):
+        if label in self.disabled_paid_routes(path):
+            raise ValueError("Metered requests are outside this project's configured scope.")
         self.router.set_manual(self.workspace + self.project(path), label)
         return self.status(path)
 
@@ -190,7 +200,7 @@ class RoutedModel:
         """Refresh a pending route wait without preparing input or claiming a probe."""
         try:
             selection = self.router.select(self.workspace + self.project(project), preview=True,
-                                           holds=self.spending_holds())
+                                           holds=self.spending_holds(), disabled=self.disabled_paid_routes(project))
         except (OSError, ValueError):
             # The normal request path reports routing-state failures.
             return None
@@ -215,7 +225,8 @@ class RoutedModel:
             if can_attempt is not None and not can_attempt():
                 raise RoutesWaiting(time.time(), attempts, draining=True)
             selection = self.router.select(self.workspace + self.project(project), exclude=excluded,
-                                           probe_seconds=900, holds=self.spending_holds())
+                                           probe_seconds=900, holds=self.spending_holds(),
+                                           disabled=self.disabled_paid_routes(project))
             route = selection.route
             if route is None:
                 raise self.waiting(selection, attempts, detail=last_detail, entry=last_entry)
