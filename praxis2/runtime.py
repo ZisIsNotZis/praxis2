@@ -598,6 +598,17 @@ class Harness:
         self.revision += 1
         self.changed.notify_all()
 
+    def provider_credentials_changed(self):
+        if not isinstance(self.model, RoutedModel):
+            return
+        self.model.refresh_credentials()
+        with self.changed:
+            for agent in self.agents.values():
+                if (agent.capacity_wait is not None and agent.wake_at is not None and not agent.paused
+                        and not self.work.retired(agent.path) and self.in_scheduling_scope(agent.path)):
+                    agent.transport_retry_at = 0.0
+                    self.schedule(agent, 0)
+
     @staticmethod
     def route_wait_view(agent):
         if agent.capacity_wait is None or agent.capacity_wait[0] >= len(agent.rows):

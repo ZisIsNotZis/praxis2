@@ -291,6 +291,10 @@ class Handler(BaseHTTPRequestHandler):
             self.server.login_status = "failed"
         else:
             self.server.login_status = "connected"
+            try:
+                self.server.engine.provider_credentials_changed()
+            except (OSError, ValueError):
+                LOG.warning("Could not recheck provider routing after sign-in.", exc_info=True)
 
     def do_POST(self):
         if not self.allowed():

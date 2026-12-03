@@ -262,6 +262,38 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(errors[1]["usage"]["route_attempts"], [attempt])
         self.assertEqual(len(engine.model.messages), 6)
 
+    def test_workbench_login_rechecks_routed_work_before_its_retry_deadline(self):
+        from praxis2.routing import Route
+
+        directory = Path(self.folder.name)
+        credential = directory / "chatgpt.json"
+        provider = ScriptedModel([{"role": "assistant", "content": "Resumed."}])
+        router = Router(directory / "routes.json", [Route("plan", provider)])
+        router.cooldown("plan", time.time() + 3600, state="auth_failed")
+        with patch.dict(os.environ, {"PRAXIS2_CHATGPT_AUTH_FILE": str(credential)}):
+            with closing(Harness(directory, RoutedModel(router))) as engine, Server(("127.0.0.1", 0), engine) as server:
+                serving = threading.Thread(target=server.serve_forever, daemon=True)
+                serving.start()
+                root = engine.agents["/"]
+                try:
+                    engine.user_input("/", "Continue the pending work.")
+                    self.wait_for(lambda: root.capacity_wait is not None and not root.active)
+                    self.assertEqual(provider.messages, [])
+                    self.assertGreater(root.wake_at, time.monotonic() + 30)
+                    with patch("praxis2.chatgpt_auth.login",
+                               side_effect=lambda **_: credential.write_text("{}", encoding="utf-8")):
+                        request = Request(f"http://127.0.0.1:{server.server_port}/api/chatgpt-login",
+                                          data=b'{"entry":"main"}', headers={"Content-Type": "application/json"})
+                        with urlopen(request, timeout=3):
+                            pass
+                        self.assertTrue(engine.wait_for_idle(5)["idle"])
+                    self.assertEqual(server.login_status, "connected")
+                    self.assertEqual(len(provider.messages), 1)
+                    self.assertIsNone(root.capacity_wait)
+                finally:
+                    server.shutdown()
+                    serving.join(timeout=5)
+
     def test_cooling_route_recheck_does_not_rebuild_input(self):
         from praxis2.routed_model import RoutedModel
         from praxis2.routing import Route, Router
