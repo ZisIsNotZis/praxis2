@@ -231,12 +231,15 @@ class RoutedModel:
                     continue
                 except ModelError as exc:
                     self.observe(route.label, getattr(exc, "quota_windows", None) or [])
-                    failed = {"entry": route.label, "duration_ms": round((time.monotonic() - begin) * 1000),
+                    failed = {"entry": route.label, "started_at_ms": int(begin_wall * 1000),
+                              "duration_ms": round((time.monotonic() - begin) * 1000),
                               "error_type": type(exc).__name__, "status": exc.status, "code": exc.code,
                               "usage": exc.usage}
                     if isinstance(exc, ModelTransportError):
                         failed["transport_reason"] = exc.transport_reason
                     attempts.append(failed)
+                    if exc.usage and getattr(route.model, "official", False):
+                        self._record_usage(route, exc.usage, begin_wall)
                     state = failure_state(exc)
                     key = None
                     if callable(getattr(route.model, "key", None)):

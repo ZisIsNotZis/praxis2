@@ -129,6 +129,8 @@ Praxis2 用一张**有序的 provider 条目表**决定请求发给谁。没有�
 | `--paid-hour-cny N` | 工作区滚动一小时花费门槛，超过就暂停付费线路。 |
 | `--reserve-percent N` | 给没有显式预留的订阅条目设默认预留百分比。 |
 
+小时阈值依据已经记录的费用，含失败尝试中可计量的费用。首个请求或多个在途请求可能让花费越过阈值。供应商未返回计量时，回执保留失败次数，金额仍缺测。
+
 `PRAXIS2_CHATGPT_AUTH_FILE` 覆盖默认 GPT 凭据路径；`PRAXIS2_PI_AUTH_FILE` 覆盖 Pi 凭据路径；`PRAXIS2_MODEL_API_KEY` 作为无条目时的单线路 key。
 
 ## 本机配置

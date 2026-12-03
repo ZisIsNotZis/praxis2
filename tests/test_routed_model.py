@@ -255,6 +255,17 @@ class RoutedModelTest(TestCase):
         holds = model.spending_holds()
         self.assertEqual(list(holds), ["metered"])
 
+    def test_measured_official_failure_is_recorded_on_the_attempted_account(self):
+        charged = FakeModel(error=ModelError("Truncated reply", usage={
+            "completion_tokens": 15, "billing_nano": {"output": 60_000},
+        }))
+        charged.official = True
+        model = self.model(route("paid", charged), route("plan", FakeModel()))
+        _, usage = model.complete([], [])
+        self.assertEqual(usage["route"], "plan")
+        self.assertEqual(self.status(model)["routes"][0]["usage_today"],
+                         {"calls": 1, "tokens": 15, "nano": 60_000})
+
     def test_status_reports_holds_for_official_entries(self):
         official = FakeModel()
         official.official = True

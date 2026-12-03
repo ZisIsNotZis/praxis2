@@ -230,6 +230,19 @@ class Activity:
                 if usage.get("compacted") and self.compact_ms is not None:
                     start = min(start, self.compact_ms - 1)
             self.add_sample(Sample.from_usage(usage, start, end, failed=kind == "error", attempts=attempts))
+            # Failed attempts contribute to spending without borrowing the final route's identity.
+            for attempt in usage.get("route_attempts") or ():
+                if not (attempt_usage := attempt.get("usage")):
+                    continue
+                attempt_start = attempt.get("started_at_ms")
+                duration = attempt.get("duration_ms")
+                if type(attempt_start) is int and type(duration) is int:
+                    attempt_end = attempt_start + duration
+                else:
+                    attempt_start, attempt_end = start, end
+                if (charges := token_cost(attempt_usage, attempt_start, attempt_end)) is not None:
+                    self.add_sample(Sample(attempt_start, attempt_usage.get("prompt_tokens"),
+                                           attempt_usage.get("cache_hit_tokens"), charges))
             if run_start is None and isinstance(work, int) and work > 0:
                 run_start = end - work
         elif "billing_nano" in entry:

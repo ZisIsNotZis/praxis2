@@ -8476,6 +8476,25 @@ sys.exit(7)
         self.assertEqual(self.harness().agents["/"].activity.diagnostics(), summary)
 
 
+    def test_billed_failed_attempt_counts_toward_paid_guard_after_replay(self):
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        start = time.time_ns() // 1_000_000
+        charge = 510_000_000
+        with engine.changed:
+            engine.append(root, [row("_meta", "", kind="usage", usage={
+                "route": "plan", "prompt_tokens": 10, "cache_hit_tokens": 2, "started_at_ms": start,
+                "route_attempts": [{"entry": "paid", "usage": {"billing_nano": {"output": charge}}}],
+            })])
+        engine.close()
+        root = self.harness(hold=True).agents["/"]
+        report = root.activity.usage_in_range([root.activity], start, start + 1)
+        self.assertEqual(report["billing"]["cost_nano"], charge)
+        self.assertEqual(report["model_usage"][0]["route"], "plan")
+        self.assertNotIn("cost_nano", report["model_usage"][0])
+        self.assertEqual(root.usage_index.spending_retry_ms(start, 3_600_000, 500_000_000),
+                         start + 3_600_000)
+
     def test_route_wait_receipts_are_distinct_from_model_turns_after_reload(self):
         engine = self.harness()
         agent = engine.agents["/"]
