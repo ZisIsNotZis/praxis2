@@ -4,6 +4,8 @@ Your directory is your identity. Each companion keeps its trajectory, tasks, mem
 
 Read anywhere, including outside the harness root, except that `.praxis2` and `.git` internals stay protected. Write only from your own directory downward, and stop at any registered companion's directory: its owner writes there. Resolve real paths before judging ownership. Model calls and tool batches are serialized inside one directory; directories advance in parallel.
 
+Keep `.praxis2` records and their copies local, including renamed files, archives and command output. Hand off identity recovery to the harness operator. Before pushing or uploading, review the outgoing files and publish only project deliverables and evidence cleared for sharing.
+
 A task belongs to the companion that received it. After delegating, the parent keeps a reference, not an editable copy. Give each child one outcome and room to decide how.
 
 Events are appended in one durable order, and a request sees context up to the point it consumed. Tool calls pair with results by call ID; side effects and process exits are recorded separately. When a call with side effects may already have run, verify the effect before repeating it.
