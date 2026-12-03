@@ -1,6 +1,7 @@
 """Sign in with ChatGPT for a local OAuth public client."""
 
 import base64
+import errno
 import json
 import os
 import secrets
@@ -207,7 +208,16 @@ class ChatGPTAuth:
             with os.fdopen(fd, "r+") as lock:
                 if os.name == "nt":
                     import msvcrt
-                    msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+
+                    try:
+                        msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+                    except OSError as exc:
+                        if exc.errno == errno.EINVAL:
+                            raise ChatGPTAuthError("This filesystem cannot lock the ChatGPT credential store. "
+                                                   "Use a Windows-local configuration directory.") from None
+                        if exc.errno not in (errno.EACCES, errno.EAGAIN):
+                            raise
+                        msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
                 else:
                     import fcntl
                     fcntl.flock(lock, fcntl.LOCK_EX)

@@ -1,4 +1,5 @@
 # pyright: reportAttributeAccessIssue=false, reportArgumentType=false, reportOptionalMemberAccess=false, reportCallIssue=false, reportIndexIssue=false
+import errno
 import json
 import os
 import subprocess
@@ -11,7 +12,7 @@ from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from urllib.request import urlopen
 
-from praxis2.chatgpt_auth import DYNAMIC_CLIENT, PLAN_SCOPE, ChatGPTAuth, login
+from praxis2.chatgpt_auth import DYNAMIC_CLIENT, PLAN_SCOPE, ChatGPTAuth, ChatGPTAuthError, login
 from praxis2.responses import ResponsesModel
 from praxis2.runtime import Harness
 
@@ -22,6 +23,22 @@ def tokens(access, refresh):
 
 
 class ChatGPTAuthTests(unittest.TestCase):
+    @unittest.skipUnless(os.name == "nt", "requires Windows locking")
+    def test_windows_credential_lock_retries_only_on_contention(self):
+        import msvcrt
+
+        with TemporaryDirectory() as directory:
+            auth = ChatGPTAuth(Path(directory) / "auth.json")
+            with patch.object(msvcrt, "locking", side_effect=OSError(errno.EINVAL, "unsupported")) as lock:
+                with self.assertRaisesRegex(ChatGPTAuthError, "filesystem cannot lock"), auth.locked():
+                    self.fail("Entered an unlocked credential store.")
+                self.assertEqual([call.args[1] for call in lock.call_args_list], [msvcrt.LK_NBLCK])
+
+            with patch.object(msvcrt, "locking", side_effect=[OSError(errno.EACCES, "busy"), None]) as lock:
+                with auth.locked():
+                    pass
+                self.assertEqual([call.args[1] for call in lock.call_args_list], [msvcrt.LK_NBLCK, msvcrt.LK_LOCK])
+
     def test_serve_chatgpt_exposes_plan_status(self):
         with TemporaryDirectory() as directory, patch.dict(os.environ, {
             "PRAXIS2_QUOTA_FILE": str(Path(directory) / "quota.json"),
