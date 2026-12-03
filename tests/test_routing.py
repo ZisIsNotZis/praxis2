@@ -232,6 +232,21 @@ class RouterTest(TestCase):
         self.assertEqual(second.route.label, "only")
         self.assertIsNone(second.probe)
 
+    def test_first_request_reserves_a_previously_unused_account(self):
+        router = self.router(route("first", account="shared"), route("alias", account="shared"), route("other"))
+        first = router.select("first-project", probe_seconds=30)
+        self.assertEqual(first.route.label, "first")
+        self.assertIsNotNone(first.probe)
+
+        second = router.select("second-project", probe_seconds=30)
+        self.assertEqual(second.route.label, "other")
+
+        router.observe_usage("first")
+        router.release_probe("first", first.probe)
+        recovered = router.select("second-project", probe_seconds=30)
+        self.assertEqual(recovered.route.label, "first")
+        self.assertIsNone(recovered.probe)
+
     def test_holds_block_only_the_named_entry(self):
         router = self.router(route("held"), route("free"))
         selection = router.select("work", holds={"held": self.now + 600})

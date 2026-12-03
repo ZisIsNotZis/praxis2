@@ -236,7 +236,8 @@ class Router:
                         return Selection(route)
                     dirty = False
                     probe = None
-                    if probe_seconds is not None and account.get("retry_at"):
+                    if probe_seconds is not None and (account.get("retry_at") or not account.get("usage")):
+                        account = state["accounts"].setdefault(route.account_key, {})
                         probe = uuid4().hex
                         account.update(probe=probe, probe_until=now + probe_seconds)
                         dirty = True
