@@ -39,6 +39,7 @@ aside { background: var(--bg); min-height: 0; min-width: 0; overflow: auto; }
 #sidebar-divider { cursor: col-resize; touch-action: none; border-left: 1px solid var(--stroke); }
 #sidebar-divider:is(:hover, :focus-visible), .resizing #sidebar-divider { background: var(--soft); border-color: var(--accent); }
 .resizing { cursor: col-resize; user-select: none; }
+#completed-toggle { min-width: 28px; min-height: 24px; margin: 3px 0 0 7px; }
 .cards { display: grid; grid-template-columns: minmax(0, 1fr) repeat(6, max-content); align-content: start; padding: 2px 3px; }
 .card {
   display: grid;

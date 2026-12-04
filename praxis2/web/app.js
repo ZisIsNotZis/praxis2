@@ -2,6 +2,7 @@
 
 const byId = (id) => document.getElementById(id);
 const cards = byId("cards");
+const completedToggle = byId("completed-toggle");
 const logs = byId("logs");
 const latest = byId("latest");
 const input = byId("input");
@@ -23,6 +24,7 @@ let loadingRows = 0;
 let loadId = 0;
 let sending = false;
 let instructionRequest = 0;
+let showCompleted = false;
 
 async function api(path, data) {
   const response = await fetch("/api/" + path, data === undefined ? {} : {
@@ -194,6 +196,7 @@ function memoryRow(agent, memory, depth) {
 function renderCards() {
   agentClocks = [];
   const agents = [...overview.agents].sort((a, b) => a.path.localeCompare(b.path));
+  completedToggle.hidden = !agents.some((agent) => agent.status === "done");
   const paths = new Set(agents.map((a) => a.path));
   for (const path of agentPreviews.keys()) if (!paths.has(path)) agentPreviews.delete(path);
   const children = Map.groupBy(agents, (a) => paths.has(a.parent) ? a.parent : null);
@@ -209,10 +212,14 @@ function renderCards() {
     lastBusy.set(agent.path, busy);
   }
   function add(agent, depth) {
+    const branch = children.get(agent.path);
+    if (!showCompleted && agent.status === "done") {
+      for (const child of branch || []) add(child, depth);
+      return;
+    }
     const card = element("div", "card");
     card.dataset.path = agent.path;
     card.setAttribute("aria-current", String(agent.path === selected));
-    const branch = children.get(agent.path);
     const running = processes.get(agent.path) || [];
     const memories = agent.work?.memories || [];
     const open = branchOpen.get(agent.path);
@@ -293,6 +300,14 @@ function renderCards() {
   updateAgentClocks();
   focused?.focus({ preventScroll: true });
 }
+
+completedToggle.addEventListener("click", () => {
+  showCompleted = !showCompleted;
+  completedToggle.setAttribute("aria-expanded", String(showCompleted));
+  completedToggle.title = showCompleted ? "Hide completed agents" : "Show completed agents";
+  completedToggle.setAttribute("aria-label", completedToggle.title);
+  renderCards();
+});
 
 function currentAgent() {
   return overview?.agents.find((a) => a.path === selected);
