@@ -601,6 +601,9 @@ class Harness:
         if not isinstance(self.model, RoutedModel):
             return
         self.model.refresh_credentials()
+        self.schedule_route_waiters()
+
+    def schedule_route_waiters(self):
         with self.changed:
             for agent in self.agents.values():
                 if (agent.capacity_wait is not None and agent.wake_at is not None and not agent.paused
@@ -2612,6 +2615,8 @@ class Harness:
             if forced and exc.output_limited:
                 exc.retryable = True
             raise
+        if usage.pop("route_probe_succeeded", False):
+            self.schedule_route_waiters()
         native_replay = usage.pop(RESPONSES_REPLAY, None)
         if self.discard_unavailable_turn(agent, assistant, usage):
             return False

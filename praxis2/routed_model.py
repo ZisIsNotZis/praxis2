@@ -282,6 +282,8 @@ class RoutedModel:
                     reply[REASONING_ROUTE] = route.label
                 self._record_usage(route, usage, begin_wall)
                 usage.update(route=route.label, context_window=route.model.window, route_attempts=attempts)
+                if selection.probe is not None:
+                    usage["route_probe_succeeded"] = True
                 return reply, usage
             finally:
                 self.router.release_probe(route.label, selection.probe)

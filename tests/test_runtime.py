@@ -294,6 +294,42 @@ class RuntimeTest(unittest.TestCase):
                     server.shutdown()
                     serving.join(timeout=5)
 
+    def test_waiting_agent_resumes_when_the_provider_probe_succeeds(self):
+        from praxis2.routing import Route, Router
+
+        started = threading.Event()
+        release = threading.Event()
+
+        def probe():
+            started.set()
+            release.wait(8)
+            return {"role": "assistant", "content": "Probe succeeded."}
+
+        directory = Path(self.folder.name)
+        provider = ScriptedModel([probe, {"role": "assistant", "content": "Child resumed."}])
+        router = Router(directory / "routes.json", [Route("plan", provider)])
+        with closing(Harness(directory, RoutedModel(router))) as engine:
+            try:
+                root = engine.agents["/"]
+                (directory / "child").mkdir()
+                with engine.changed:
+                    engine.compact(root, "Check the provider and let the child continue.", engine.snapshot(root))
+                engine.user_input("/", "Check the provider.")
+                self.assertTrue(started.wait(5))
+                engine.ring(root, "/child", note="Continue after the provider is available.")
+                child = engine.agents["/child"]
+                with engine.changed:
+                    self.assertTrue(engine.changed.wait_for(
+                        lambda: child.capacity_wait is not None and not child.active, 5))
+                    self.assertGreater(child.wake_at, time.monotonic() + 20)
+                    self.assertEqual(len(provider.messages), 1)
+                release.set()
+                self.assertTrue(engine.wait_for_idle(4)["idle"])
+                self.assertEqual(len(provider.messages), 2)
+                self.assertIsNone(child.capacity_wait)
+            finally:
+                release.set()
+
     def test_cooling_route_recheck_does_not_rebuild_input(self):
         from praxis2.routed_model import RoutedModel
         from praxis2.routing import Route, Router
