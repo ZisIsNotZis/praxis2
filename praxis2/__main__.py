@@ -7,6 +7,7 @@ import os
 import sys
 import webbrowser
 from contextlib import suppress
+from datetime import UTC, datetime
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 from http.client import IncompleteRead
@@ -101,6 +102,7 @@ def watch_project(port, *, path=None, cursor=None, follow_root=None, initial=Fal
     if root is not None:
         params["root"] = root
     delay = 1
+    disconnected = False
     while True:
         if cursor is None:
             request = {**params, "seconds": 0}
@@ -110,15 +112,20 @@ def watch_project(port, *, path=None, cursor=None, follow_root=None, initial=Fal
             timeout = MAX_WAIT_SECONDS + 5
         try:
             reply = client(port, "watch", request, timeout=timeout)
-        except InstanceUnavailable:
-            if root is None:
+        except (InstanceUnavailable, HTTPResponseError) as exc:
+            if root is None or (isinstance(exc, HTTPResponseError) and exc.status not in (502, 503, 504)):
                 raise
-        except HTTPResponseError as exc:
-            if root is None or exc.status not in (502, 503, 504):
-                raise
+            if not disconnected:
+                print(f"{datetime.now(UTC).isoformat()} Praxis2 watch unavailable on port {port}; retrying.",
+                      file=sys.stderr, flush=True)
+                disconnected = True
         else:
             if root is not None and reply.get("workspace") != root:
                 raise SystemExit("The watch response did not identify the expected workspace.")
+            if disconnected and not reply["stopping"]:
+                print(f"{datetime.now(UTC).isoformat()} Praxis2 watch reconnected on port {port}.",
+                      file=sys.stderr, flush=True)
+                disconnected = False
             if cursor is None and (root is None or not reply["stopping"]):
                 if initial:
                     return reply

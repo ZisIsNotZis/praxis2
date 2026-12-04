@@ -8664,6 +8664,8 @@ sys.exit(7)
                         output, error = watcher.communicate(timeout=12)
                         self.assertTrue(unavailable.is_set())
                         self.assertEqual(watcher.returncode, 0, error)
+                        self.assertEqual(error.count("Praxis2 watch unavailable"), 1, error)
+                        self.assertEqual(error.count("Praxis2 watch reconnected"), 1, error)
                         self.assertEqual(json.loads(output), {"workspace": str(workspace), **expected})
                         wrong = subprocess.run(cli + ["--cursor", expected["cursor"],
                                                       "--follow-restarts", str(workspace / "other")],
