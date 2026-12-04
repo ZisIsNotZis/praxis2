@@ -73,7 +73,6 @@ LEGACY_TOOL_NAMES = {"message": "message_parent"}
 INSPECTION_METHODS = {"tree", "read", "grep", "history", "skill", "git"}
 BALANCE_POLL_S = 300
 CREDENTIALS_RECHECK_S = 3
-CONCURRENCY_RECOVERY_S = 120
 REFERENCE_MIN_CHARS = 256
 PRIVATE_NOTE_INLINE_CHARS = 32_000
 SKILL_HINT_CHARS = 240
@@ -462,11 +461,6 @@ class Harness:
         self.hold = hold
         self.draining = False
         self.draining_to = None
-        self.turn_limit = setting("MAX_CONCURRENT_TURNS", 32, int)
-        self.provider_turn_limit = self.turn_limit
-        self.concurrency_probe_at = None
-        self.concurrency_resume_at = 0
-        self.workers = ThreadPoolExecutor(max_workers=self.turn_limit, thread_name_prefix="praxis2-turn")
         self.scheduler = threading.Thread(target=self.run_scheduler, daemon=True, name="praxis2-scheduler")
         self.agents = {}
         self.agents_by_directory = {}
@@ -628,7 +622,6 @@ class Harness:
             self.changed.notify_all()
         if self.scheduler.is_alive():
             self.scheduler.join(timeout=.2)
-        self.workers.shutdown(wait=False)
         if self.processes.thread is not None:
             self.processes.thread.join(timeout=.5)
         if (work := getattr(self, "work", None)) and work.thread and work.thread is not threading.current_thread():
@@ -2981,18 +2974,7 @@ class Harness:
                     self.changed.wait()
                     continue
                 now = time.monotonic()
-                if self.concurrency_resume_at > now:
-                    self.changed.wait(self.concurrency_resume_at - now)
-                    continue
-                if self.concurrency_probe_at is not None and now >= self.concurrency_probe_at:
-                    self.provider_turn_limit += 1
-                    self.concurrency_probe_at = (now + CONCURRENCY_RECOVERY_S
-                                                 if self.provider_turn_limit < self.turn_limit else None)
-                free = self.provider_turn_limit - sum(agent.active for agent in self.agents.values())
-                if free <= 0:
-                    self.changed.wait(None if self.concurrency_probe_at is None else self.concurrency_probe_at - now)
-                    continue
-                started, next_due = self.schedule_ready_turns(now, free)
+                started, next_due = self.schedule_ready_turns(now)
                 if not started:
                     recovery_due = self.schedule_unsourced_work()
                     if recovery_due is not None:
@@ -3066,7 +3048,7 @@ class Harness:
                     and not self.work.assignment_directory_unavailable(agent.path)):
                 yield agent, due
 
-    def schedule_ready_turns(self, now, free):
+    def schedule_ready_turns(self, now):
         ready = []
         next_due = None
         for agent, due in self.scheduled_wakes():
@@ -3079,10 +3061,20 @@ class Harness:
         started = 0
         for _, _, agent in sorted(ready):
             self.set_active(agent, True)
-            self.workers.submit(self.execute_scheduled_turn, agent)
-            started += 1
-            if started == free:
-                break
+            try:
+                threading.Thread(target=self.execute_scheduled_turn, args=(agent,),
+                                 name=f"praxis2-turn:{agent.path}", daemon=False).start()
+            except RuntimeError:
+                LOG.warning("Could not start the turn for %s. Retrying.", agent.path, exc_info=True)
+                self.set_active(agent, False)
+                retry_at = time.monotonic() + self.retry_delay
+                if agent.grace_due is not None:
+                    agent.grace_due = retry_at
+                else:
+                    agent.due = retry_at
+                next_due = min(next_due, retry_at) if next_due is not None else retry_at
+            else:
+                started += 1
         return started, next_due
 
     def defer_storage_turn(self, agent):
@@ -3097,7 +3089,7 @@ class Harness:
         try:
             if self.stop_event.is_set():
                 return
-            # A slow workspace should occupy only its worker slot, never the scheduler lock.
+            # Check the workspace outside the scheduler lock.
             try:
                 storage_ready = agent.log_file.parent.is_dir()
             except OSError:
@@ -3132,8 +3124,7 @@ class Harness:
             agent.storage_retry_at = 0.0
             deadline = agent.wake_at
             now = time.monotonic()
-            if (deadline is None or deadline > now or self.non_probe_hold_reason or self.turn_draining(agent.path)
-                    or self.concurrency_resume_at > now):
+            if deadline is None or deadline > now or self.non_probe_hold_reason or self.turn_draining(agent.path):
                 return
             if (queued := agent.queued_started_ms) is not None:
                 when = timestamp()
@@ -3195,13 +3186,6 @@ class Harness:
                     self.credentials_hold = object()
                     deferred = {"credentials_unavailable": isinstance(exc, CredentialsUnavailable),
                                 "balance_insufficient": isinstance(exc, InsufficientBalance)}
-                elif isinstance(exc, ConcurrencyLimit):
-                    now = time.monotonic()
-                    self.provider_turn_limit = min(self.provider_turn_limit, exc.limit)
-                    if self.provider_turn_limit < self.turn_limit:
-                        self.concurrency_probe_at = now + CONCURRENCY_RECOVERY_S
-                    self.concurrency_resume_at = now + min(self.retry_delay, 5)
-                    deferred = {"provider_concurrency_limit": exc.limit}
                 if self.discard_unavailable_turn(agent, exc.reply, exc.usage):
                     return
                 self.flush(agent)
@@ -3218,7 +3202,7 @@ class Harness:
                 if exc.usage:
                     agent.usage = exc.usage
                 fresh_assignment = agent.assignment_index >= input_through
-                transport = isinstance(exc, ModelTransportError)
+                backoff = isinstance(exc, (ModelTransportError, ConcurrencyLimit))
                 route_wait = isinstance(exc, RoutesWaiting) and not exc.usage
                 previous = (agent.rows[agent.last_turn_row]
                             if route_wait and agent.last_turn_row is not None else {})
@@ -3226,7 +3210,7 @@ class Harness:
                                  and previous.get("retry_checkpoint") == forced
                                  and previous.get("capacity_available_at") == getattr(exc, "available_at", None))
                 transport_receipt = {}
-                if transport:
+                if backoff:
                     if not repeated_wait:
                         agent.transport_faults += 1
                     delay = (max(0.1, exc.retry_at - time.time()) if isinstance(exc, RoutesWaiting)
@@ -3234,18 +3218,20 @@ class Harness:
                     agent.transport_retry_at = time.monotonic() + delay
                     transport_receipt = {"transport_faults": agent.transport_faults,
                                          "transport_retry_epoch": time.time() + delay}
+                    if isinstance(exc, ConcurrencyLimit):
+                        transport_receipt["provider_concurrency_limit"] = exc.limit
                 else:
                     agent.transport_faults = 0
                     agent.transport_retry_at = 0.0
                     agent.faults += 1
-                retryable = transport or (exc.retryable and agent.faults <= 4 and not exc.overflow)
+                retryable = backoff or (exc.retryable and agent.faults <= 4 and not exc.overflow)
                 if forced and not retryable:
                     agent.paused = True
                     agent.short_retry = False
                     if forced == "stop":
                         self.work.states[agent.path].stop["phase"] = "blocked"
                         self.work.save((agent.path,))
-                elif fresh_assignment and not forced and not transport:
+                elif fresh_assignment and not forced and not backoff:
                     agent.resume()
                 elif not forced and (exc.output_limited or exc.empty_reply) and agent.faults == 1:
                     agent.short_retry = True
@@ -3292,7 +3278,7 @@ class Harness:
                     agent.forced = forced
                     if exc.protocol_error or (forced and (exc.output_limited or exc.empty_reply)):
                         agent.short_retry = True
-                    delay = 0 if transport else self.retry_delay
+                    delay = 0 if backoff else self.retry_delay
                     if exc.protocol_error and agent.faults == 1:
                         delay = 0
                     due = time.monotonic() + delay

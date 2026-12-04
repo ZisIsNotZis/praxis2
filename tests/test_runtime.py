@@ -606,7 +606,7 @@ class RuntimeTest(unittest.TestCase):
             self.assertEqual(len(model.messages), 2)
             self.assertEqual(str(model.messages[0]).count("Keep the original assignment."), 1)
 
-    def test_provider_concurrency_limit_throttles_shared_queue_without_pausing(self):
+    def test_provider_concurrency_rejection_retries_without_blocking_another_agent(self):
         root_started, child_started, release = threading.Event(), threading.Event(), threading.Event()
 
         def wait_in_root():
@@ -619,7 +619,7 @@ class RuntimeTest(unittest.TestCase):
             return {"role": "assistant", "content": "Child work ready."}
 
         limit_errors = [ConcurrencyLimit("HTTP 429: concurrency limit of 1", 1) for _ in range(6)]
-        with patch.dict(os.environ, {"PRAXIS2_MAX_CONCURRENT_TURNS": "3", "PRAXIS2_MODEL_RETRY_DELAY_S": ".02"}):
+        with patch.dict(os.environ, {"PRAXIS2_MODEL_RETRY_DELAY_S": ".02"}):
             engine = self.harness(*limit_errors, wait_in_root, accept_extra_turn,
                                   *[{"role": "assistant", "content": "Verified and complete."}] * 6)
         self.addCleanup(release.set)
@@ -629,22 +629,9 @@ class RuntimeTest(unittest.TestCase):
         self.assertTrue(root_started.wait(5))
         self.assertEqual(root.faults, 0)
         self.assertFalse(root.paused)
-        self.assertEqual(engine.provider_turn_limit, 1)
         self.assertEqual(sum(r.get("provider_concurrency_limit") == 1 for r in root.rows), 6)
         engine.dispatch_tasks(root, [{"path": "child", "task": "Check the fixture."}], compact="Goal and fixture.")
-        self.assertFalse(child_started.wait(.15))
-        self.assertTrue(engine.work.active("/child"))
-        self.assertFalse(engine.agents["/child"].active)
-        with engine.changed:
-            engine.concurrency_resume_at = time.monotonic() + 3
-            engine.concurrency_probe_at = time.monotonic()
-            engine.changed.notify_all()
-        self.assertFalse(child_started.wait(.15))
-        with engine.changed:
-            engine.concurrency_resume_at = 0
-            engine.changed.notify_all()
         self.assertTrue(child_started.wait(4))
-        self.assertEqual(engine.provider_turn_limit, 2)
         release.set()
         self.assertTrue(engine.wait_for_idle(5)["idle"])
         self.assertFalse(any(agent.paused for agent in engine.agents.values()))
@@ -6777,27 +6764,28 @@ sys.exit(7)
                 self.assertIsNone(engine.schedule_unsourced_work())
                 engine.hold = True
 
-    def test_scheduler_assigns_available_slots_in_due_order_without_disk_checks(self):
+    def test_scheduler_starts_all_due_agents_without_disk_checks(self):
         engine = MagicMock()
         engine.scheduled_wakes.side_effect = lambda: Harness.scheduled_wakes(engine)
         engine.work.states = {}
         engine.work.retired.return_value = False
         engine.work.assignment_directory_unavailable.return_value = False
-        first = MagicMock(path="/first", wake_at=1, active=False, paused=False)
-        ready = MagicMock(path="/second", wake_at=2, active=False, paused=False)
-        queued = MagicMock(path="/third", wake_at=3, active=False, paused=False)
+        ready = [MagicMock(path=f"/agent-{i}", wake_at=i, active=False, paused=False) for i in range(40)]
         future = MagicMock(path="/future", wake_at=20, active=False, paused=False)
         later = MagicMock(path="/later", wake_at=30, active=False, paused=False)
-        engine.agents = {agent.path: agent for agent in (queued, ready, first, future, later)}
+        engine.agents = {agent.path: agent for agent in (*reversed(ready), future, later)}
 
-        self.assertEqual(Harness.schedule_ready_turns(engine, now=10, free=1), (1, 20))
-        engine.workers.submit.assert_called_once_with(engine.execute_scheduled_turn, first)
-        for agent in engine.agents.values():
-            agent.directory.is_dir.assert_not_called()
+        future.wake_at, later.wake_at = 50, 60
+        with patch("praxis2.runtime.threading.Thread") as worker:
+            self.assertEqual(Harness.schedule_ready_turns(engine, now=40), (40, 50))
+            self.assertEqual([invocation.kwargs["args"][0] for invocation in worker.call_args_list], ready)
+            self.assertEqual(worker.return_value.start.call_count, len(ready))
+            for agent in engine.agents.values():
+                agent.directory.is_dir.assert_not_called()
 
-        engine.agents = {agent.path: agent for agent in (future, later)}
-        self.assertEqual(Harness.schedule_ready_turns(engine, now=10, free=1), (0, 20))
-        engine.workers.submit.assert_called_once()
+            engine.agents = {agent.path: agent for agent in (future, later)}
+            self.assertEqual(Harness.schedule_ready_turns(engine, now=40), (0, 50))
+            self.assertEqual(worker.call_count, len(ready))
 
     def test_one_slow_directory_check_does_not_block_another_agent_turn(self):
         checking, release, answered = (threading.Event() for _ in range(3))
