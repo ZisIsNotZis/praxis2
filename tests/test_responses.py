@@ -158,6 +158,19 @@ class ResponsesTests(unittest.TestCase):
             self.assertEqual(usage["route_attempts"][0]["code"], "server_is_overloaded")
             self.assertEqual(router.select("/another-project").route.label, "Fallback")
 
+    def test_content_rejection_stops_only_the_rejected_request(self):
+        event = {"type": "error", "code": "cyber_policy", "message": "Request blocked by the provider."}
+        fallback = SimpleNamespace(complete=lambda *args, **kwargs: ({"content": "Fallback."}, {}), window=128_000)
+        with TemporaryDirectory() as directory, patch("praxis2.responses.urlopen", return_value=stream(event)):
+            router = Router(Path(directory) / "routes.json", [Route("ChatGPT", self.model),
+                            Route("Fallback", fallback)])
+            routed = RoutedModel(router)
+            with self.assertRaisesRegex(ModelError, "cyber_policy") as failure:
+                routed.complete([], [], project="/project")
+            self.assertFalse(failure.exception.retryable)
+            self.assertEqual([a["entry"] for a in failure.exception.usage["route_attempts"]], ["ChatGPT"])
+            self.assertEqual(router.select("/another-project", preview=True).route.label, "ChatGPT")
+
     def test_unexplained_terminal_failure_is_transient(self):
         cases = [{"type": "error"}, {"type": "response.failed", "response": {"status": "failed"}}]
         for event in cases:

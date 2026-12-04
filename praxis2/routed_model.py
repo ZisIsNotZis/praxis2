@@ -255,6 +255,11 @@ class RoutedModel:
                     attempts.append(failed)
                     if exc.usage and getattr(route.model, "official", False):
                         self._record_usage(route, exc.usage, begin_wall)
+                    if exc.code == "cyber_policy":
+                        # This is a decision about the request, so preserve it without routing again.
+                        exc.retryable = False
+                        exc.usage = {**(exc.usage or {}), "route_attempts": attempts}
+                        raise
                     state = failure_state(exc)
                     key = None
                     if callable(getattr(route.model, "key", None)):
