@@ -1,8 +1,7 @@
 """Project-level model routing at the request boundary.
 
-Every provider failure becomes a five-minute account cooldown. When no entry
-is ready the caller waits, and the next round re-reads every gate, so a turn
-resumes by itself once any entry can serve it again.
+Provider failures cool the account before the next attempt. When no entry is
+ready, the caller waits and checks every gate again at the next deadline.
 """
 
 import logging
@@ -11,12 +10,14 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from decimal import Decimal, InvalidOperation
+from math import isfinite
 from pathlib import Path
 
 from .billing import token_cost
 from .chatgpt_auth import ChatGPTAuth
 from .model import (
     RESPONSES_REPLAY,
+    RETRYABLE_HTTP_STATUSES,
     CredentialsUnavailable,
     InsufficientBalance,
     ModelError,
@@ -258,7 +259,13 @@ class RoutedModel:
                         with suppress(CredentialsUnavailable):
                             key = route.model.key()
                     detail = error_diagnostics(key, exc.status and f"HTTP {exc.status}", exc.code, exc)
-                    self.router.cooldown(route.label, time.time() + RETRY_COOLDOWN_S,
+                    backoff = (state == "cooling" and not exc.account_limited
+                               and (exc.retryable or exc.status in RETRYABLE_HTTP_STATUSES))
+                    retry_after = exc.retry_after
+                    retry_at = None
+                    if isinstance(retry_after, (int, float)) and isfinite(retry_after) and retry_after > 0:
+                        retry_at = time.time() + (retry_after if backoff else max(retry_after, RETRY_COOLDOWN_S))
+                    self.router.cooldown(route.label, retry_at, backoff=backoff,
                                          reason=exc.code or type(exc).__name__, state=state, detail=detail)
                     last_detail, last_entry = detail, route.label
                     continue

@@ -123,8 +123,16 @@ class RouterTest(TestCase):
     def test_cooldown_never_shortens_a_longer_known_reset(self):
         router = self.router(route("only"))
         router.cooldown("only", self.now + 3600, state="quota_exhausted")
-        router.cooldown("only", state="cooling")
+        router.cooldown("only", backoff=True, state="cooling")
         self.assertEqual(router.select("work").retry_at, self.now + 3600)
+
+    def test_in_flight_failures_do_not_advance_the_shared_backoff(self):
+        router = self.router(route("first", account="shared"), route("second", account="shared"))
+        deadline = router.cooldown("first", backoff=True)
+        self.now += 5
+        self.assertEqual(router.cooldown("second", backoff=True), deadline)
+        self.now = deadline
+        self.assertEqual(router.cooldown("second", backoff=True), deadline + 30)
 
     def test_a_finished_cooldown_is_cleared_by_the_next_success(self):
         router = self.router(route("only"))

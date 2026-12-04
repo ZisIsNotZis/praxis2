@@ -16,7 +16,7 @@ from praxis2.model import (
     RoutesWaiting,
 )
 from praxis2.routed_model import REASONING_ROUTE, RoutedModel, failure_state
-from praxis2.routing import RETRY_COOLDOWN_S, Route, Router
+from praxis2.routing import RETRY_BACKOFF_START_S, RETRY_COOLDOWN_S, Route, Router
 
 
 class FakeModel:
@@ -74,6 +74,38 @@ class RoutedModelTest(TestCase):
         self.assertEqual([call[0] for call in second.calls], [])
         self.assertEqual(self.status(model)["routes"][0]["usage_today"]["calls"], 1)
 
+    def test_transient_account_failure_backs_off_across_reopen_and_resets_after_success(self):
+        now = time.time()
+        upstream = FakeModel(error=ModelTransportError("connection closed"))
+        entry = route("only", upstream)
+        with patch("praxis2.routed_model.time.time", side_effect=lambda: now):
+            for delay in (15, 30, 60, 120, 240, 300, 300):
+                model = self.model(entry, clock=lambda: now)
+                with self.assertRaises(RoutesWaiting) as blocked:
+                    model.complete([], [], project="/project")
+                self.assertEqual(blocked.exception.retry_at, now + delay)
+                count = len(upstream.calls)
+                with self.assertRaises(RoutesWaiting):
+                    model.complete([], [], project="/another")
+                self.assertEqual(len(upstream.calls), count)
+                now += delay
+            upstream.error = None
+            model.complete([], [], project="/project")
+            upstream.error = ModelTransportError("connection closed again")
+            with self.assertRaises(RoutesWaiting) as blocked:
+                model.complete([], [], project="/project")
+            self.assertEqual(blocked.exception.retry_at, now + 15)
+            now += 15
+            upstream.error = ModelError("busy", status=503, retry_after=90)
+            with self.assertRaises(RoutesWaiting) as blocked:
+                model.complete([], [], project="/project")
+            self.assertEqual(blocked.exception.retry_at, now + 90)
+            now += 90
+            upstream.error = ModelError("busy", status=503)
+            with self.assertRaises(RoutesWaiting) as blocked:
+                model.complete([], [], project="/project")
+            self.assertEqual(blocked.exception.retry_at, now + 60)
+
     def test_a_failure_cools_the_entry_for_one_interval_then_falls_through(self):
         first = FakeModel(error=ModelError("upstream 500", status=500, code="server_error"))
         second = FakeModel()
@@ -87,7 +119,7 @@ class RoutedModelTest(TestCase):
         first_status = self.status(model)["routes"][0]
         self.assertEqual(first_status["state"], "cooling")
         self.assertIn("upstream 500", first_status["detail"])
-        self.assertGreaterEqual(first_status["cooldown_until"], before + RETRY_COOLDOWN_S)
+        self.assertGreaterEqual(first_status["cooldown_until"], before + RETRY_BACKOFF_START_S)
 
     def test_auth_and_balance_failures_only_change_the_label(self):
         cases = [
@@ -135,7 +167,7 @@ class RoutedModelTest(TestCase):
         self.assertEqual(error.entry, "second")
         self.assertIn("second broke", error.detail)
         self.assertEqual(error.state, "cooling")
-        self.assertGreaterEqual(error.retry_at, before + RETRY_COOLDOWN_S)
+        self.assertGreaterEqual(error.retry_at, before + RETRY_BACKOFF_START_S)
         self.assertEqual([attempt["entry"] for attempt in error.usage["route_attempts"]], ["first", "second"])
 
     def test_an_entry_that_waits_for_off_peak_is_tried_again_next_round(self):

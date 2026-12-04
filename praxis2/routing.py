@@ -19,6 +19,7 @@ from uuid import uuid4
 from .deepseek_tariff import BEIJING, next_off_peak
 
 RETRY_COOLDOWN_S = 300
+RETRY_BACKOFF_START_S = 15
 RECHECK_S = 300
 KNOWN_RECHECK_S = 900
 BALANCE_RECHECK_S = 300
@@ -83,7 +84,7 @@ class Router:
     """
 
     def __init__(self, path, routes, *, clock=time.time, quota_max_age=BALANCE_RECHECK_S,
-                 backoff_start=RETRY_COOLDOWN_S, backoff_cap=RETRY_COOLDOWN_S):
+                 backoff_start=RETRY_BACKOFF_START_S, backoff_cap=RETRY_COOLDOWN_S):
         self.path = Path(path)
         self._lock = threading.Lock()
         self.routes = {}
@@ -424,17 +425,28 @@ class Router:
                 usage.pop(stale, None)
             self._write(state)
 
-    def cooldown(self, label, retry_at=None, *, reason=None, state=None, detail=None):
-        """Hold the shared account for one retry interval, or until a known reset."""
+    def cooldown(self, label, retry_at=None, *, backoff=False, reason=None, state=None, detail=None):
+        """Cool a shared account, extending backoff after each failed recovery."""
         if retry_at is not None and not isfinite(retry_at):
             raise ValueError("Retry deadline must be finite.")
         account_key = self.routes[label].account_key
         with self._locked_state() as store:
             account = store["accounts"].setdefault(account_key, {})
             now = self._clock()
-            delay = min(self._backoff_cap, max(self._backoff_start, self._backoff_start))
-            next_retry = retry_at if retry_at is not None and retry_at > now else now + delay
-            if next_retry >= account.get("retry_at", now):
+            current = account.get("retry_at", now)
+            if backoff:
+                if current <= now:
+                    delay = min(self._backoff_cap, max(self._backoff_start, account.get("backoff_delay", 0) * 2))
+                    account["backoff_delay"] = delay
+                    next_retry = now + delay
+                else:
+                    # Requests already in flight share this failure interval.
+                    next_retry = current
+                if retry_at is not None:
+                    next_retry = max(next_retry, retry_at)
+            else:
+                next_retry = retry_at if retry_at is not None and retry_at > now else now + RETRY_COOLDOWN_S
+            if next_retry > current:
                 account["retry_at"] = next_retry
                 account["cooldown_reason"] = reason
                 account["last_state"] = state if state in STATE_LABELS else "cooling"
@@ -449,7 +461,7 @@ class Router:
             account = state["accounts"].get(account_key)
             now = self._clock()
             if account and 0 < account.get("retry_at", 0) <= now:
-                for key in ("retry_at", "cooldown_reason", "last_state", "last_detail"):
+                for key in ("retry_at", "cooldown_reason", "last_state", "last_detail", "backoff_delay"):
                     account.pop(key, None)
                 self._write(state)
 
