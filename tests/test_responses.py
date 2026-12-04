@@ -18,6 +18,7 @@ from praxis2.model import (
     InsufficientBalance,
     ModelError,
     ModelTransportError,
+    RoutesWaiting,
 )
 from praxis2.responses import InvalidReplay, ResponsesModel
 from praxis2.routed_model import RoutedModel
@@ -290,3 +291,20 @@ class ResponsesTests(unittest.TestCase):
             self.model.key()
         self.token = "replacement-token"
         self.assertEqual(self.model.key(), self.token)
+
+    def test_admission_overload_waits_without_rejecting_the_token(self):
+        now = time.time()
+        error = HTTPError("https://api.openai.com/v1/responses", 401, "Unauthorized", Message(),
+                          BytesIO(json.dumps({
+                              "detail": 'authentication failed (status=503): {"error":"Too many concurrent requests"}',
+                          }).encode()))
+        with TemporaryDirectory() as directory, patch("praxis2.responses.urlopen", side_effect=error):
+            router = Router(Path(directory) / "routes.json", [Route("ChatGPT", self.model)], clock=lambda: now)
+            routed = RoutedModel(router)
+            with self.assertRaises(RoutesWaiting) as failure:
+                routed.complete([], [])
+            entry = routed.status()["routes"][0]
+            self.assertEqual(entry["state"], "cooling")
+            self.assertEqual(entry["retry_at"], now + 15)
+            self.assertEqual(failure.exception.usage["route_attempts"][0]["status"], 401)
+            self.assertEqual(self.model.key(), self.token)

@@ -205,6 +205,9 @@ class ResponsesModel:
         message = f"{prefix}: {diagnostics}" if diagnostics else prefix
         if status is None and not (code or detail):
             return ModelTransportError(message, transport_reason="unexplained_terminal_failure", **fields)
+        if (status == 401 and code is None and isinstance(detail, str)
+                and detail.startswith("authentication failed (status=503):")):
+            return ModelTransportError(message, transport_reason="admission_unavailable", **fields)
         if status == 401 or code == "subscription_sharing_invalid_user":
             self._rejected_credential = sha256(key.encode()).digest()
             return CredentialsUnavailable(f"{REJECTED} {message}", **fields)

@@ -36,6 +36,8 @@ AUTH_STATUSES = frozenset({401, 403})
 
 def failure_state(exc):
     """Map one provider failure to the status word shown next to the entry."""
+    if isinstance(exc, ModelTransportError):
+        return "cooling"
     if isinstance(exc, CredentialsUnavailable) or exc.status in AUTH_STATUSES:
         return "auth_failed"
     if isinstance(exc, InsufficientBalance):
