@@ -7,6 +7,7 @@ the daily spending ledger.
 
 import json
 import re
+from ipaddress import IPv4Address, IPv4Network
 from typing import Any, cast
 from urllib.parse import urlsplit
 from uuid import uuid4
@@ -35,10 +36,11 @@ MAX_ENTRIES = 32
 ID_PATTERN = re.compile(r"[a-z0-9]{4,32}")
 KIND_TYPES = {"deepseek": "deepseek", "volcengine": "volcengine", "custom": "custom", "chatgpt": "chatgpt"}
 LOOPBACK = {"localhost", "127.0.0.1", "::1"}
+LAN_NETWORKS = tuple(map(IPv4Network, ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")))
 DEFAULT_LABELS = {"chatgpt": "ChatGPT", "volcengine": "Volcengine", "deepseek": "DeepSeek", "custom": "Custom"}
 ENTRY_FIELDS = ("id", "type", "label", "enabled", "base_url", "model", "protocol", "effort", "token",
                 "pi_entry", "off_peak_only", "reserve_percent", "reserve_cny", "daily_cny",
-                "daily_calls", "daily_tokens")
+                "daily_calls", "daily_tokens", "balance_group", "llama_cpp_tokenizer")
 
 
 def settings_path():
@@ -192,10 +194,15 @@ def _amount(body, field, kind=float):
 def _url(value, allow_plain):
     address = urlsplit(value)
     loopback = address.hostname in LOOPBACK
+    try:
+        ip = IPv4Address(address.hostname or "")
+        lan = any(ip in network for network in LAN_NETWORKS)
+    except ValueError:
+        lan = False
     if (not address.hostname or address.username is not None or address.password is not None
             or address.query or address.fragment
-            or (address.scheme != "https" and not (allow_plain and loopback and address.scheme == "http"))):
-        raise ToolError("Use an HTTPS base URL or a local HTTP endpoint.")
+            or (address.scheme != "https" and not (allow_plain and (loopback or lan) and address.scheme == "http"))):
+        raise ToolError("Use HTTPS or HTTP on a loopback or private IPv4 address.")
     _ = address.port
     return value.rstrip("/"), loopback
 
@@ -266,6 +273,11 @@ def validate_entry(body, prior=None):
         entry["base_url"], loopback = _url(entry["base_url"], True)
         if not entry["model"] or entry["protocol"] not in {"chat", "responses"}:
             raise ToolError("A model and supported protocol are required.")
+        entry["balance_group"] = _text(body, "balance_group")
+        tokenizer = body.get("llama_cpp_tokenizer", False)
+        if type(tokenizer) is not bool or (tokenizer and (entry["protocol"] != "chat" or not entry["base_url"].endswith("/v1"))):
+            raise ToolError("The llama.cpp tokenizer requires a chat endpoint ending in /v1.")
+        entry["llama_cpp_tokenizer"] = tokenizer
         if not entry["token"] and not loopback:
             raise ToolError("An API key is required for this connection.")
     return entry

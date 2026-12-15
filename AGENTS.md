@@ -19,6 +19,6 @@ Use workspace tools and managed processes. Keep artifacts in their owning reposi
 ## Where to look
 
 - [Collaboration](docs/COLLABORATION.zh.md) for planning, delegation, blind review, handoffs and compact.
-- [Harness design](docs/DESIGN.zh.md) for directory identity, the four states and cost-aware scheduling.
-- [Operations](docs/OPERATIONS.zh.md) for pause, resume, diagnostics and Vibe acceptance or closeout.
+- [Harness design](docs/DESIGN.zh.md) for ownership, lifecycle, action submission and event semantics.
+- [Operations](docs/OPERATIONS.zh.md) for manual operation and diagnostics. The Vibe study has ended. Do not resume its services, monitor its projects or use it as a test workspace.
 - [Documentation index](docs/INDEX.zh.md) for providers, replay and historical evidence.

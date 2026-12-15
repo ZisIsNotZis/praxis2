@@ -2,6 +2,7 @@
 
 import errno
 import json
+import time
 from array import array
 from bisect import bisect_left
 from collections import deque
@@ -127,7 +128,18 @@ class Trajectory:
             cache_from = stream.seek(0, SEEK_END) - self.HOT_BYTES
             stream.seek(0)
             offset = 0
-            while chunk := stream.readline():
+            while True:
+                for attempt in range(4):
+                    try:
+                        chunk = stream.readline()
+                        break
+                    except OSError as error:
+                        if error.errno != errno.ENOMEM or attempt == 3:
+                            raise
+                        time.sleep(0.25 * (attempt + 1))
+                        stream.seek(offset)
+                if not chunk:
+                    break
                 start = offset
                 offset += len(chunk)
                 try:

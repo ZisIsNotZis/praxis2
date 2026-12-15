@@ -1,1 +1,1 @@
-Give the verdict, the evidence link, what you verified, what remains unchecked, and the strongest objection. Add consequential limits or lessons.
+Describe the usable result in the user's language, what you verified at the normal entry point and any important gap. Include a link or command when helpful. Keep internal identifiers, coordination and private notes out of the answer.

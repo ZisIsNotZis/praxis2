@@ -18,6 +18,38 @@ let requestedRows = -1;
 let displayedRows = [];
 let firstIndex = 0;
 let viewingFeedback = false;
+let activityView = false;
+const traceToggle = byId("trace-toggle");
+
+function trajectoryPath() {
+  return "trajectory?path=" + encodeURIComponent(selected) + (activityView ? "" : "&view=conversation");
+}
+
+function displayState(agent) {
+  const reason = agent.status_reason;
+  if (reason === "scheduled" && agent.wake_in_s > 0) return "Scheduled";
+  return ({timer: "Reminder set", dependency: "Waiting", external_wait: "Waiting for input",
+    goal_required: "Scope unresolved", scope: "Not scheduled", retry: "Retry pending",
+    executing: "Working", delivered: "Delivered", context_blocked: "Context full",
+    review: "Needs review", missing_records: "Records unavailable"})[reason] ||
+    ({run: "Working", wait: "Waiting", pause: "Paused", done: "Delivered"})[agent.status] || agent.status;
+}
+
+function showActivity(enabled) {
+  activityView = enabled;
+  traceToggle.setAttribute("aria-pressed", String(enabled));
+  traceToggle.textContent = enabled ? "Show conversation" : "Show activity";
+  viewingFeedback = false;
+  displayedRows = [];
+  requestedRows = -1;
+  firstIndex = 0;
+  logs.replaceChildren();
+}
+
+traceToggle.addEventListener("click", () => {
+  showActivity(!activityView);
+  loadRows(true).catch(showError);
+});
 let refreshing = false;
 let loadingEarlier = false;
 let loadingRows = 0;
@@ -257,9 +289,10 @@ function renderCards() {
     path.addEventListener("focus", showPreview, {once: true});
     path.addEventListener("click", () => choose(agent.path));
     name.append(path);
-    const status = element("span", "status " + agent.status, agent.status);
+    const status = element("span", "status " + agent.status, displayState(agent));
     const statusDetails = [];
-    if (agent.status_reason) statusDetails.push(agent.status_reason.replaceAll("_", " "));
+    if (agent.status_reason) statusDetails.push({external_wait: "Waiting for an outside change"}[agent.status_reason] || agent.status_reason.replaceAll("_", " "));
+    if (agent.last_goal_commit) statusDetails.push("Goal completion commit " + agent.last_goal_commit);
     const dependencies = agent.waiting_for || [];
     if (dependencies.length) {
       statusDetails.push("Waiting for " + dependencies.map(item => item.path || item.name || item.pid).join(", "));
@@ -314,10 +347,13 @@ function currentAgent() {
 }
 
 function renderConversationName() {
-  const directory = currentAgent()?.directory || "";
+  const agent = currentAgent();
+  const directory = agent?.directory || "Workspace";
+  const details = agent?.blocked_on || (agent?.waiting_for || []).map(d => d.path || d.name || d.pid).join(", ");
+  byId("outcome-state").textContent = agent ? [displayState(agent), details].filter(Boolean).join(" · ") : "";
   byId("conversation-name").textContent = directory;
   byId("conversation-name").title = directory;
-  input.setAttribute("aria-label", directory ? "Message · " + directory : "Message");
+  input.setAttribute("aria-label", "Goal or update · " + directory);
 }
 
 function atBottom() {
@@ -336,7 +372,7 @@ function redraw() {
 
 async function loadRows(force = false, focus = null) {
   const agent = currentAgent();
-  if (!agent || (!force && (loadingRows || loadingEarlier || agent.rows === requestedRows))) return;
+  if (!agent || (!force && (loadingRows || loadingEarlier || (activityView ? agent.rows : agent.conversation_rows) === requestedRows))) return;
   if (!force && displayedRows.length && (viewingFeedback || !atBottom())) {
     latest.hidden = false;
     return;
@@ -349,7 +385,7 @@ async function loadRows(force = false, focus = null) {
     : `&before=${focus + 10}`;
   let page;
   try {
-    page = await api("trajectory?path=" + encodeURIComponent(selected) + "&limit=100" + tail);
+    page = await api(trajectoryPath() + "&limit=100" + tail);
   } finally {
     if (loadingRows === token) loadingRows = 0;
   }
@@ -388,12 +424,12 @@ async function loadRows(force = false, focus = null) {
 async function loadEarlier() {
   if (loadingRows || loadingEarlier || firstIndex <= 0) return;
   const token = loadId;
-  const path = encodeURIComponent(selected);
+  const path = trajectoryPath();
   loadingEarlier = true;
   try {
     let height;
     do {
-      const page = await api("trajectory?limit=100&before=" + firstIndex + "&path=" + path);
+      const page = await api(path + "&limit=100&before=" + firstIndex);
       if (token !== loadId) return;
       height = logs.scrollHeight;
       const position = logs.scrollTop;
@@ -427,6 +463,7 @@ function choose(path, focus = null) {
   if (path === selected && focus == null) return;
   drafts.set(selected, input.value);
   selected = path;
+  showActivity(focus != null);
   refreshBalance();
   renderConversationName();
   byId("system-prompt").textContent = "";
@@ -608,6 +645,7 @@ function usageLink(url, label) {
 }
 const ROUTE_STATES = {
   ready: "ready", active: "in use", waiting_off_peak: "off-peak only", cooling: "cooling down",
+  probing: "checking recovery",
   quota_exhausted: "quota used up", quota_low: "quota reserved", balance_low: "balance below reserve",
   auth_failed: "sign-in or key rejected", model_missing: "model unavailable",
   daily_cap: "daily limit reached", unconfigured: "setup needed", disabled: "off",
@@ -626,7 +664,7 @@ function routeLine(route, percent) {
   const when = route.available_at ?? route.retry_at ?? route.cooldown_until;
   if (!route.eligible && when != null) parts.push("retry " + routeTime(when));
   if (!route.eligible && route.off_peak_at != null) parts.push("off-peak " + routeTime(route.off_peak_at));
-  if (route.detail) parts.push(String(route.detail).slice(0, 60));
+  if (route.detail && route.state !== "probing") parts.push(String(route.detail).slice(0, 60));
   return parts.join(" · ");
 }
 function routeTitle(route, percent) {
@@ -642,7 +680,7 @@ function routeTitle(route, percent) {
   if (route.daily_cny > 0) lines.push("Daily spend cap ¥" + percent.format(route.daily_cny));
   if (route.daily_calls > 0) lines.push("Daily request cap " + route.daily_calls);
   if (route.daily_tokens > 0) lines.push("Daily output token cap " + route.daily_tokens);
-  if (route.detail) lines.push(route.detail);
+  if (route.detail) lines.push((route.state === "probing" ? "Previous error: " : "") + route.detail);
   return lines.join("\n");
 }
 async function refreshBalance() {
@@ -741,24 +779,60 @@ function renderReview(review) {
 }
 feedbackPanel.addEventListener("toggle", async () => {
   if (!feedbackPanel.open) return;
+  loadFeedback(false);
+});
+let feedbackOffset = 0;
+let feedbackTotal = 0;
+let feedbackLoading = false;
+async function loadFeedback(earlier) {
+  if (feedbackLoading) return;
+  feedbackLoading = true;
   const list = byId("feedback-list");
+  const nextOffset = earlier ? feedbackOffset : 0;
+  const query = new URLSearchParams({offset: nextOffset, limit: 100});
   try {
-    const feedback = await api("feedback");
-    list.replaceChildren(...feedback.map(item => {
-      const button = element("button", "", item.path + " · " + item.name + " · " + [...item.content].length + " characters");
+    const data = await api("feedback?" + query);
+    const page = Array.isArray(data) ? data : data.feedback;
+    feedbackTotal = Array.isArray(data) ? data.length : data.total;
+    feedbackOffset = (Array.isArray(data) ? 0 : data.offset) + page.length;
+    if (!earlier) list.replaceChildren();
+    list.querySelector(".feedback-earlier")?.remove();
+    const summary = element("div", "feedback-count", feedbackTotal + " feedback notes · showing " +
+      (feedbackOffset ? 1 : 0) + "–" + feedbackOffset);
+    const oldSummary = list.querySelector(".feedback-count");
+    if (oldSummary) oldSummary.replaceWith(summary);
+    else list.prepend(summary);
+    for (const item of page) {
+      const categories = ["tool", "harness", "skill", "prompt"].filter((key) => item[key]);
+      const category = item.category || categories.join(", ") || "general";
+      const button = element("button", "feedback-item", item.path + " · " + item.name + " · " + category);
       button.title = displayTimestamp(new Date(item.time)) + "\n" + item.content;
       button.type = "button";
       button.addEventListener("click", () => {
         feedbackPanel.open = false;
         choose(item.path, item.index);
       });
-      return button;
-    }));
-    if (!feedback.length) list.textContent = "No feedback yet";
+      list.append(button);
+      if (item.reason) list.append(element("p", "feedback-reason", "Reason: " + item.reason));
+    }
+    let more = list.querySelector(".feedback-earlier");
+    if (feedbackOffset < feedbackTotal) {
+      if (!more) {
+        more = element("button", "feedback-earlier", "Load earlier feedback");
+        more.type = "button";
+        more.addEventListener("click", () => loadFeedback(true));
+      }
+      list.append(more);
+    } else {
+      more?.remove();
+    }
+    if (!feedbackTotal) list.append(element("p", "", "No feedback yet"));
   } catch {
-    list.textContent = "Could not load feedback";
+    list.replaceChildren(element("p", "", "Could not load feedback"));
+  } finally {
+    feedbackLoading = false;
   }
-});
+}
 refreshBalance();
 setInterval(refreshBalance, 60_000);
 updateClock();

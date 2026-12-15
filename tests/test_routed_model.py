@@ -63,9 +63,24 @@ class RoutedModelTest(TestCase):
     def status(self, model):
         return model.status("/project")
 
+    def test_answer_failure_returns_to_harness_without_cooling_the_account(self):
+        for flag in ("output_limited", "empty_reply"):
+            with self.subTest(flag=flag):
+                error = ModelError("The endpoint replied without a usable answer.", **{flag: True})
+                first, fallback = FakeModel(error=error), FakeModel()
+                model = self.model(route("first", first), route("fallback", fallback, priority=1))
+                with self.assertRaises(ModelError) as stopped:
+                    model.complete([{"role": "user", "content": "Check the result."}], [], project="/project")
+                self.assertIs(stopped.exception, error)
+                self.assertEqual(error.usage["route"], "first")
+                self.assertEqual([attempt["entry"] for attempt in error.usage["route_attempts"]], ["first"])
+                self.assertTrue(self.status(model)["routes"][0]["eligible"])
+                self.assertEqual(fallback.calls, [])
+
     def test_the_first_route_serves_and_records_usage(self):
         first, second = FakeModel(), FakeModel()
         model = self.model(route("first", first), route("second", second))
+        self.assertEqual(model.window, 64_000)
         reply, usage = model.complete([{"role": "user", "content": "hi"}], [], project="/project")
         self.assertEqual(reply["content"], "ok")
         self.assertEqual(usage["route"], "first")
@@ -73,6 +88,34 @@ class RoutedModelTest(TestCase):
         self.assertEqual(usage["route_attempts"], [])
         self.assertEqual([call[0] for call in second.calls], [])
         self.assertEqual(self.status(model)["routes"][0]["usage_today"]["calls"], 1)
+
+    def test_shared_key_pool_isolates_transport_but_shares_daily_usage(self):
+        remote = FakeModel(error=ModelTransportError("counter unavailable"))
+        local = FakeModel()
+        remote.url, local.url = "http://remote/v1", "http://localhost/v1"
+        options = dict(account="shared", balance_group="pool", daily_calls=2)
+        routes = [route("remote", remote, **options), route("local", local, **options)]
+        model = self.model(*routes)
+        _, usage = model.complete([], [])
+        self.assertEqual(usage["route"], "local")
+        self.assertEqual(usage["route_attempts"][0]["entry"], "remote")
+        reopened = self.model(*routes)
+        self.assertEqual(reopened.router.select("other").route.label, "local")
+        reopened.complete([], [])
+        self.assertEqual(len(remote.calls), 1)
+        self.assertIsNone(reopened.router.select("other").route)
+        self.assertEqual([r["usage_today"]["calls"] for r in self.status(reopened)["routes"]], [2, 2])
+
+    def test_context_overflow_does_not_cool_the_route(self):
+        upstream = FakeModel(error=ModelError("request too large", status=400, overflow=True))
+        model = self.model(route("only", upstream))
+        with self.assertRaises(ModelError) as blocked:
+            model.complete([], [], project="/project")
+        self.assertTrue(blocked.exception.overflow)
+        self.assertEqual(model.window, upstream.window)
+        upstream.error = None
+        reply, _ = model.complete([], [], project="/other")
+        self.assertEqual(reply["content"], "ok")
 
     def test_transient_account_failure_backs_off_across_reopen_and_resets_after_success(self):
         now = time.time()

@@ -52,6 +52,17 @@ class SettingsEntriesTest(TestCase):
         path.write_text(json.dumps({"scopes": [PLAN_SCOPE], "email": email}), encoding="utf-8")
         path.chmod(0o600)
 
+    def test_lan_chat_route_can_share_a_group_and_use_its_own_tokenizer(self):
+        base = {"type": "custom", "model": "m", "token": KEY, "balance_group": "qwen",
+                "llama_cpp_tokenizer": True}
+        entry = validate_entry({**base, "base_url": "http://192.168.169.190:8080/v1"})
+        route = build_routes({"entries": [entry]})[0]
+        self.assertEqual(route.balance_group, "qwen")
+        self.assertTrue(route.model.use_llama_cpp_tokenizer)
+        self.assertIsNotNone(route.model.opener)
+        with self.assertRaises(ToolError):
+            validate_entry({**base, "base_url": "http://example.org/v1"})
+
     def test_missing_settings_derive_and_save_the_discovered_accounts(self):
         config = load_settings()
         self.assertEqual([(entry["type"], entry["id"], entry["model"], entry["effort"])

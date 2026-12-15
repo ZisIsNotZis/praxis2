@@ -29,7 +29,6 @@ packages = ["praxis2"]
 "docs/OPERATIONS.zh.md" = "praxis2/resources/docs/OPERATIONS.zh.md"
 "docs/INDEX.zh.md" = "praxis2/resources/docs/INDEX.zh.md"
 "docs/PROVIDERS.zh.md" = "praxis2/resources/docs/PROVIDERS.zh.md"
-"docs/PROVIDER-REPLAY-DESIGN.zh.md" = "praxis2/resources/docs/PROVIDER-REPLAY-DESIGN.zh.md"
 
 [tool.hatch.build.targets.sdist]
 include = ["/praxis2", "/AGENTS.md", "/HARNESS.md", "/docs", "/README.md", "/LICENSE", "/pyproject.toml"]

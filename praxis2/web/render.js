@@ -196,9 +196,9 @@ function renderTool(call, result, opened) {
 }
 
 const eventLabels = {
-  input: "User", memory: "Working memory", ring: "Wake", process: "Process output", tool_image: "Image", agent_paused: "Pause notice",
+  outcome: "Result", progress: "Update", input: "User", memory: "Working memory", ring: "Wake", process: "Process output", tool_image: "Image", agent_paused: "Pause notice",
   interrupted_tools: "Tool review", work_confirmation_invalid: "Completion confirmation canceled",
-  task_assignment: "Assignment", task_delivery: "Delivery", agent_message: "Message", memory_timer: "Reminder", work_control: "Control",
+  task_assignment: "Goal", task_delivery: "Result", agent_message: "Update", memory_timer: "Reminder", work_control: "Control",
   task_withdrawn: "Withdrawal", work_withdrawn: "Withdrawal",
 };
 const hiddenKinds = new Set(["initial_context", "context_binding", "agent_status", "process_status"]);
@@ -260,6 +260,26 @@ function renderEntry(entry, index, toolRows, opened) {
     const inline = element("span", "event-inline", entry.content);
     inline.title = entry.content;
     head.append(inline);
+  } else if (entry.kind === "task_delivery" && typeof entry.content === "string") {
+    let result = entry.content;
+    if (entry.source_relative) {
+      const prefix = `\n\n${entry.source_relative}'s `;
+      const markerStart = entry.content.indexOf(prefix);
+      const markerEnd = markerStart < 0 ? -1 : entry.content.indexOf("working memory:\n", markerStart);
+      if (markerEnd >= 0) result = entry.content.slice(markerEnd + "working memory:\n".length);
+    }
+    item.append(markdown(result));
+    const source = {
+      kind: entry.kind,
+      source: entry.source,
+      source_relative: entry.source_relative,
+      task_ids: entry.task_ids,
+      task_status: entry.task_status,
+      raw_content: entry.content,
+    };
+    item.append(fold("source:" + index, "Source record", "Raw receipt and identifiers", (body) => {
+      body.append(pre(JSON.stringify(source, null, 2), "json"));
+    }, opened));
   } else {
     const formatted = entry.role === "assistant" || entry.kind === "input";
     appendContent(item, entry.content, formatted ? "markdown" : "");

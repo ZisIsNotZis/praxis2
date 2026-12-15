@@ -143,6 +143,29 @@ def watch_project(port, *, path=None, cursor=None, follow_root=None, initial=Fal
 
 def observe_portfolio(port, root, state_file):
     """Stream portfolio milestones and save the cursor between observer restarts."""
+    state_file = state_file.resolve()
+    lock_path = state_file.with_name(state_file.name + ".lock")
+    try:
+        state_file.parent.mkdir(parents=True, exist_ok=True)
+        lock_fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+    except OSError as exc:
+        raise SystemExit(f"Could not open the saved watch lock: {exc}") from None
+    with os.fdopen(lock_fd, "r+b") as lock:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            raise SystemExit(f"Could not claim the saved watch at {state_file}: {exc}") from None
+        stream_portfolio(port, root, state_file)
+
+
+def stream_portfolio(port, root, state_file):
     root = root.resolve()
     try:
         snapshot = json.loads(state_file.read_bytes())
@@ -168,10 +191,10 @@ def observe_portfolio(port, root, state_file):
             name: {"scheduled": False} for name in sorted(previous.keys() - current.keys())}
         for name, state in current.items():
             before = previous.get(name)
-            delta: dict[str, Any] = {"scheduled": True} if before is None else {}
+            delta: dict[str, Any] = {"scheduled": True, "snapshot": True} if before is None else {}
             before = before or {}
             fields = ("resumed_at_row", "own_delivery_row", "route", "waiting_since_row", "available_at",
-                      "paused", "retired", "goal_task_id")
+                      "paused", "retired", "goal_task_id", "context_blocked", "capacity_checkpoint_row")
             if name == ".":
                 fields += ("agent_message_row",)
             delta.update({key: state.get(key) for key in fields if state.get(key) != before.get(key)})
@@ -214,7 +237,10 @@ def main():
     serve.add_argument("--reasoning-effort", help="Send this effort if the selected protocol supports it.")
     serve.add_argument("--pi-auth-entry", action="append", help="Select a Coding Plan account by its Pi auth.json entry name.")
     serve.add_argument("--root", type=Path, default=Path.cwd())
-    serve.add_argument("--noopen", action="store_true", help="Do not open the workbench in your browser.")
+    browser = serve.add_mutually_exclusive_group()
+    browser.add_argument("--open", action="store_true", help="Open the printed workbench URL in your browser.")
+    browser.add_argument("--noopen", action="store_false", dest="open", help="Print the URL only (default).")
+    serve.set_defaults(open=False)
     serve.add_argument("--project", action="append", default=[],
                        help="Schedule only this workspace project and its children. Repeat to select multiple projects.")
     serve.add_argument("--resume-project-scope", action="store_true",
@@ -349,6 +375,10 @@ def main():
             parser.error(str(exc))
         logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO,
                             format="%(asctime)s %(levelname)s %(name)s %(message)s")
+        logger = logging.getLogger(__name__)
+        if setting("REQUIRE_PROJECT_COMPLETION_MARKER", 0, int) and not args.resume_project_scope:
+            parser.error("The project completion marker check requires --resume-project-scope.")
+        logger.info("Checking workspace ownership and descendant instances: %s", args.root)
         blocked = running.conflicts(args.root.resolve())
         if blocked:
             root = args.root.resolve()
@@ -356,13 +386,16 @@ def main():
                              if running.relation(root, item) in {"same", "covered"}), None)
             if ancestor is not None:
                 print(f"Praxis2 is already running: http://127.0.0.1:{ancestor['port']}/", flush=True)
-                if not args.noopen:
+                if args.open:
                     webbrowser.open(f"http://127.0.0.1:{ancestor['port']}/")
                 return
             for item in blocked:
                 if running.relation(root, item) == "covers":
                     print(f"Taking over {item['root']} (pid {item['pid']}).", flush=True)
-                    running.stop(item)
+                    try:
+                        running.stop(item)
+                    except RuntimeError as exc:
+                        raise SystemExit(str(exc)) from None
             blocked = running.conflicts(root)
             if blocked:
                 other = blocked[0]
@@ -373,13 +406,14 @@ def main():
         with server:
             try:
                 try:
+                    logger.info("Replaying workspace state before serving requests: %s", args.root)
                     engine = Harness(args.root, model=model, entry_skill=args.entry_skill,
                                      entry_skill_root=args.entry_skill_root, hold=args.hold,
                                      paid_hour_cny=args.paid_hour_cny,
                                      paid_projects=args.paid_project,
                                      projects=args.project,
                                      resume_project_scope=args.resume_project_scope,
-                                     quota_status=quota_status, port=server.server_port)
+                                     quota_status=quota_status, port=server.server_port, _scope_checked=True)
                 except ToolError as exc:
                     raise SystemExit(str(exc)) from None
                 server.attach_engine(engine)
@@ -389,7 +423,7 @@ def main():
                     print(f"Entry skill source conflict for {entry['name']}: using {entry['path']!r}; "
                           f"shadowed (different bytes): {paths}", flush=True)
                 print(f"Praxis2: http://127.0.0.1:{server.server_port}/ · {engine.root}", flush=True)
-                if not args.noopen:
+                if args.open:
                     webbrowser.open(f"http://127.0.0.1:{server.server_port}/")
                 with suppress(KeyboardInterrupt):
                     server.serve_forever()

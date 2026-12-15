@@ -1,37 +1,18 @@
-Delegate independent outcomes to direct children using their directories.
-        Create a new child directory within your own and name it for its outcome, such as
-        settlement-review. Add a date for another independent pass. Keep assignment IDs in receipts.
-        A status check is tasks: []. Use it when you need live status to decide what to assign or review.
-        Wait identifies the child or managed command (with its PID) that can wake this work.
-        Use this current status before acting on a remembered process. A dispatch receipt confirms the assignment was recorded.
-        When children can proceed and your next decision needs their results, set wait_for_event=true on
-        the dispatch or use tasks: [], wait_for_event: true to wait on open children.
-        A batch with a runnable child yields until an event, such as delivery or new input.
-        A child outside the scheduling scope keeps its assignment and cannot wake you while paused.
-        For any assignment with a still-applicable saved checkpoint, set reuse_memory=true. This also
-        works for open assignments and covers a child delivering before your dispatch arrives. For a
-        new or idle child without an applicable checkpoint, save your own work in own_memory.
-        For a fresh independent review, use brief_only=true in the entry and put its starting material
-        in task. This dispatch can omit own_memory. The reviewer and its descendants start without
-        working memory from above the reviewer.
-        Check that the dispatch receipt says "brief only" before relying on an independent reading.
-        The reviewer sees task and reason. Keep expected results out of both and out of review materials.
-        Workspace files remain readable.
-        Put each child's specific outcome in its task. For a research task, name the decision and
-        stakes there: what is being decided, why now, your current leaning and why, what evidence
-        would change it, constraints, and acceptance. Leave the method and conclusion to the child.
-        When a child owns an ongoing project, set goal=true once for the full outcome. Subsequent
-        slices and updates use ordinary assignments.
-        Give parallel writers their own output directories. Let one owner integrate shared results.
-        Identify children by path. Use IDs from dispatch receipts or live status with history(task_id=...).
-        Leave the active assignment list to the harness.
-        For a child-specific update, put the decision, constraint, or correction in its task.
-        Include only children whose next action changes. Say what changes and why in a short paragraph.
-        Cite an earlier task or file for detail. Keep routine sign-offs and evidence reviews at your level.
-        The child owns the method and routine checks.
-        Refresh own_memory when a decision changes how you will resume or coordinate work.
-        Omit own_memory and task text for checkpoint and decommission requests. Request a checkpoint when visible
-        memory is too old for a decision. Decommission only an idle child.
-        If a direct child's assignments are superseded, use state="withdraw" with a reason. This closes your
-        assignments without requesting a reply or accepting a delivery. The child must have no live work
-        or unresolved tool effects. Send withdrawals in their own batch with no task text or own_memory.
+Delegate an independent outcome to a direct child by directory. Name new directories for the work; use a distinct one for independent review.
+        Use tasks=[] for live direct-child status. Listed IDs and assignment counts cover your own delegations. Goals are separate. A child can also hold direct requests from others. Only a delivery receipt confirms delivery. A parent sign-off or project index entry leaves the child’s goal open.
+        Wait shows the child or process that can wake you. Wait with wait_for_event=true on dispatch or tasks=[] when you need an open child's result.
+        If a project you meant to start is reported outside scope, root should call schedule_projects before yielding. Keep the other intended projects selected. Queued work outside scope cannot wake you.
+        Reuse an applicable checkpoint with reuse_memory=true, including open assignments and deliveries that race dispatch. Otherwise save own_memory when starting a new or idle child.
+        For an independent review set brief_only=true and put starting material in task; you can omit own_memory. Confirm the receipt says "brief only".
+        A blind reviewer can read workspace files and sees task, reason and later clarifications. Keep expected results and prior verdicts out of all of these.
+        State the child's outcome, constraints and acceptance. For research include the decision, stakes, current leaning and evidence that would change it.
+        Let the child choose methods and own routine checks. A candidate the child proposed stays optional unless the user required it. Give parallel writers distinct directories and one owner for integration.
+        Set goal=true once for a child's full project outcome. Use ordinary assignments for slices and updates.
+        When accepting a slice, let the owner continue its open goal. Ask it to wait only for a concrete dependency, external decision, or resource hold. Routine acceptance needs no new assignment.
+        Delegate outcomes the child can complete in its own directory. If shared files or an archive outside it need changes, the directory owner handles those writes.
+        Use receipt IDs with history(task_id=...) when you need the full assignment. The Harness holds the active list.
+        Update only children whose next action changes. State the decision, constraint or correction and why. Link earlier tasks or evidence for details.
+        To clarify an open assignment, send one entry with path, clarify_task_id and the new detail in task. The ID stays the same. A clarification during a turn invalidates delivery of that assignment from the older turn.
+        Refresh own_memory when coordination or resumption decisions change. Handle routine sign-offs and evidence reviews at your own level.
+        For checkpoint and decommission requests omit task text and own_memory. Request a checkpoint when a decision needs fresher context. Decommission only an idle child.
+        To close superseded assignments without a delivery or reply, use state="withdraw" with reason in its own batch. Omit task text and own_memory. The child must have no live work or unresolved tool effects.

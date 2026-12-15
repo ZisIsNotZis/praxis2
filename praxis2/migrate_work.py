@@ -102,26 +102,29 @@ def migrate(root, apply=False):
         report["states"] += 1
         if not apply:
             continue
-        store = WorkStore(target / ".praxis2", import_legacy=False)
+        internal = target / ".praxis2"
+        internal.mkdir(exist_ok=True)
+        store = WorkStore(internal, import_legacy=False)
         store.load()
         ids = [int(task["id"]) for task in state.get("tasks", [])
                if str(task.get("id", "")).isdigit()]
         store.save(max([sequence, *ids]),
                    {"/": mapped_state(state, target, root)}, set(), [])
-        store.close()
     for event in outbox:
         target = root if event["path"] == "/" else root / event["path"].lstrip("/")
         if not target.is_dir():
             orphans.append({"outbox": event})
             continue
         if apply:
-            store = WorkStore(target / ".praxis2", import_legacy=False)
-            store.load()
+            internal = target / ".praxis2"
+            internal.mkdir(exist_ok=True)
+            store = WorkStore(internal, import_legacy=False)
+            data = store.load()
             source = event.get("source") or event.get("issuer") or "/"
             if source not in {"harness", "user", "system"}:
                 source = relative(target, source, root)
-            store.save(sequence, {}, set(), [{**event, "path": ".", "source": source}])
-            store.close()
+            receipt = {**event, "path": ".", "source": source}
+            store.save(max(sequence, data["sequence"]), {}, set(), [*data["outbox"], receipt])
     report["orphans"] = orphan_states
     if orphans and apply:
         (root / ".praxis2" / "orphans.json").write_text(

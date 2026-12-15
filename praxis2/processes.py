@@ -24,6 +24,9 @@ from .builtin_tools import ToolError, process_text, write_atomic
 
 UTF8Decoder = getincrementaldecoder("utf-8")
 LOG = logging.getLogger(__name__)
+
+EMPTY_PROCESS_STATUS = ("No managed processes. There is no command to wait for. "
+                        "To start the next command, pass argv.")
 WAIT_NOTICE_S = 180
 BACKGROUND_NOTICE_S = 3600
 WSL_HOST = os.name == "posix" and "microsoft" in os.uname().release.casefold()
@@ -426,7 +429,8 @@ class Processes:
                             return "The process exited during this turn. Its exit result will follow."
                         raise ToolError("No matching managed process to wait for. Look for its exit event. "
                                         "If the result is your next step, set wait_for_event=true on the spawn itself.")
-                    return f'No managed process named "{name}".' if name is not None else "No managed processes."
+                    return (f'No managed process named "{name}".' if name is not None else
+                            EMPTY_PROCESS_STATUS)
                 waitable = [item for item in records if not item.get("background")]
                 if wait_for_event and not waitable:
                     raise ToolError("The selected processes are kept in the background. Use a separate finite check.")
@@ -435,8 +439,9 @@ class Processes:
                     raise ToolError("The process already sent its soft timeout reminder and has no hard deadline. "
                                     "Check its output, choose whether it should continue, or schedule a reminder "
                                     "before waiting again.")
-                if wait_for_event and record is not None:
-                    self.shorten_default_wait(record)
+                if wait_for_event:
+                    for item in waitable:
+                        self.shorten_default_wait(item)
                 status = "Managed processes:\n" + "\n".join(self.describe(agent, item) for item in records)
                 if record is not None and (capacity := process_exit.command_task_usage(record)) is not None:
                     current, maximum, rejected = capacity

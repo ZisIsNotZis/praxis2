@@ -169,11 +169,19 @@ class Handler(BaseHTTPRequestHandler):
                                 "login_entry": getattr(self.server, "login_entry", None)})
                 return
             if url.path == "/api/feedback":
+                offset = int(params.get("offset", "0"))
+                limit = int(params.get("limit", "100"))
+                if offset < 0:
+                    raise ValueError("offset must be nonnegative.")
+                if not 1 <= limit <= 400:
+                    raise ValueError("limit must be between 1 and 400.")
                 with engine.changed:
                     latest = [(agent.directory.relative_to(engine.root).as_posix(), index, feedback)
-                              for agent in engine.agents.values() for index, feedback in agent.feedback[-100:]]
+                              for agent in engine.agents.values() for index, feedback in agent.feedback]
                     latest.sort(key=lambda item: item[2]["time"], reverse=True)
-                self.send_json([{"path": path, "index": index, **feedback} for path, index, feedback in latest[:100]])
+                items = [{"path": path, "index": index, **feedback}
+                         for path, index, feedback in latest[offset:offset + limit]]
+                self.send_json({"total": len(latest), "offset": offset, "feedback": items})
                 return
             if url.path == "/api/status":
                 previews = params.get("view") != "sidebar"
@@ -216,13 +224,18 @@ class Handler(BaseHTTPRequestHandler):
                 with engine.changed:
                     agent = engine.workspace_agent(params.get("path", "."))
                     records = agent.rows
-                    total = len(records)
+                    human = params.get("view") == "conversation"
+                    total = len(agent.conversation_rows) if human else len(records)
                     end = max(0, min(total, int(params.get("before", total))))
                     start = max(0, end - max(1, min(400, int(params.get("limit", 100)))))
                     if "after" in params:
                         start = max(start, min(end, int(params["after"])))
+                    indices = agent.conversation_rows[start:end] if human else None
                 # The selected range contains only rows already committed to the append-only file.
-                rows = [engine.trajectory_entry(agent, entry) for entry in records.range(start, end)]
+                if human:
+                    rows = [engine.conversation_entry(records[index]) for index in indices]
+                else:
+                    rows = [engine.trajectory_entry(agent, entry) for entry in records.range(start, end)]
                 self.send_json({"start": start, "end": end, "total": total, "rows": rows})
                 return
             if url.path == "/api/stats":
@@ -374,6 +387,7 @@ class Handler(BaseHTTPRequestHandler):
                         result["status"] = engine.user_input(agent.path, body.get("content"), source=source,
                                                              inspect=inspect,
                                                              track_task=not root_input or self.server.track_root_tasks,
+                                                             conversation=root_input,
                                                              note=body.get("note") is True,
                                                              supersedes=body.get("supersedes"))
             try:

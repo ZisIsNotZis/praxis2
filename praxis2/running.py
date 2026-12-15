@@ -5,8 +5,8 @@ from __future__ import annotations
 import http.client
 import json
 import os
-import signal
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
 from datetime import UTC, datetime
 from pathlib import Path
@@ -54,6 +54,13 @@ def _alive(pid, created=None):
             return False
     if pid == os.getpid():
         return True
+    try:
+        if psutil.Process(pid).status() == psutil.STATUS_ZOMBIE:
+            return False
+    except psutil.NoSuchProcess:
+        return False
+    except (psutil.AccessDenied, OSError):
+        pass
     if os.name == "nt":
         import ctypes
 
@@ -105,27 +112,44 @@ def conflicts(root):
         record = read(directory)
         if record is not None:
             return [record]
-    found = []
-    root_name = os.fspath(root)
-    pending = [root_name]
-    while pending:
-        directory = pending.pop()
-        children = []
-        has_marker_directory = False
-        try:
-            with os.scandir(directory) as entries:
-                for entry in entries:
-                    if entry.name.casefold() == ".praxis2":
-                        has_marker_directory = True
-                    elif entry.name not in IGNORED_DIRECTORIES and entry.is_dir(follow_symlinks=False):
-                        children.append(entry.path)
-        except OSError:
-            continue
-        if has_marker_directory and directory != root_name and (record := read(directory)):
-            found.append(record)
-        else:
-            pending.extend(reversed(children))
-    return found
+    return descendant_conflicts(root)
+
+
+def scan_children(directory):
+    children = []
+    has_marker_directory = False
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if entry.name.casefold() == ".praxis2":
+                    has_marker_directory = True
+                elif entry.name not in IGNORED_DIRECTORIES and entry.is_dir(follow_symlinks=False):
+                    children.append(entry.path)
+    except OSError:
+        return False, []
+    return has_marker_directory, children
+
+
+def descendant_conflicts(root):
+    def scan_branch(start):
+        found = []
+        pending = [start]
+        while pending:
+            directory = pending.pop()
+            has_marker_directory, children = scan_children(directory)
+            if has_marker_directory and (record := read(directory)):
+                found.append(record)
+            else:
+                pending.extend(reversed(children))
+        return found
+
+    _, branches = scan_children(root)
+    if len(branches) < 2:
+        return scan_branch(branches[0]) if branches else []
+    # Independent branches can overlap slow mounted-filesystem reads.
+    # Keep the original branch order and stop below any live owner.
+    with ThreadPoolExecutor(max_workers=min(4, len(branches)), thread_name_prefix="praxis2-ownership") as readers:
+        return [record for branch in readers.map(scan_branch, branches) for record in branch]
 
 
 def claim(root, port):
@@ -169,27 +193,28 @@ def relation(root, record):
 
 
 def stop(record, timeout=15):
-    """Ask a covered Harness to stop, then escalate if it does not exit."""
+    """Drain a covered Harness before allowing a new owner to start."""
     pid, port = record["pid"], record["port"]
-    if pid == os.getpid():
+    created = record.get("created")
+    if pid == os.getpid() or not _alive(pid, created):
         return
-    with suppress(OSError):
-        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=3)
-        try:
-            connection.request("POST", "/api/stop", body=b"{}",
-                               headers={"Content-Type": "application/json"})
-            connection.getresponse().read()
-        finally:
-            connection.close()
+    address = record["root"]
+    body = json.dumps({"root": address, "drain_seconds": timeout}).encode()
+    connection = http.client.HTTPConnection("127.0.0.1", port, timeout=timeout + 5)
+    try:
+        connection.request("POST", "/api/stop", body=body, headers={"Content-Type": "application/json"})
+        response = connection.getresponse()
+        payload = response.read()
+        if response.status != 200 or json.loads(payload).get("status") != "stopping":
+            raise RuntimeError(f"Stop was not accepted (HTTP {response.status}).")
+    except (OSError, ValueError, AttributeError, http.client.HTTPException, RuntimeError) as exc:
+        if _alive(pid, created):
+            raise RuntimeError(f"Could not drain Harness at {address} (pid {pid}): {exc}") from exc
+        return
+    finally:
+        connection.close()
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline and _alive(pid):
-        time.sleep(0.2)
-    if not _alive(pid):
-        return
-    with suppress(OSError):
-        os.kill(pid, signal.SIGTERM)
-    deadline = time.monotonic() + 5
-    while time.monotonic() < deadline and _alive(pid):
-        time.sleep(0.2)
-    if _alive(pid):
-        raise RuntimeError(f"Harness pid {pid} did not stop.")
+    while time.monotonic() < deadline and _alive(pid, created):
+        time.sleep(.2)
+    if _alive(pid, created):
+        raise RuntimeError(f"Harness at {address} (pid {pid}) is still stopping.")

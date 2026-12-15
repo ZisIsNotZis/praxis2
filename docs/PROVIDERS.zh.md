@@ -26,6 +26,8 @@ Praxis2 用一张**有序的 provider 条目表**决定请求发给谁。没有�
 
 数组下标就是优先级。上下移动一行即可交换顺序，跨类型也一样（谷价排在 ChatGPT 前面是合法配置）。
 
+相邻的自定义条目填同一个 `balance_group` 后，在该优先级内轮流接新请求。冷却、忙碌探测与手动指定仍逐线路生效。两处 llama.cpp 服务分别启用 `llama_cpp_tokenizer`，用实际接单端点检查输入预算。自定义 HTTP 地址支持 loopback 和 RFC 1918 私网 IPv4，通过直连访问。非 loopback 条目仍须提供密钥。
+
 | 字段 | 类型 | 说明 |
 | --- | --- | --- |
 | `id` | `[a-z0-9]{4,32}` | 创建时生成，永不变。GPT 的登录文件按它命名；自动派生的条目用 `main`、`volcengineN`、`deepseek`。 |
@@ -135,6 +137,10 @@ Praxis2 用一张**有序的 provider 条目表**决定请求发给谁。没有�
 小时阈值依据已经记录的费用，含失败尝试中可计量的费用。首个请求或多个在途请求可能让花费越过阈值。供应商未返回计量时，回执保留失败次数，金额仍缺测。
 
 `PRAXIS2_CHATGPT_AUTH_FILE` 覆盖默认 GPT 凭据路径；`PRAXIS2_PI_AUTH_FILE` 覆盖 Pi 凭据路径；`PRAXIS2_MODEL_API_KEY` 作为无条目时的单线路 key。
+
+自托管 Chat Completions 线路应将 `PRAXIS2_CONTEXT_WINDOW_TOKENS` 设为引擎容量与目标请求预算的较小值，并用 `PRAXIS2_MAX_OUTPUT_TOKENS` 预留生成。显式窗口会在 HTTP 请求前检查序列化正文、工具 schema 和输出预留。当前实现按文本字节保守估计，没有共享 tokenizer，可能提前拒绝；引擎仍是实际计数的权威。超窗属于单个请求，不记作线路冷却。
+
+对于支持 `/apply-template` 和 `/tokenize` 的 llama.cpp 服务，可将 `PRAXIS2_LLAMA_CPP_TOKENIZER_URL` 设为该线路的完整 `/v1` 地址。纯文本请求的字节估计超预算时，先用同一服务的聊天模板和 tokenizer 计算输入。多模态请求、接口不支持或回执无有效计数时沿用字节门禁。已配置的计数服务遇到连接故障或可重试的 HTTP 错误时，按线路退避接续，在取得有效计数前不发送可能超窗的推理请求。
 
 ## 本机配置
 

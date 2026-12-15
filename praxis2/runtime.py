@@ -34,7 +34,7 @@ from .model import (
     context_parts,
     setting,
 )
-from .processes import Processes
+from .processes import EMPTY_PROCESS_STATUS, Processes
 from .routed_model import REASONING_ROUTE, RoutedModel, RoutesWaiting
 from .tool_catalog import CATALOG, prompt_text, read_text
 from .builtin_tools import (
@@ -46,6 +46,7 @@ from .builtin_tools import (
     check_tool_arguments,
     checkpoint_text,
     default_process_action,
+    flag,
     inline_image_error,
     limit_text,
     write_atomic,
@@ -69,13 +70,14 @@ PACKAGE = Path(__file__).resolve().parent
 if PACKAGED_RESOURCES.is_dir():
     ROOT = PACKAGED_RESOURCES
 MODEL_FIELDS = {"role", "content", "tool_calls", "tool_call_id", "reasoning_content"}
+SUBMIT_FILE_OPS = {"write", "edit", "delete", "move", "copy"}
 LEGACY_TOOL_NAMES = {"message": "message_parent"}
 INSPECTION_METHODS = {"tree", "read", "grep", "history", "skill", "git"}
 BALANCE_POLL_S = 300
 CREDENTIALS_RECHECK_S = 3
 REFERENCE_MIN_CHARS = 256
 PRIVATE_NOTE_INLINE_CHARS = 32_000
-SKILL_HINT_CHARS = 240
+SKILL_HINT_CHARS = 144
 REPLY_RETRY_EVENTS = frozenset({"empty_reply", "output_limit"})
 RECOVERY_VALUE = Repr()
 RECOVERY_VALUE.maxstring = 160
@@ -199,11 +201,18 @@ class Agent:
     last_turn_row: int | None = None
     capacity_wait: tuple[int, float | None] | None = None
     capacity_resumed: int | None = None
+    capacity_checkpoint_row: int | None = None
+    empty_process_checks: int = 0
+    empty_process_recovery_requested: bool = False
     last_model_route: str | None = None
     last_delivery_row: int | None = None
     own_delivery_row: int | None = None
     project_completion_commit: str | None = None
     work_outcome: str | None = None
+    external_request_at: float | None = None
+    checkpoint_request_at: float | None = None
+    confirmed_goal_waits: int = 0
+    blocked_on: str | None = None
     orphan_wake: tuple[int, float, int] | None = None
     last_agent_message_row: int | None = None
     faults: int = 0
@@ -225,6 +234,7 @@ class Agent:
     process_logs: set = field(default_factory=set)
     last_running_log_read: tuple | None = None
     feedback: list = field(default_factory=list)
+    conversation_rows: list[int] = field(default_factory=list)
     known_visible: set = field(default_factory=set)
     memory_updates: list = field(default_factory=list)
     update_boundaries: set = field(default_factory=set)
@@ -252,6 +262,11 @@ class Agent:
         deadline = self.grace_due if self.grace_due is not None else self.due
         return None if deadline is None else max(deadline, self.storage_retry_at, self.transport_retry_at)
 
+    @property
+    def context_blocked(self):
+        return (self.paused and self.last_turn_row is not None
+                and bool(self.rows[self.last_turn_row].get("context_blocked")))
+
     def is_parent_ring(self, entry):
         return (self.parent is not None and entry["role"] == "tool" and entry.get("name") == "ring"
                 and entry["content"] == f"Wake scheduled for {self.parent}.")
@@ -259,6 +274,14 @@ class Agent:
     def index_row(self, index, entry):
         self.activity.record(self.path, entry)
         kind = entry.get("kind")
+        role = entry["role"]
+        if kind == "tool_stalled":
+            self.empty_process_recovery_requested = True
+        elif role == "tool" and entry.get("name") == "process" and entry["content"] == EMPTY_PROCESS_STATUS:
+            self.empty_process_checks = min(3, self.empty_process_checks + 1)
+        elif role == "tool" or kind in {"input", "task_assignment", "supervisor_note", "process", "task_delivery"}:
+            self.empty_process_checks = 0
+            self.empty_process_recovery_requested = False
         if kind == "context_binding":
             self.binding_index = index
         if snapshot := entry.get("snapshot"):
@@ -280,6 +303,29 @@ class Agent:
                 self.task_rows[task_id] = index
         if kind == "agent_message":
             self.last_agent_message_row = index
+        # Replay this eligibility from receipts. Only the first checkpoint yield
+        # following external input can need a dependency receipt.
+        if kind in {"input", "supervisor_note", "dependency_receipt", "work_resume", "task_delivery",
+                    "task_assignment", "usage"}:
+            self.checkpoint_request_at = None
+        if kind in {"input", "supervisor_note"} and not entry.get("inspect"):
+            self.external_request_at = datetime.fromisoformat(entry["time"]).timestamp()
+        elif kind in {"dependency_receipt", "work_resume", "task_delivery", "task_assignment"}:
+            self.external_request_at = None
+        elif kind == "usage" and self.external_request_at is not None:
+            usage = entry.get("usage") or {}
+            if not usage.get("follow"):
+                if usage.get("compacted"):
+                    self.checkpoint_request_at = self.external_request_at
+                self.external_request_at = None
+        if kind in {"input", "task_assignment", "task_clarification", "task_delivery", "supervisor_note",
+                    "agent_message", "memory_timer", "process", "recovery", "ring", "work_withdrawn"}:
+            self.confirmed_goal_waits = 0
+            self.blocked_on = None
+        if role == "compact":
+            self.blocked_on = entry.get("blocked_on")
+        if role == "compact" and entry.get("checkpoint") == "goal_wait":
+            self.confirmed_goal_waits += 1
         if kind == "work_resume":
             self.orphan_wake = (index, entry["retry_at"], entry["attempt"])
         if kind == "work_withdrawn":
@@ -302,6 +348,8 @@ class Agent:
             self.capacity_resumed = index
         if kind == "usage" and (route := (entry.get("usage") or {}).get("route")):
             self.last_model_route = route
+        if entry["role"] == "compact" and entry.get("checkpoint") == "capacity_compact":
+            self.capacity_checkpoint_row = index
         if kind in TURN_BOUNDARIES:
             self.last_turn_row = index
             if kind != "tools_started":
@@ -359,6 +407,13 @@ class Agent:
             self.loaded_skills.add(skill)
         if log := entry.get("log_path"):
             self.process_logs.add(Path(log))
+        # Sparse, replayable index. The human view never needs to scan tool logs
+        # or expose private reasoning, checkpoint snapshots or dispatch receipts.
+        delivery = entry.get("delivery")
+        if ((kind == "input" and entry.get("source") != "supervisor") or entry.get("public_reply")
+                or (role == "compact" and (entry.get("progress") or entry.get("blocked_on")
+                                          or (isinstance(delivery, dict) and delivery.get("public"))))):
+            self.conversation_rows.append(index)
         if feedback := entry.get("feedback"):
             self.feedback.append((index, {**feedback, "time": entry["time"]}))
 
@@ -401,16 +456,22 @@ class Agent:
 class Harness:
     def __init__(self, root, model=None, *, entry_skill=None, entry_skill_root=False, hold=False,
                  paid_hour_cny=None, paid_projects=(), projects=(), resume_project_scope=False, quota_status=None,
-                 port=None):
+                 port=None, _scope_checked=False):
         if entry_skill_root and not entry_skill:
             raise ValueError("entry_skill_root requires an entry_skill name.")
         self.root = Path(root).resolve(strict=True)
-        if blocked := running.conflicts(self.root):
+        self.require_project_completion_marker = bool(setting("REQUIRE_PROJECT_COMPLETION_MARKER", 0, int))
+        if self.require_project_completion_marker and not resume_project_scope:
+            raise ToolError("The project completion marker check requires persistent project scope (--resume-project-scope).")
+        # The CLI has already scanned descendants (and drained any takeover).
+        # Recheck the cheap ancestor path before replay; library callers scan normally.
+        nearby = running.find(self.root) if _scope_checked else None
+        blocked = [nearby] if nearby else ([] if _scope_checked else running.conflicts(self.root))
+        if blocked:
             other = blocked[0]
             raise ToolError(f"Praxis2 already has a Harness for {other['root']} (pid {other['pid']}, port {other['port']}).")
         self.internal = self.root / ".praxis2"
         self.project_scope_state = self.internal / "project-scope.json" if resume_project_scope else None
-        self.require_project_completion_marker = bool(setting("REQUIRE_PROJECT_COMPLETION_MARKER", 0, int))
         chatgpt_file = ChatGPTAuth().path
         self.chatgpt_credential_directory = chatgpt_file.parent.resolve()
         self.configured_credential_files = {chatgpt_file.resolve(), chatgpt_file.with_name("workbench.json").resolve()}
@@ -418,6 +479,7 @@ class Harness:
             if configured := setting(variable, "").strip():
                 self.configured_credential_files.add(Path(configured).expanduser().resolve())
         self.model = model or Model()
+        self.submit_file_ops = flag("SUBMIT_FILE_OPS", False)
         self.quota_status = quota_status
         self.provider = getattr(self.model, "provider", None) or (
             "chatgpt" if getattr(self.model, "chatgpt", False) else "deepseek"
@@ -438,7 +500,6 @@ class Harness:
         self.entry_skill_raw = False
         self.resources = {}
         self.instruction_digests = {}
-        self.skill_metadata = {}
         self.high_delay = setting("WAKE_HIGH_DELAY_S", 1, float)
         self.low_delay = setting("WAKE_NORMAL_DELAY_S", 600, float)
         self.retry_delay = setting("MODEL_RETRY_DELAY_S", 60, float)
@@ -451,6 +512,8 @@ class Harness:
         self.up_depth = setting("MEMORY_UP_DEPTH", 1, int)
         self.down_depth = setting("MEMORY_DOWN_DEPTH", 1, int)
         self.index_idle_memory = bool(setting("MEMORY_INDEX_IDLE", 0, int))
+        self.index_portfolio_parent = bool(setting("MEMORY_INDEX_PORTFOLIO_PARENT", 0, int))
+        self.note_inline_chars = max(0, setting("MEMORY_NOTE_INLINE_CHARS", PRIVATE_NOTE_INLINE_CHARS, int))
         self.max_result_chars = setting("TURN_MAX_RESULT_CHARS", 36_000, int)
         if not (0 <= self.high_delay <= self.low_delay and 0 < self.soft < self.economic < self.hard < self.extreme < 1):
             raise ValueError("Invalid wake delays or compact thresholds.")
@@ -716,21 +779,32 @@ class Harness:
                 self.changed.notify_all()
             return paths
 
-    def schedule_projects(self, agent, projects, reason):
+    def schedule_projects(self, agent, projects, reason, *, add=None, remove=None):
         if agent.path != "/" or self.project_scope_state is None:
             raise ToolError("Only the workspace root can manage a persistent project schedule.")
         with self.changed:
             registered = {member.path[1:]: member for member in self.agents.values()
                           if member.path != "/" and member.path.count("/") == 1
                           and not self.work.retired(member.path)}
-            if projects is not None:
-                if (not isinstance(projects, list)
-                        or any(not isinstance(path, str) or path not in registered for path in projects)):
-                    raise ToolError("Choose registered top-level projects from schedule_projects().")
+            if any(value is not None for value in (projects, add, remove)):
+                for value in (projects, add, remove):
+                    if value is not None and (not isinstance(value, list) or any(
+                            not isinstance(path, str) or path not in registered for path in value)):
+                        raise ToolError("Choose registered top-level projects from schedule_projects().")
+                prior = {path.lstrip("/") for path in self.scheduling_projects or () if path != "/"}
+                if not self.scheduling_projects:
+                    prior = set(registered)
+                if add is not None or remove is not None:
+                    if projects is not None:
+                        raise ToolError("Use add/remove for changes or projects for a complete replacement.")
+                    if set(add or ()) & set(remove or ()):
+                        raise ToolError("A project cannot be added and removed in the same change.")
+                    projects = sorted((prior | set(add or ())) - set(remove or ()))
                 if not reason:
                     raise ToolError("Give the reason for changing project scope.")
                 selected = self.set_scheduling_projects(str(self.root), [".", *projects], seconds=30)
-                result = {"scheduled": selected, "reason": reason}
+                result = {"scheduled": selected, "reason": reason,
+                          "added": sorted(set(projects) - prior), "removed": sorted(prior - set(projects))}
                 without_assignments = []
                 for name in selected:
                     if name == ".":
@@ -748,8 +822,20 @@ class Harness:
             result = []
             for name, member in sorted(registered.items()):
                 recent = member.usage_index.split(cutoff)[1]
-                result.append({"path": name, "scheduled": self.in_scheduling_scope(member.path),
+                receipt = {}
+                if self.requires_project_completion(member):
+                    state = self.work.states.get(member.path)
+                    goal = state.goal if state else None
+                    if goal:
+                        receipt["open_goal"] = goal["id"]
+                    elif member.project_completion_commit:
+                        receipt["last_goal_commit"] = member.project_completion_commit
+                    else:
+                        receipt["goal_recorded"] = False
+                result.append({"path": name, **receipt, "scheduled": self.in_scheduling_scope(member.path),
                                "status": states[member.path]["status"],
+                               "status_reason": states[member.path]["status_reason"],
+                               "open_tasks": len(work.tasks) if (work := self.work.states.get(member.path)) else 0,
                                "latest_delivery": member.own_delivery_row,
                                "known_cny": round(recent["cost_nano"] / 1_000_000_000, 6),
                                "priced": recent["priced"], "receipts": recent["requests"]})
@@ -845,16 +931,6 @@ class Harness:
             agent.skills.setdefault(name, source)
         if entry_skill:
             self.bind_entry_skill(agent, entry_skill, entry_skill_root, local_skills, resources)
-        descriptions = []
-        for name, skill_path in sorted(agent.skills.items()):
-            if skill_path not in self.skill_metadata:
-                self.skill_metadata[skill_path] = WorkspaceTools.skill_metadata(skill_path)
-            description = self.skill_metadata[skill_path].get("description")
-            detail = " ".join(description.split()) if isinstance(description, str) else ""
-            if len(detail) > SKILL_HINT_CHARS:
-                room = SKILL_HINT_CHARS - 1
-                detail = (shorten(detail, width=room, placeholder="") or detail[:room]) + "…"
-            descriptions.append(f"- {name}: {detail}" if detail else f"- {name}")
         return agent
 
     @staticmethod
@@ -1206,7 +1282,9 @@ class Harness:
             elif self.work.assignment_directory_unavailable(path):
                 status, reason = "pause", "missing_records"
             elif agent.paused:
-                status, reason = "pause", "review" if agent.requires_tool_review else "paused"
+                status = "pause"
+                reason = ("context_blocked" if agent.context_blocked else
+                          "review" if agent.requires_tool_review else "paused")
             elif not (open_work or agent.wake_at is not None or timer or waiting):
                 if completed:
                     status, reason = "done", "delivered"
@@ -1220,6 +1298,8 @@ class Harness:
                 status, reason = "wait", "dependency"
             elif timer:
                 status, reason = "run", "timer"
+            elif open_work and agent.blocked_on:
+                status, reason = "wait", "external_wait"
             else:
                 status, reason = "run", "unscheduled"
             states[path] = {"status": status, "status_reason": reason,
@@ -1255,7 +1335,7 @@ class Harness:
             assignments[1:-1] = [{"id": task["id"]} for task in assignments[1:-1]]
             child["tasks"] = assignments
         work = deepcopy(work)
-        remaining_note_chars = PRIVATE_NOTE_INLINE_CHARS
+        remaining_note_chars = self.note_inline_chars
         for note in sorted(work["memories"], key=lambda note: note.get("updated_at") or 0, reverse=True):
             if note["period"]:
                 continue
@@ -1266,7 +1346,10 @@ class Harness:
                 remaining_note_chars -= size
         queued = {entry["task_id"] for entry in agent.pending if "task_id" in entry}
         work["tasks"] = [task for task in work["tasks"] if task["id"] not in queued]
+        queued_revisions = {entry["input_revision"] for entry in agent.pending if "input_revision" in entry}
         for task in work["tasks"]:
+            if queued_revisions and task.get("updates"):
+                task["updates"] = [u for u in task["updates"] if u["revision"] not in queued_revisions]
             if task["issuer"] is not None:
                 task["issuer_label"] = self.relative_agent_path(agent, task["issuer"])
             else:
@@ -1280,8 +1363,10 @@ class Harness:
                           if member.summary_version and member.summary and member.path not in pending_sources
                           and not self.work.retired(member.path)}
             if candidates:
-                _, busy = self.live_state(time.time_ns() // 1_000_000)
-                indexed = candidates.difference(busy)
+                running, busy = self.live_state(time.time_ns() // 1_000_000)
+                # Queued assignments outside today's scope still count as busy for status reporting.
+                indexed = {path for path in candidates if path not in busy
+                           or (path not in running and not self.in_scheduling_scope(path))}
         members = []
         for member in [agent, *(member for member in visible if member is not agent)]:
             memory = {"path": member.path, "parent": member.parent,
@@ -1380,6 +1465,7 @@ class Harness:
     @staticmethod
     def context_timeline(path, snapshot, own_summary, own_time):
         items = []
+        indexed = []
 
         def add(when, agent, kind, content):
             stamp = datetime.fromisoformat(when).timestamp() if isinstance(when, str) else (when or 0)
@@ -1388,8 +1474,15 @@ class Harness:
 
         work = snapshot["work"]
         for task in work["tasks"]:
-            kind = f"task update #{task['id']}" if snapshot.get("show_assignment_ids") else "task update"
-            add(task.get("time"), task["issuer_label"], kind, task_text(task, include_time=False))
+            if path == "/" and task.get("issuer") is None:
+                add(task.get("time"), task["issuer_label"], "goal" if task.get("conversation") else "conversation",
+                    task["task"] + ("\nReason: " + task["reason"] if task.get("reason") else ""))
+                for update in task.get("updates", ()):
+                    label = "automated supervisor" if update["source"] == "supervisor" else "user"
+                    add(update["time"], label, "follow-up", update["content"])
+            else:
+                kind = f"task update #{task['id']}" if snapshot.get("show_assignment_ids") else "task update"
+                add(task.get("time"), task["issuer_label"], kind, task_text(task, include_time=False))
         for child in work["subagents"]:
             label = posixpath.relpath(child["path"], path)
             first, *updates = child["tasks"] or (None,)
@@ -1398,6 +1491,9 @@ class Harness:
                 continue
             for task in (first, updates[-1]) if updates else (first,):
                 body = task["preview"] if "preview" in task else task_text(task, include_time=False)
+                if child["path"] in snapshot.get("assignments_outside_scope", ()):
+                    preview = body.split("\n", 1)[0][:120].rstrip()
+                    body = f"{preview} · outside scope · history(task_id={task['id']})"
                 add(task.get("time"), label, f"assigned #{task['id']}", body)
             if len(updates) > 1:
                 identifiers = ", ".join(f"#{task['id']}" for task in updates[:-1])
@@ -1408,7 +1504,8 @@ class Harness:
             stamp = (own_time if where == path else None) or member.get("summary_time")
             label = posixpath.relpath(where, path)
             if member.get("summary_indexed"):
-                summary = Harness.checkpoint_reference(label, member["summary_version"])
+                indexed.append(f"{json.dumps(label)} {member['summary_version']}")
+                continue
             add(stamp, label, "working memory", summary or "(no saved memory)")
         for process in snapshot.get("processes", ()):
             command = json.dumps(process["argv"], ensure_ascii=False)
@@ -1422,9 +1519,12 @@ class Harness:
                 name = json.dumps(memory["name"], ensure_ascii=False)
                 content = f"Read the active note with history(note_name={name})."
             add(memory.get("updated_at"), ".", "private note", f"{memory['name']}{timer}: {content}")
-        return "\n".join([("Working context, oldest first. Saved memories are judgments. "
-                          "Check consequential claims against the goal and evidence."),
-                          *(text for _, text in sorted(items))])
+        archive = ["Indexed working memories. Each line gives an Agent path and checkpoint version. "
+                   "Read with history(agent_path=..., checkpoint_version=...).", *indexed] if indexed else []
+        return "\n".join([("Working context, oldest first. Task updates are your own assignments; "
+                          "assigned entries are work you delegated. Check claims in saved memories "
+                          "against your assignments and evidence."),
+                          *(text for _, text in sorted(items)), *archive])
 
     def bind_context(self, agent):
         previous = agent.rows[agent.binding_index] if agent.binding_index is not None else None
@@ -1494,8 +1594,8 @@ class Harness:
             event = row("user", content, source=source, priority=priority, **meta)
             events = [event]
             kind = meta.get("kind")
-            invalidates_confirmation = (agent.stop_confirmation and kind != "work_confirm"
-                                        and is_confirmation_event(event))
+            invalidates_confirmation = (agent.turn_started_ms is None and agent.stop_confirmation
+                                        and kind != "work_confirm" and is_confirmation_event(event))
             if invalidates_confirmation:
                 events.append(row("user", "New information invalidated the pending wait or delivery confirmation. "
                                   "Handle this as an ordinary turn; the canceled confirmation no longer asks "
@@ -1531,6 +1631,23 @@ class Harness:
             agent.due = deadline if agent.due is None else min(agent.due, deadline)
         self.changed.notify_all()
 
+    @staticmethod
+    def pressure_consumed_wake(agent, through):
+        """A tool-free checkpoint cannot act on events that arrived after its trigger."""
+        if type(through) is not int or not 0 < through <= len(agent.rows):
+            return False
+        wake = False
+        for index in range(through - 1, -1, -1):
+            event = agent.rows[index]
+            if event.get("kind") == "context_extreme":
+                return wake
+            if event.get("kind") == "usage" or event["role"] == "compact":
+                break
+            if (event.get("priority") in {"high", "low"} and event.get("source") != "harness"
+                    and is_confirmation_event(event)):
+                wake = True
+        return False
+
     def restore_wake(self, agent):
         boundary = agent.last_turn_row
         entry = agent.rows[boundary] if boundary is not None else {}
@@ -1563,6 +1680,32 @@ class Harness:
         operator_input = any(event.get("kind") in {"input", "recovery"} for event in after)
         explicit_input = operator_input or (kind == "error" and not requires_tool_review and
                                              agent.assignment_index > boundary)
+        if (entry.get("context_blocked") and not requires_tool_review
+                and (state := self.work.states.get(agent.path)) and state.tasks and not state.stop):
+            # Only a local preflight rejection proves the request never reached the provider.
+            estimate = re.fullmatch(
+                r"(?:Conservative context estimate|Tokenized prompt) ([0-9,]+) plus [0-9,]+ output exceeds "
+                r"the configured ([0-9,]+)-token window\. No model request was sent\.",
+                entry.get("content", ""),
+            )
+            models = ([route.model for route in self.model.router.routes.values()]
+                      if isinstance(self.model, RoutedModel) else [self.model])
+            if estimate and len(models) == 1:
+                model = models[0]
+                required, old_window = (int(value.replace(",", "")) for value in estimate.groups())
+                if (isinstance(model, Model) and model.explicit_window and model.window > old_window
+                        and required + model.max_output <= model.window):
+                    explicit_input = True
+                    self.schedule(agent, 0)
+                # A legacy locally rejected checkpoint can now use a smaller projection once.
+                parts = usage.get("context_parts") or {}
+                if (not explicit_input and not entry.get("capacity_projection")
+                        and parts.get("tool_specs") == 2
+                        and parts.get("tool_call", 0) + parts.get("tool", 0) > model.window
+                        and isinstance(model, Model) and model.explicit_window):
+                    explicit_input = True
+                    agent.forced = "capacity_compact"
+                    self.schedule(agent, 0)
         if not explicit_input and (interrupted or (kind == "error" and entry.get("paused", True)
                                                   and not (provider_error or legacy_stream_failure))):
             agent.paused = True
@@ -1578,7 +1721,8 @@ class Harness:
             self.interrupt_pending_grace()
             if not isinstance(self.model, RoutedModel) and (credential_error or balance_error):
                 self.credentials_hold = object()
-        if usage.get("follow"):
+        if usage.get("follow") or (kind == "usage" and usage.get("checkpoint") == "pressure"
+                                   and self.pressure_consumed_wake(agent, usage.get("input_through"))):
             self.schedule(agent, 0)
         if kind == "error" and not requires_tool_review:
             agent.transport_faults = entry.get("transport_faults", 0)
@@ -1607,8 +1751,11 @@ class Harness:
         if confirmation and confirmation.get("kind") == "work_confirm":
             agent.stop_confirmation = confirmation.get("confirmation") or (
                 "wait" if "Active dependencies:" in confirmation["content"] else "deliver")
-        if not agent.forced and any(event.get("kind") == "context_extreme" for event in pending):
-            agent.forced = "compact" if usage.get("follow") else "pressure"
+        if not agent.forced:
+            if any(event.get("kind") == "tool_stalled" for event in pending):
+                agent.forced = "compact"
+            elif any(event.get("kind") == "context_extreme" for event in pending):
+                agent.forced = "compact" if usage.get("follow") else "pressure"
         now = datetime.now(UTC)
         high = [event for event in pending if event.get("priority") == "high"]
         if high:
@@ -1619,7 +1766,7 @@ class Harness:
             self.schedule(agent, max(0, self.high_delay - (now - latest).total_seconds()), debounce=True)
             agent.grace_started_ms = None
             agent.queued_started_ms = start
-        elif self.work.active(agent.path):
+        else:
             for event in pending:
                 if event.get("priority") == "low":
                     elapsed = (now - datetime.fromisoformat(event["time"])).total_seconds()
@@ -1641,7 +1788,7 @@ class Harness:
                      "high", agent.path, kind="agent_paused")
 
     def user_input(self, path, content, source="operator", *, inspect=False, track_task=False, note=False,
-                   supersedes=None):
+                   supersedes=None, conversation=False):
         if not isinstance(content, str) or not content.strip() or len(content) > 96_000:
             raise ToolError("Enter a nonempty message of at most 96,000 characters.")
         with self.changed:
@@ -1660,12 +1807,18 @@ class Harness:
                 state = self.work.states.get(path)
                 if source != "supervisor" or inspect or not state or not state.tasks or state.stop or agent.paused:
                     raise ToolError("Supervisor notes require an active, unpaused assignment.")
+                if agent.turn_started_ms is not None:
+                    self.work.queue_user_input(agent, content, source, kind="supervisor_note")
+                    return "queued"
                 return self.receive(agent, content, "high", source, kind="supervisor_note")
             self.work.resume_stop(agent)
             agent.resume()
             if track_task and not inspect:
-                self.work.user_task(agent, content, source)
+                self.work.user_task(agent, content, source, conversation=conversation and path == "/")
                 return "queued" if agent.turn_started_ms is not None else "recorded"
+            if agent.turn_started_ms is not None:
+                self.work.queue_user_input(agent, content, source, inspect=inspect)
+                return "queued"
             return self.receive(agent, content, "high", source, kind="input", inspect=inspect)
 
     def operator_compact(self, path, summary):
@@ -1765,10 +1918,19 @@ class Harness:
             self.receive(target, describe(label), None, agent.path, kind=kind, source_relative=label, **meta)
 
     def compact(self, agent, summary, snapshot, *, source=None, reason="", delivered_to=(),
-                released_memories=(), delivery=None, wait_started_ms=None):
+                released_memories=(), delivery=None, wait_started_ms=None, submission=False, checkpoint=None,
+                blocked_on=None, progress=None):
         previous = agent.summary
         version = len(agent.rows) + 1
         meta = {"reason": reason} if reason else {}
+        if checkpoint is not None:
+            meta["checkpoint"] = checkpoint
+        if blocked_on:
+            meta["blocked_on"] = blocked_on
+        if progress:
+            meta["progress"] = progress
+        if submission:
+            meta["submission"] = True
         if released_memories:
             meta["released_memories"] = released_memories
         if delivery:
@@ -1789,6 +1951,66 @@ class Harness:
         self.publish(agent, lambda label: f"Working memory from Agent {label} (v{version}):\n{summary}",
                      kind="memory", exclude=delivered_to, version=version)
         return version
+
+    def submit(self, workspace, compact, ops, reason):
+        agent = workspace.agent
+        if not workspace.single_call:
+            raise ToolError("Submit must be the only tool call in its response.")
+        if ops is None:
+            ops = []
+        if not isinstance(ops, list) or any(not isinstance(item, dict) or not isinstance(item.get("op"), str)
+                                            for item in ops):
+            raise ToolError("Supply ops as a list of objects with an op field.")
+        summary = checkpoint_text(compact)
+        if compact is not None and summary is None:
+            raise ToolError("Supply nonempty working memory of at most 32,000 characters.")
+        agree = any(item["op"] == "agree" for item in ops)
+        if agree:
+            if len(ops) != 1 or ops[0].keys() - {"op", "reason"}:
+                raise ToolError("Agree must appear alone, with no operation arguments.")
+            self.check_reason(ops[0].get("reason", ""))
+        elif summary is None:
+            raise ToolError("Provide compact to save a checkpoint or propose operations.")
+        else:
+            for item in ops:
+                name = item["op"]
+                if name not in SUBMIT_FILE_OPS:
+                    raise ToolError(f"Unsupported Submit operation: {name}.")
+                args = {key: value for key, value in item.items() if key not in {"op", "reason"}}
+                self.check_reason(item.get("reason", ""))
+                check_tool_arguments(name, args, CATALOG.parameters(name), CATALOG.function(name))
+
+        with self.changed:
+            if not agree:
+                if ops:
+                    self.work.set_pending_ops(agent, ops)
+                self.compact(agent, summary, self.snapshot(agent), reason=reason, submission=True)
+                return "Proposed operations saved for the next generation." if ops else "Checkpoint saved."
+            state = self.work.states.get(agent.path)
+            if state is None or not state.pending_ops:
+                raise ToolError("No operations are pending.")
+            approved = state.pending_ops
+            summary = summary or agent.summary
+            if not summary:
+                raise ToolError("Provide compact with Agree when no checkpoint was saved.")
+            self.compact(agent, summary, self.snapshot(agent), reason=reason)
+            planned = "\n".join(recovery_call(item["op"], {key: value for key, value in item.items() if key != "op"})
+                                for item in approved)
+            self.append(agent, [row("_meta", limit_text(planned, 0, 2400), kind="tools_started")])
+            self.work.set_pending_ops(agent, [])
+
+        results = []
+        for index, item in enumerate(approved, start=1):
+            name = item["op"]
+            try:
+                if name not in SUBMIT_FILE_OPS:
+                    raise ToolError(f"Unsupported Submit operation: {name}.")
+                args = {key: value for key, value in item.items() if key != "op"}
+                result = self.invoke(agent, workspace, f"approved-{index}", name, args)
+            except (OSError, ToolError, TypeError, ValueError, KeyError, re.error) as exc:
+                result = f"error: {exc}"
+            results.append(f"{index}. {name}: {limit_text(str(result), 0, 1000)}")
+        return "\n".join(results)
 
     def attach_subtrees(self, directories, parent):
         attached, prior_work = {}, {}
@@ -1904,8 +2126,16 @@ class Harness:
                             suffix.append(f"{dep['name']} ({handle})" if dep["name"] else handle)
                     if suffix:
                         suffix = ["waiting for " + ", ".join(suffix)]
-                    elif details["status_reason"] in {"scope", "held", "unscheduled", "missing_records"}:
+                    elif details["status_reason"] in {"scope", "held", "unscheduled", "missing_records",
+                                                       "goal_required", "timer", "retry", "executing"}:
                         suffix.append(details["status_reason"])
+                    elif details["status_reason"] == "scheduled" and child.wake_at is not None:
+                        delay = max(0, round(child.wake_at - time.monotonic()))
+                        suffix.append(f"scheduled in {delay}s")
+                    if status == "done" and child.project_completion_commit:
+                        suffix.append(f"last goal commit {child.project_completion_commit[:12]}")
+                    if details["status_reason"] == "external_wait":
+                        suffix.append(f"waiting for external change: {child.blocked_on[:240]}")
                     if child.paused:
                         suffix.append("paused for operator review" if child.requires_tool_review else
                                       "paused; parent can resume with a fresh assignment")
@@ -1913,10 +2143,18 @@ class Harness:
                         for task in child_work.tasks:
                             if task["issuer"] == agent.path and task.get("goal"):
                                 suffix.append(f"goal #{task['id']}")
-                        latest = next((task["id"] for task in reversed(child_work.tasks)
-                                       if task["issuer"] == agent.path and not task.get("goal")), None)
-                        if latest is not None:
-                            suffix.append(f"assignment #{latest}")
+                        ids = [task["id"] for task in child_work.tasks
+                               if task["issuer"] == agent.path and not task.get("goal")]
+                        if len(ids) == 1:
+                            suffix.append(f"assignment #{ids[0]}")
+                        elif ids:
+                            recent = ", ".join(f"#{identifier}" for identifier in ids[-6:])
+                            label = "latest 6" if len(ids) > 6 else "IDs"
+                            suffix.append(f"{len(ids)} open assignments, {label}: {recent}")
+                        total = len(child_work.tasks)
+                        others = sum(task["issuer"] != agent.path for task in child_work.tasks)
+                        if others:
+                            suffix.append(f"{total} open in total including goals, {others} from other issuers")
                     detail = f" ({'; '.join(suffix)})" if suffix else ""
                     lines.append(f"{self.relative_agent_path(agent, child.path)}: {status}{detail}")
                 return "\n".join(lines)
@@ -1932,6 +2170,18 @@ class Harness:
                 raise ToolError("This Agent is stopping or decommissioned.")
             if reuse_memory and not agent.summary:
                 raise ToolError("Save your own working memory first so the child can inherit it.")
+            clarifications = [item for item in tasks if isinstance(item, dict) and "clarify_task_id" in item]
+            if clarifications:
+                if (not structured or len(tasks) != 1 or compact is not None or reuse_memory or wait_for_event):
+                    raise ToolError("Send one assignment clarification without a checkpoint or wait.")
+                item = clarifications[0]
+                if item.keys() - {"path", "clarify_task_id", "task", "reason"}:
+                    raise ToolError("Use path, clarify_task_id, task and optional reason for a clarification.")
+                path = self.resolve_agent_path(agent, item.get("path"), require_existing=True)
+                self.child_location(agent, path)
+                target = self.agents[path]
+                return self.work.clarify_assignment(agent, target, item["clarify_task_id"], item.get("task"),
+                                                    self.check_reason(item.get("reason", reason)))
             for index, item in enumerate(tasks, 1):
                 if not isinstance(item, dict):
                     raise ToolError(f"Task entry {index} must be an object with a path.")
@@ -2063,6 +2313,12 @@ class Harness:
                         context = " (full goal)" if goal else ""
                         if path in new_paths and not goal:
                             context = " (brief only)" if path in brief_paths else " (upstream memory allowed)"
+                        state = self.work.states.get(path)
+                        if (path not in goal_paths and (state is None or state.goal is None)
+                                and self.project_requires_goal(self.agents[path])):
+                            context += "; slice only, full project goal not recorded (use goal=true to register it)"
+                        if not self.in_scheduling_scope(path):
+                            context += "; paused outside the current project scope"
                         results.append(f"{label} #{version} assignment pending delivery{context}")
                 result = "Accepted: " + ", ".join(results) + "."
                 if wait_for_event and not self.work.dependencies(agent).get("subagents"):
@@ -2139,6 +2395,18 @@ class Harness:
                 content = f"Wake from Agent {label}." + content[len(prefix):]
         return {**entry, "source_relative": label, "content": content}
 
+    @staticmethod
+    def conversation_entry(entry):
+        if entry.get("kind") == "input":
+            return {k: entry[k] for k in ("role", "time", "kind", "source", "content") if k in entry}
+        content = entry.get("progress") or ""
+        if blocker := entry.get("blocked_on"):
+            content = (content + "\n\n" + blocker).strip()
+        if not content:
+            content = entry["content"]
+        return {"role": "assistant", "time": entry["time"], "content": content,
+                "kind": "outcome" if entry.get("delivery") else "progress"}
+
     def trajectory_entry(self, agent, entry):
         if RESPONSES_REPLAY in entry:
             entry = {key: value for key, value in entry.items() if key != RESPONSES_REPLAY}
@@ -2181,6 +2449,8 @@ class Harness:
 
     def system_prompt(self, agent):
         sections = [prompt_text("working_directory", directory=agent.directory), prompt_text("agreements")]
+        if agent.path == "/":
+            sections.append(prompt_text("outcome"))
         for path, _ in agent.instruction_sources:
             instructions = read_text(path)
             fence = "`" * max(4, 1 + max((len(run) for run in re.findall(r"`+", instructions)), default=0))
@@ -2198,9 +2468,24 @@ class Harness:
 
     def tool_specs(self, agent, *, inspect=False):
         specs = CATALOG.specs(inspect=inspect)
+        file_ops = [tool["function"] for tool in specs if tool["function"]["name"] in SUBMIT_FILE_OPS]
         result: list[dict[str, object]] = []
         for tool in specs:
             function = tool["function"]
+            if self.submit_file_ops and function["name"] in SUBMIT_FILE_OPS:
+                continue
+            if function["name"] == "submit":
+                if not self.submit_file_ops:
+                    continue
+                alternatives = []
+                for name, parameters in [(op["name"], op["parameters"]) for op in file_ops] + [
+                    ("agree", {"properties": {"reason": function["parameters"]["properties"]["reason"]},
+                               "required": [], "type": "object", "additionalProperties": False})
+                ]:
+                    alternatives.append({**parameters, "required": ["op", *parameters["required"]],
+                                         "properties": {"op": {"type": "string", "enum": [name]},
+                                                        **parameters["properties"]}})
+                function["parameters"]["properties"]["ops"]["items"] = {"anyOf": alternatives}
             if function["name"] in {"search", "fetch"} and not getattr(self.model, "official", False):
                 continue
             if function["name"] == "message_parent" and agent.parent is None:
@@ -2265,6 +2550,31 @@ class Harness:
             projected.append(part)
         return projected
 
+    def portfolio_parent_checkpoint_is_indexed(self, agent):
+        return self.index_portfolio_parent and self.project_scope_state is not None and agent.parent == "/"
+
+    def checkpoint_snapshot_for_request(self, agent, snapshot):
+        if agent.path == "/" and self.project_scope_state is not None and snapshot.get("timeline"):
+            outside_scope = {child["path"] for child in snapshot["work"]["subagents"]
+                             if not self.in_scheduling_scope(child["path"])}
+            if outside_scope:
+                snapshot = {**snapshot, "assignments_outside_scope": outside_scope}
+        indexed = set()
+        if self.portfolio_parent_checkpoint_is_indexed(agent):
+            indexed.add("/")
+        if agent.forced == "capacity_compact":
+            indexed.update(member.path for member in self.visible_descendants(agent, self.down_depth)
+                           if not self.work.retired(member.path))
+        if not indexed:
+            return snapshot
+        members = [
+            {**member, "summary": None, "summary_indexed": True}
+            if member["path"] in indexed and member.get("summary") and member.get("summary_version")
+            else member
+            for member in snapshot["agents"]
+        ]
+        return {**snapshot, "agents": members}
+
     def messages(self, agent, *, projected_user_rows=None, categories=None, native_replay=False):
         result: list[dict[str, object]] = [{"role": "system", "content": self.system_prompt(agent)}]
         entry_skill = self.entry_skill_text() if agent.path == "/" else None
@@ -2279,7 +2589,8 @@ class Harness:
             while index < len(records) and records[index].get("compact_version") == marker["version"]:
                 block.append(records[index])
                 index += 1
-            body = self.context_text(agent.path, (binding or marker)["snapshot"], marker["content"], marker["time"])
+            snapshot = self.checkpoint_snapshot_for_request(agent, (binding or marker)["snapshot"])
+            body = self.context_text(agent.path, snapshot, marker["content"], marker["time"])
             tools = [entry for entry in block if entry["role"] != "user"]
             receipt = self.compact_turn_text(agent, tools)
             if agent.parent is not None and agent.path not in self.work.states:
@@ -2287,7 +2598,8 @@ class Harness:
                 status = "at least one confirmed" if rung else "none"
                 parent = self.relative_agent_path(agent, agent.parent)
                 body += f"\n\nParent ring ({parent}) for this assignment as of this checkpoint: {status}."
-            body += "\n\nFrom the compacted turn:\n" + receipt
+            if not marker.get("submission"):
+                body += "\n\nFrom the compacted turn:\n" + receipt
             if entry_skill:
                 body = entry_skill + "\n\n" + body
             images: list[dict] = [part for entry in block if entry["role"] == "user"
@@ -2297,7 +2609,8 @@ class Harness:
             content = self.project_attachment_parts([{"type": "text", "text": body}, *images]) if images else body
             result.append({"role": "user", "content": content})
         elif binding:
-            body = self.context_text(agent.path, binding["snapshot"])
+            snapshot = self.checkpoint_snapshot_for_request(agent, binding["snapshot"])
+            body = self.context_text(agent.path, snapshot)
             if entry_skill:
                 body = entry_skill + "\n\n" + body
             if categories is not None:
@@ -2305,6 +2618,15 @@ class Harness:
             result.append({"role": "user", "content": body})
         elif entry_skill:
             result.append({"role": "user", "content": entry_skill})
+        if (state := self.work.states.get(agent.path)) and state.pending_ops:
+            pending_text = ("Pending Ops (review independently against the current task and evidence):\n"
+                            + json.dumps(state.pending_ops, ensure_ascii=False))
+            if len(result) == 1:
+                result.append({"role": "user", "content": pending_text})
+            elif isinstance(content := result[1]["content"], list):
+                result[1]["content"] = [*content, {"type": "text", "text": pending_text}]
+            else:
+                result[1]["content"] = f"{content}\n\n{pending_text}"
         skipped_updates = agent.superseded_updates(index)
         skipped_updates.update(agent.superseded_confirmations)
         initial_tasks = set()
@@ -2318,6 +2640,7 @@ class Harness:
             initial_through = agent.binding_index
         prior_reads = {}
         process_calls = {}
+        index_portfolio_parent = self.portfolio_parent_checkpoint_is_indexed(agent)
         remaining = enumerate(records.range(index, len(records)), start=index + 1)
         upcoming = next(remaining, None)
         while upcoming is not None:
@@ -2346,15 +2669,26 @@ class Harness:
             ):
                 message.pop("reasoning_content", None)
             if kind == "input" and "task_time" in entry:
-                message["content"] = f"task update {display_time(entry['task_time'])}: {message['content']}"
+                label = "Message" if agent.path == "/" else "task update"
+                message["content"] = f"{label} {display_time(entry['task_time'])}: {message['content']}"
             if entry["role"] == "user" and kind == "input" and entry.get("source") == "supervisor":
                 message["content"] = "Automated supervisor message:\n" + message["content"]
             if kind == "supervisor_note":
                 message["content"] = "Automated supervisor observation:\n" + message["content"]
             if kind == "task_delivery":
                 message["content"] = self.project_task_delivery(entry)
+            if (kind == "memory" and index_portfolio_parent and entry.get("source") == "/"
+                    and (version := entry.get("version")) is not None):
+                label = self.relative_agent_path(agent, "/")
+                message["content"] = f"Working memory from Agent {label}. {self.checkpoint_reference(label, version)}"
             if kind == "tool_image":
-                message["content"] = self.project_attachment_parts(entry["content"])
+                if agent.forced == "capacity_compact":
+                    message["content"] = (
+                        "The image from the preceding read is omitted in this capacity checkpoint. "
+                        "Keep its file and crop from the read receipt if still needed, and reopen it afterward."
+                    )
+                else:
+                    message["content"] = self.project_attachment_parts(entry["content"])
             if (kind == "process" and (release_start := entry.get("process_release_start")) is not None
                     and (launch := process_calls.get(entry.get("call_id")))):
                     message["content"] = self.project_process_exit(
@@ -2575,12 +2909,10 @@ class Harness:
 
     def discard_superseded_turn(self, agent, assistant, usage, started):
         state = self.work.states.get(agent.path)
-        invalid = any(entry.get("kind") == "work_confirmation_invalid" for entry in agent.pending)
-        if not invalid and not (state and state.stop):
+        if not (state and state.stop):
             return False
         usage.update(follow=False, work_ms=round((time.monotonic() - started) * 1000))
-        note = "The confirmation reply was superseded by new input" if invalid else "Tool execution superseded by stop"
-        self.append(agent, [row("_meta", note, kind="usage", usage=usage,
+        self.append(agent, [row("_meta", "Tool execution superseded by operator stop", kind="usage", usage=usage,
                                 model_reply=assistant, run_started_ms=agent.turn_started_ms)])
         agent.usage = usage
         return True
@@ -2599,6 +2931,38 @@ class Harness:
             self.work.deliver()
         return True
 
+    @staticmethod
+    def capacity_tool_projection(messages, window):
+        """Bound old tool payloads only for a tool-free recovery checkpoint."""
+        parts = context_parts(messages, [])
+        if parts.get("tool_call", 0) + parts.get("tool", 0) <= window:
+            return messages
+        # Keep recent evidence intact up to a shared character budget. Older
+        # excerpts retain protocol pairing, tool names, paths and result tails.
+        result = list(messages)
+        remaining = window // 8
+        for index in reversed(range(len(messages))):
+            message = messages[index]
+            if message["role"] == "tool" and isinstance(text := message.get("content"), str):
+                if len(text) > max(160, remaining):
+                    result[index] = {**message, "content": text[:80] + " …[excerpt]… " + text[-56:]}
+                else:
+                    remaining = max(0, remaining - len(text))
+            elif message.get("tool_calls"):
+                calls = []
+                for call in message["tool_calls"]:
+                    function = call["function"]
+                    args = function["arguments"]
+                    if len(args) > max(160, remaining):
+                        excerpt = json.dumps({"arguments_excerpt": args[:112]}, ensure_ascii=False)
+                        call = {**call, "function": {**function, "arguments": excerpt}}
+                    else:
+                        remaining = max(0, remaining - len(args))
+                    calls.append(call)
+                result[index] = {k: v for k, v in message.items() if k != RESPONSES_REPLAY}
+                result[index]["tool_calls"] = calls
+        return result
+
     def perform_turn(self, agent, messages, input_through, *, inspect=False, categories=None,
                      projected_user_rows=None, forced=None, cutoff=0):
         started = time.monotonic()
@@ -2608,7 +2972,35 @@ class Harness:
         try:
             route_options = ({"project": agent.path, "can_attempt": lambda: not self.turn_draining(agent.path) and not self.stop_event.is_set()}
                              if isinstance(self.model, RoutedModel) else {})
-            assistant, usage = self.model.complete(messages, tools, short_retry=short_retry, **route_options)
+            try:
+                assistant, usage = self.model.complete(messages, tools, short_retry=short_retry, **route_options)
+            except ModelError as exc:
+                if (forced or inspect or not tools or exc.code != "context_blocked"
+                        or not exc.overflow or exc.status is not None):
+                    raise
+                for message in reversed(messages):
+                    if message["role"] == "assistant":
+                        raise
+                    content = message.get("content")
+                    if isinstance(content, list) and any(part.get("type") == "image_url" for part in content):
+                        break
+                else:
+                    raise
+                tools = []
+                messages = [*messages, {"role": "user", "content":
+                    "Save a working checkpoint. Inspect the attached image for the current task and record "
+                    "what you can actually see, any uncertainty, and the file or crop needed to continue. "
+                    "Put the checkpoint directly in your response as plain text. Tools are unavailable."}]
+                if categories is not None:
+                    categories[len(messages) - 1] = "event"
+                with self.changed:
+                    if agent.last_request is not None:
+                        agent.last_request = [*agent.last_request, messages[-1]]
+                assistant, usage = self.model.complete(messages, tools, short_retry=short_retry, **route_options)
+                if exc.usage and (attempts := exc.usage.get("route_attempts")):
+                    usage["route_attempts"] = [*attempts, *usage.get("route_attempts", ())]
+                forced = "capacity_compact"
+                usage["checkpoint_kept_image"] = True
         except ModelError as exc:
             if exc.usage is not None:
                 exc.usage["context_parts"] = context_parts(messages, tools, categories)
@@ -2663,11 +3055,14 @@ class Harness:
         retained = []
         result = []
         workspace = WorkspaceTools(self, agent, task_cutoff=cutoff, single_call=len(calls) == 1)
-        ratio = (usage.get("prompt_tokens") or 0) / usage.get("context_window", self.model.window)
+        input_budget = usage.get("context_input_budget")
+        budget = input_budget or usage.get("context_window", self.model.window)
+        ratio = (usage.get("prompt_tokens") or 0) / budget
         result_budget = min(self.max_result_chars, 7000) if ratio >= self.hard else self.max_result_chars
         remaining = result_budget
         loaded_in_batch = set()
         images = []
+        image_call_id = None
         wait_for_event = False
         child_wait = False
         checkpoint_wait = False
@@ -2684,6 +3079,10 @@ class Harness:
                 with self.changed:
                     if (state := self.work.states.get(agent.path)) and state.stop:
                         raise ToolError("The current work is stopping.")
+                if name == "submit" and not self.submit_file_ops:
+                    raise ToolError("Submit is not enabled in this instance.")
+                if self.submit_file_ops and name in SUBMIT_FILE_OPS:
+                    raise ToolError(f"Use Submit to propose {name} and Agree in a subsequent generation.")
                 response = self.invoke(agent, workspace, call_id, name, args)
             except (OSError, ToolError, TypeError, ValueError, KeyError, re.error) as exc:
                 response = f"error: {exc}"
@@ -2731,11 +3130,14 @@ class Harness:
                 text = response.text
                 if response.image:
                     if ratio >= self.extreme:
-                        text += (" [The read-only context is too full to attach this image.]" if inspect else
-                                 " [Image deferred until after the context checkpoint. Read this file again afterward.]")
+                        notice = ("The read-only context is too full." if inspect else
+                                  "Read this file again after the context checkpoint.")
+                        text = f"Image not attached. Metadata only. {notice}\n{text}"
                     elif images:
-                        text += " [One image per tool batch. Read this file on its own to see it.]"
+                        text = ("Image not attached. Metadata only. Another read supplied this batch's image. "
+                                f"Read this file on its own to see it.\n{text}")
                     else:
+                        image_call_id = call_id
                         images.append({"type": "image_url", "image_url": {"url": response.image}})
                 response = text
             if remaining <= 0:
@@ -2749,8 +3151,9 @@ class Harness:
                 tool_meta["feedback"] = feedback
             result.append(row("tool", rendered, tool_call_id=call_id, name=name, **tool_meta))
         if images:
-            result.append(row("user", [{"type": "text", "text": "Image from the preceding read call:"}, *images],
-                              kind="tool_image"))
+            result.append(row("user", [{"type": "text",
+                                        "text": f"Image attached by read call {image_call_id}:"}, *images],
+                              kind="tool_image", image_read_call_id=image_call_id))
         agent.last_running_log_read = None if wait_on_log else running_log_read
         usage["work_ms"] = round((time.monotonic() - started) * 1000)
         with self.changed:
@@ -2763,7 +3166,7 @@ class Harness:
             checkpoint_wait_unavailable = False
             if checkpoint_wait and not (tool_failed or wait_for_event or wait_on_log):
                 state = self.work.states.get(agent.path)
-                wait_for_event = (not state or not state.tasks or agent.wake_at is not None
+                wait_for_event = (not state or not state.tasks or bool(agent.blocked_on) or agent.wake_at is not None
                                   or self.work.can_wait(agent))
                 checkpoint_wait_unavailable = not wait_for_event
             follow = bool(calls) and (tool_failed or not (wait_for_event or wait_on_log))
@@ -2772,6 +3175,8 @@ class Harness:
             assistant.pop("tool_calls", None)
             if retained:
                 assistant["tool_calls"] = retained
+            if not calls and assistant["content"] and (inspect or not self.work.active(agent.path)):
+                assistant["public_reply"] = True
             if retained or assistant["content"] or assistant.get("reasoning_content") or not usage["compacted"]:
                 result.insert(0, {**row("assistant", assistant["content"]), **assistant})
                 if native_replay is not None and not usage["compacted"]:
@@ -2781,7 +3186,12 @@ class Harness:
                     entry["compact_version"] = agent.summary_version
             result.append(row("_meta", "", kind="usage", usage=usage, run_started_ms=agent.turn_started_ms))
             if checkpoint_wait_unavailable:
-                detail = "Continue from the checkpoint, or schedule a reminder to check a concrete dependency."
+                detail = ("Choose a next action that could change the result. If an external decision or change "
+                          "is required, tell the owner what would unblock the work. Set a reminder only "
+                          "when there is a concrete dependency to check.")
+                if state and state.goal:
+                    detail += (" If you already reported the blocker and nothing changed, reply without tools "
+                               "to end the turn. The full goal stays open.")
                 dependencies = self.work.dependencies(agent)
                 if dependencies.get("paused_subagents"):
                     detail += " Paused children cannot wake you on their own. Inspect, resume, reassign, or withdraw their work."
@@ -2804,6 +3214,13 @@ class Harness:
                 self.receive(agent, "[EXTREME] The context is nearly full.",
                              "high", "harness", kind="context_extreme")
                 follow = True
+            elif (follow and not inspect and not usage["compacted"] and len(calls) == 1
+                  and calls[0][2] == "process" and agent.empty_process_checks == 3
+                  and not agent.empty_process_recovery_requested):
+                agent.forced = "compact"
+                self.receive(agent, "Repeated process checks found no running command. Save the goal, what is already "
+                             "usable, and one action or concrete dependency that would change the result.",
+                             "high", "harness", kind="tool_stalled")
             elif (focused or economic) and not usage["compacted"] and calls:
                 band = "degrade" if ratio >= self.hard else "economic" if economic else "focused"
                 next_step = {
@@ -2817,11 +3234,12 @@ class Harness:
                     next_step = "Finish your read-only answer from the evidence you have."
                 elif economic and (state := self.work.states.get(agent.path)):
                     note_chars = sum(len(note["content"]) for note in state.memories.values() if not note["period"])
-                    if note_chars >= PRIVATE_NOTE_INLINE_CHARS:
+                    if note_chars > self.note_inline_chars:
                         next_step += (f" Your private notes hold {note_chars:,} characters."
                                       " Large collections are indexed in the next checkpoint."
                                       " Review which notes still matter and keep active reminders.")
-                warning = f"[{band.upper()}] Last input was {current_tokens:,} tokens ({ratio:.0%} of the window). {next_step}"
+                basis = "input budget" if input_budget else "window"
+                warning = f"[{band.upper()}] Last input was {current_tokens:,} tokens ({ratio:.0%} of the {basis}). {next_step}"
                 kind = f"context_{band}"
                 if kind not in agent.context_bands:
                     agent.context_bands.add(kind)
@@ -2836,8 +3254,10 @@ class Harness:
         with self.changed:
             state = self.work.states.get(agent.path)
             request = state.commands[0] if forced == "work_compact" and state else {}
-            follow = forced == "compact" or (forced == "work_compact" and state is not None and
+            follow = forced in {"compact", "capacity_compact"} or (forced == "work_compact" and state is not None and
                      (not request.get("requested") or (bool(state.tasks) and not self.work.can_wait(agent))))
+            if forced == "pressure" and self.pressure_consumed_wake(agent, usage.get("input_through")):
+                follow = True
             usage.update(compacted=True, follow=follow, tool_calls=0,
                          work_ms=round((time.monotonic() - started) * 1000), checkpoint=forced)
             reasoning = {key: assistant[key] for key in ("reasoning_content", "reasoning_provider", REASONING_ROUTE)
@@ -2851,7 +3271,7 @@ class Harness:
                 self.work.finish_stop(agent, text, snapshot)
             else:
                 requester = request["issuer"] if request and request.get("requested") else None
-                version = self.compact(agent, text, snapshot, delivered_to=(requester,))
+                version = self.compact(agent, text, snapshot, delivered_to=(requester,), checkpoint=forced)
                 if requester in self.agents:
                     target = self.agents[requester]
                     label = self.relative_agent_path(target, agent.path)
@@ -2867,9 +3287,13 @@ class Harness:
         state = self.work.states.get(agent.path)
         if not state or not state.tasks or state.stop or inspect:
             return follow
-        if (calls or state.commands or any(task["id"] > cutoff for task in state.tasks)
-                or any(entry.get("priority") == "high" for entry in agent.pending)):
+        if calls or state.commands:
             agent.stop_confirmation = None
+            return follow
+        if any(task.get("updated_id", 0) > cutoff for task in state.tasks):
+            return follow
+        if not agent.stop_confirmation and (any(task["id"] > cutoff for task in state.tasks)
+                or any(entry.get("priority") == "high" for entry in agent.pending)):
             return follow
         dependencies = self.work.dependencies(agent)
         goal = state.goal
@@ -2903,12 +3327,25 @@ class Harness:
                            "reply itself and use no tools, including compact or memory. Your assignments and other "
                            "active Harness-held items stay open.")
             elif confirmation == "goal":
-                assignment_ids = ", ".join(f"#{task['id']}" for task in state.tasks)
-                prompt = (f"Your full goal (#{goal['id']}) stays open. Check the actual outcome before closing it. "
-                          f"To deliver the verified whole result, use only compact with all open IDs ({assignment_ids}) "
+                prompt = ("Your full goal stays open. Check the actual outcome before closing it. "
+                          "If the full outcome is verified, use only compact with goal_achieved=true "
                           "and give the entry point, evidence, and consequential limits. "
-                          "To deliver slices, select their IDs and continue the goal. "
-                          "If useful work remains, take the next concrete step.")
+                          "To deliver verified slices, select only their IDs. If useful work remains, take the next "
+                          "concrete step. If further progress depends on an external change, state the blocker and "
+                          "what would unblock it in your next reply, without tools. The reply saves your checkpoint "
+                          "and keeps the full goal open.")
+            elif agent.path == "/" and all(t["issuer"] is None for t in state.tasks):
+                initial = state.tasks[0]["task"]
+                latest = state.tasks[-1]
+                current = (latest.get("updates") or [{}])[-1].get("content", latest["task"])
+                focus = initial[:600] + ("\nLatest message: " + current[:600] if initial != current else "")
+                prompt = ("There are no active dependencies. Review the conversation, including corrections. "
+                          "A child's report is evidence for your work. Verify the result at the user's entry point. "
+                          "If material work remains, continue independently. If an external change is essential, "
+                          "use compact(blocked_on=...) to record what is missing. "
+                          "A second reply without tools ends the active conversation. Notes will be released. "
+                          "Only when the outcome is verified, answer in ordinary language. "
+                          + prompt_text("delivery") + "\nUser goal and updates (excerpts):\n" + focus)
             else:
                 assignment_ids = ", ".join(f"#{task['id']}" for task in state.tasks)
                 first, *updates = state.tasks
@@ -2928,16 +3365,18 @@ class Harness:
                           "Deliver this way only when every listed assignment is resolved. ")
                 if self.project_requires_goal(agent):
                     prompt += "These are slice assignments. The project needs a recorded full goal to finish. "
+                prompt += ("A checkpoint-only compact leaves assignments open. "
+                           "When all assignments are complete, deliver with a text reply and no tool calls. ")
                 if len(state.tasks) > 1:
-                    prompt += ('If only some assignments are ready, call compact with completed_task_ids '
-                               'for those IDs and include their acceptance evidence. ')
+                    prompt += ("To deliver only some assignments, call compact with completed_task_ids "
+                               "for those assignments and include their acceptance evidence. ")
                 prompt += (
                           "If you finished a slice and the larger outcome remains open, share the verified slice "
                           "with its owner and take the next independent step. Use a timer if a concrete external "
                           "condition needs rechecking.\n"
-                          "If ready to deliver, use no tools. Write the checkpoint as your own working memory "
-                          "for a future return to this directory. This is also the handoff to whoever assigned "
-                          "the work. " + prompt_text("delivery") +
+                          "If ready to deliver, send only the handoff as your next text reply. Praxis2 saves "
+                          "that reply as working memory and delivers it to whoever assigned the work. "
+                          + prompt_text("delivery") +
                           " Your assignments and all Harness-held notes will be "
                           "released on delivery. Carry forward any information from them you would need again.")
             if changed:
@@ -2948,7 +3387,11 @@ class Harness:
         text = assistant["content"].strip()
         snapshot = self.snapshot(agent)
         if dependencies or confirmation == "goal":
-            self.compact(agent, text, snapshot)
+            # One fresh reassessment is useful. Reconfirming the same external
+            # dependency indefinitely consumes inference without new evidence.
+            external = confirmation == "goal" and agent.confirmed_goal_waits >= 1
+            self.compact(agent, text, snapshot, checkpoint="goal_wait" if confirmation == "goal" else None,
+                         blocked_on="No new information after reassessment. Waiting for input." if external else None)
             return False
         snapshot["work"]["tasks"] = []
         self.work.finish(agent, "delivered", cutoff, text, snapshot)
@@ -2986,6 +3429,26 @@ class Harness:
                         next_due = min(next_due, recovery_due) if next_due is not None else recovery_due
                     self.changed.wait(None if next_due is None else max(0, next_due - time.monotonic()))
 
+    def dormant_dependencies(self, agent, states):
+        """An unrelated, pre-existing wait can mask a missing dispatch."""
+        since = agent.checkpoint_request_at
+        waiting = states[agent.path]["waiting_for"]
+        if (since is None or len(waiting) < 2 or not agent.summary_version
+                or any(m["due"] is not None for m in self.work.states[agent.path].memories.values())):
+            return []
+        names = []
+        for event in waiting:
+            if event["kind"] != "agent":
+                return []
+            path = event["path"]
+            if states[path]["status_reason"] not in {"timer", "dependency"}:
+                return []
+            state = self.work.states.get(path)
+            if not state or not state.tasks or any(t["time"] >= since for t in state.tasks):
+                return []
+            names.append(self.relative_agent_path(agent, path))
+        return names
+
     def schedule_unsourced_work(self):
         """Restore a wake only for open assignments with no live event source."""
         candidates = [agent for agent in self.agents.values()
@@ -3003,6 +3466,21 @@ class Harness:
         due = None
         now = time.monotonic()
         for agent in reversed(candidates):
+            if (agent.path not in ancestors and agent.path not in pending
+                    and (names := self.dormant_dependencies(agent, states))):
+                if agent.storage_retry_at > now:
+                    due = min(due, agent.storage_retry_at) if due is not None else agent.storage_retry_at
+                    continue
+                try:
+                    self.receive(agent, "Checkpoint saved. The only child wake sources are already waiting: "
+                                 + ", ".join(names) + ". Their open assignments predate the latest external input. "
+                                 "Checkpoint text alone does not create assignments.",
+                                 "high", "harness", kind="dependency_receipt")
+                except OSError:
+                    agent.storage_retry_at = now + DIRECTORY_CHECK_S
+                wake = agent.wake_at if agent.wake_at is not None else agent.storage_retry_at
+                due = min(due, wake) if due is not None else wake
+                continue
             if agent.path in ancestors or states[agent.path]["status_reason"] != "unscheduled":
                 continue
             ancestors.update(parent.path for parent in self.ancestors(agent))
@@ -3015,6 +3493,12 @@ class Harness:
             # Give the first recovery a turn immediately. Repeated non-progress
             # backs off independently of provider retry and survives a restart.
             delay = min(1800, 60 * 2 ** min(previous - 1, 5)) if previous else 0
+            # A confirmed external dependency already had a second decision turn.
+            # Allow one delayed reassessment. A second confirmation enters external_wait.
+            if (agent.summary_version and agent.summary_version > (agent.last_turn_row or 0)
+                    and agent.rows[agent.summary_version - 1].get("checkpoint") == "goal_wait"):
+                interval = 1800
+                delay = max(0, datetime.fromisoformat(agent.summary_time).timestamp() + interval - time.time())
             try:
                 self.receive(agent, "Your assignment is still open and nothing is scheduled to wake it. "
                              "Reassess the next step. Continue independently, resolve the dependency, "
@@ -3159,6 +3643,12 @@ class Harness:
                                    "progress and open work." if forced == "stop" else
                                    "Save what you need to remember when you resume. "
                                    "Keep your decisions, evidence, constraints, and unresolved work.")
+                    if forced == "capacity_compact":
+                        projected = self.capacity_tool_projection(messages, self.model.window)
+                        if projected is not messages:
+                            instruction += (" Older tool payloads may be excerpts. Preserve uncertainty and "
+                                            "use history to verify omitted details after resuming.")
+                            messages = projected
                     categories[len(messages)] = "event"
                     messages.append({"role": "user", "content": instruction +
                                      " Put the checkpoint directly in your response as plain text. Tools are unavailable."})
@@ -3204,6 +3694,9 @@ class Harness:
                                             retry_checkpoint=forced, input_through=input_through,
                                             run_started_ms=run_started_ms, usage=exc.usage, **deferred)])
                     return
+                capacity_checkpoint = (exc.overflow and exc.code == "context_blocked" and exc.status is None
+                                       and not forced and not inspect
+                                       and (agent.usage or {}).get("checkpoint") != "capacity_compact")
                 if exc.usage:
                     agent.usage = exc.usage
                 fresh_assignment = agent.assignment_index >= input_through
@@ -3213,13 +3706,17 @@ class Harness:
                             if route_wait and agent.last_turn_row is not None else {})
                 repeated_wait = (previous.get("route_wait") and previous.get("content") == str(exc)
                                  and previous.get("retry_checkpoint") == forced
-                                 and previous.get("capacity_available_at") == getattr(exc, "available_at", None))
+                                 and previous.get("capacity_available_at") == exc.available_at
+                                 and previous.get("route_wait_state") == exc.state
+                                 and previous.get("route_wait_detail") == exc.detail
+                                 and previous.get("route_wait_entry") == exc.entry)
                 transport_receipt = {}
                 if backoff:
                     if not repeated_wait:
                         agent.transport_faults += 1
                     delay = (max(0.1, exc.retry_at - time.time()) if isinstance(exc, RoutesWaiting)
                              else self.transport_retry_delay(agent))
+                    delay = max(delay, exc.retry_after or 0)
                     agent.transport_retry_at = time.monotonic() + delay
                     transport_receipt = {"transport_faults": agent.transport_faults,
                                          "transport_retry_epoch": time.time() + delay}
@@ -3230,7 +3727,11 @@ class Harness:
                     agent.transport_retry_at = 0.0
                     agent.faults += 1
                 retryable = backoff or (exc.retryable and agent.faults <= 4 and not exc.overflow)
-                if forced and not retryable:
+                if capacity_checkpoint:
+                    # Retry without tool schemas, using references for descendant checkpoints.
+                    agent.forced = "capacity_compact"
+                    self.schedule(agent, 0)
+                elif forced and not retryable:
                     agent.paused = True
                     agent.short_retry = False
                     if forced == "stop":
@@ -3294,8 +3795,12 @@ class Harness:
                     agent.paused = True
                     agent.short_retry = False
                 rejected = {"model_reply": exc.reply} if exc.reply else {}
-                if forced and retryable:
-                    rejected["retry_checkpoint"] = forced
+                if exc.overflow and agent.paused:
+                    rejected["context_blocked"] = True
+                    if forced == "capacity_compact":
+                        rejected["capacity_projection"] = 1
+                if capacity_checkpoint or (forced and retryable):
+                    rejected["retry_checkpoint"] = agent.forced
                 if repeated_wait:
                     # The previous durable receipt can resume scheduling after a restart.
                     # The live timer carries the later check without another trajectory row.
@@ -3367,6 +3872,10 @@ class Harness:
                         "agent_message_row": agent.last_agent_message_row,
                         "route": agent.last_model_route,
                     }
+                    if agent.capacity_checkpoint_row is not None:
+                        project["capacity_checkpoint_row"] = agent.capacity_checkpoint_row
+                    if agent.context_blocked:
+                        project["context_blocked"] = True
                     if state is not None and (goal := state.goal) is not None:
                         project["goal_task_id"] = goal["id"]
                     projects[name.lstrip("/") or "."] = project
@@ -3459,6 +3968,9 @@ class Harness:
                                "pending": len(agent.pending), "paused": agent.paused,
                                "before_compact": before, "since_compact": after,
                                "timing": timing,
+                               "conversation_rows": len(agent.conversation_rows),
+                               "last_goal_commit": agent.project_completion_commit,
+                               "blocked_on": agent.blocked_on,
                                "wake_in_s": None if agent.wake_at is None else max(0, round(agent.wake_at - now)),
                                "model_retry_at": (wall / 1000 + agent.transport_retry_at - now
                                                   if agent.transport_retry_at > now else None),
@@ -3481,6 +3993,8 @@ class Harness:
                     "revision": self.revision, "agents": states, "scheduling_held": self.hold_reason is not None,
                     "scheduling_projects": [path.lstrip("/") or "." for path in sorted(self.scheduling_projects)],
                     "scheduling_hold_reason": self.hold_reason,
+                    "project_scope_persistent": self.project_scope_state is not None,
+                    "project_completion_marker_required": self.require_project_completion_marker,
                     "processes": processes}
 
     def workspace_overview(self, overview):

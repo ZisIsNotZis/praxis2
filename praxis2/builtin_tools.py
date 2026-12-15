@@ -77,6 +77,7 @@ class Replacement(TypedDict):
 
 class Assignment(TypedDict):
     path: str
+    clarify_task_id: NotRequired[Annotated[int, {"description": "Append task text to this open assignment without starting another. Use alone."}]]
     task: NotRequired[str]
     reason: NotRequired[BriefReason]
     state: NotRequired[Literal["run", "compact", "decommission", "withdraw"]]
@@ -219,6 +220,27 @@ def crop_image(raw, region, format_name):
         raise ToolError("Unable to decode the image region. Use a valid image of the named format.") from None
 
 
+def preview_image(raw, format_name, longest_side):
+    try:
+        from PIL import Image  # pyright: ignore[reportMissingImports]
+    except ImportError:
+        raise ToolError("Install the Pillow dependency to preview an image.") from None
+    try:
+        with Image.open(BytesIO(raw), formats=[format_name]) as image:
+            if image.width * image.height > IMAGE_ATTACHMENT_PIXELS:
+                raise ToolError("The source image exceeds 16 million pixels. Use a smaller copy.")
+            source_size = image.size
+            image.thumbnail((longest_side, longest_side), Image.Resampling.LANCZOS)
+            image = image.convert("RGBA")
+        preview = Image.new("RGB", image.size, "white")
+        preview.paste(image, mask=image.getchannel("A"))
+        with BytesIO() as attachment:
+            preview.save(attachment, format="JPEG", quality=80)
+            return attachment.getvalue(), source_size, preview.size
+    except (OSError, SyntaxError, ValueError, Image.DecompressionBombError):
+        raise ToolError("Unable to decode the image preview. Use a valid image of the named format.") from None
+
+
 def checkpoint_text(value):
     if value is None:
         return None
@@ -294,8 +316,9 @@ def decode_text(data, file, *, editing=False):
     return text, bom, encoding
 
 
-def write_atomic(path, content, before=None, *, compare=False):
-    path.parent.mkdir(parents=True, exist_ok=True)
+def write_atomic(path, content, before=None, *, compare=False, create_parents=True):
+    if create_parents:
+        path.parent.mkdir(parents=True, exist_ok=True)
     mode = stat.S_IMODE(path.stat().st_mode) if path.exists() else None
     file, temporary = tempfile.mkstemp(dir=path.parent, prefix=".praxis2-write-")
     try:
@@ -310,7 +333,7 @@ def write_atomic(path, content, before=None, *, compare=False):
         Path(temporary).unlink(missing_ok=True)
 
 
-def command(argv, cwd, *, timeout=20, env=None, accepted=(0,), input_data=None):
+def command(argv, cwd, *, timeout=20, env=None, accepted=(0,), input_data=None, diagnostics=None):
     try:
         if input_data is None:
             result = subprocess.run(argv, cwd=cwd, env=env, shell=False, stdin=subprocess.DEVNULL,
@@ -323,6 +346,9 @@ def command(argv, cwd, *, timeout=20, env=None, accepted=(0,), input_data=None):
     if result.returncode not in accepted:
         detail = result.stderr.decode("utf-8", errors="replace").strip()
         raise ToolError(detail[:1000] or f"exit status {result.returncode}")
+    if diagnostics is not None and result.returncode not in (0, 1):
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        diagnostics.append(detail[:1000] or f"exit status {result.returncode}")
     return result.stdout.decode("utf-8", errors="replace")
 
 
@@ -466,7 +492,7 @@ class WorkspaceTools:
                 continue
             yield path
 
-    def select(self, globs, include_hidden, include_ignored):
+    def select(self, globs, include_hidden, include_ignored, *, copy_files=False):
         if (not isinstance(globs, (list, tuple)) or not globs
                 or any(not isinstance(item, str) or not item for item in globs)):
             raise ToolError('Provide paths or globs as a nonempty array, for example globs=["src/*.py"].')
@@ -482,8 +508,13 @@ class WorkspaceTools:
                     continue
                 patterns.append(PurePosixPath(pattern).parts)
             else:
-                self.resolve(glob, existing=True)
-                exact.append(self.base / glob)
+                candidate = self.base / glob
+                read_only = copy_files and candidate.is_file()
+                resolved = self.resolve(glob, existing=True, read_only=read_only)
+                if read_only and (not candidate.is_relative_to(self.base)
+                                  or not resolved.is_relative_to(self.base)):
+                    raise ToolError("Copy source is outside the Agent's directory.")
+                exact.append(candidate)
         matches = exact
         if patterns:
             def matches_pattern(parts, pattern):
@@ -560,7 +591,12 @@ class WorkspaceTools:
                         children.append((child, 0 if is_ignored else 1 if is_hidden else 2,
                                          child.is_dir() and not child.is_symlink()))
                     if level == 0 and not children and depth != 0:
-                        return "(empty directory)" if not candidates else "(no entries visible with these filters; try include_hidden=true or include_ignored=true)"
+                        if not candidates:
+                            return "(empty directory)"
+                        if active_filters:
+                            options = ", ".join(sorted(active_filters))
+                            return f"(no entries visible with these filters; use {options})"
+                        return "(no entries visible)"
                     dirs = sum(item[2] for item in children)
                     info = f"{len(children) - dirs} files, {dirs} dirs"
                     if filtered:
@@ -581,7 +617,10 @@ class WorkspaceTools:
 
     def read(self, file: str, ranges: list[LineRange] | None = None, line_numbers: bool | None = None,
              offset=None, limit: Size | None = None, fingerprint: bool = False,
-             byte_offset=None, byte_limit=None, start=None, end=None, image_region: list[Size] | None = None):
+             byte_offset=None, byte_limit=None, start=None, end=None, image_region: list[Size] | None = None,
+             image_preview: Annotated[int, {"minimum": 64, "maximum": 1024,
+                                            "description": "Preview the whole image as JPEG at this maximum side in pixels. "
+                                                           "Use an exact crop when details matter."}] | None = None):
         """See praxis2/tools/read/TOOL.md."""
         if (isinstance(ranges, list) and len(ranges) == 2
                 and all(bound is None or type(bound) is int for bound in ranges)):
@@ -594,6 +633,12 @@ class WorkspaceTools:
         if image_region is not None and (fingerprint or any(option is not None for option in
                 (ranges, line_numbers, offset, limit, byte_offset, byte_limit, start, end))):
             raise ToolError("Use image_region by itself, without fingerprinting or text and byte ranges.")
+        if image_preview is not None:
+            if type(image_preview) is not int or not 64 <= image_preview <= 1024:
+                raise ToolError("Preview longest side must be an integer from 64 to 1024.")
+            if fingerprint or any(option is not None for option in
+                    (image_region, ranges, line_numbers, offset, limit, byte_offset, byte_limit, start, end)):
+                raise ToolError("Use image_preview without a crop, fingerprint, or text and byte ranges.")
         path = self.resolve(file, existing=True, records=True, read_only=True)
         info = path.stat()
         if stat.S_ISDIR(info.st_mode):
@@ -612,8 +657,8 @@ class WorkspaceTools:
             return f"{file} ({after.st_size} bytes, SHA-256 {digest})"
         process_log = self.agent.is_process_log(path) or path in self.agent.process_logs
         kind = mimetypes.guess_type(path.name)[0]
-        if image_region is not None and kind not in IMAGE_FORMATS:
-            raise ToolError("image_region requires a PNG, JPEG, WebP or GIF file.")
+        if (image_region is not None or image_preview is not None) and kind not in IMAGE_FORMATS:
+            raise ToolError("Image crops and previews require a PNG, JPEG, WebP or GIF file.")
         if byte_offset is not None or byte_limit is not None:
             if any(option is not None for option in (ranges, offset, limit, line_numbers, start, end)):
                 raise ToolError("Use byte offsets or line ranges.")
@@ -631,6 +676,12 @@ class WorkspaceTools:
                     raise ToolError("The PNG crop exceeds the 2 MB attachment limit. Reduce the area or zoom.")
                 kind = "image/png"
                 description += f"\nPNG region {image_region} ({len(raw)} bytes, SHA-256 {hashlib.sha256(raw).hexdigest()})"
+            if image_preview is not None:
+                raw, source_size, preview_size = preview_image(raw, IMAGE_FORMATS[kind], image_preview)
+                kind = "image/jpeg"
+                description += (f"\nJPEG preview {preview_size[0]}×{preview_size[1]}px from "
+                                f"{source_size[0]}×{source_size[1]}px; transparency shown on white "
+                                f"({len(raw)} bytes, SHA-256 {hashlib.sha256(raw).hexdigest()})")
             if getattr(self.engine.model, "official", False) and raw.startswith(b"\x89PNG\r\n\x1a\n"):
                 if len(raw) < 24 or raw[12:16] != b"IHDR":
                     raise ToolError("Invalid PNG header. Regenerate the image before reading it.")
@@ -638,7 +689,7 @@ class WorkspaceTools:
                 if max(width, height) > 8192:
                     raise ToolError(f"PNG is {width}×{height}px. DeepSeek accepts at most 8192px on either side. "
                                     "Use a viewport screenshot or crop the relevant area.")
-            if image_region is None:
+            if image_region is None and image_preview is None:
                 validate_image(raw, IMAGE_FORMATS[kind])
             encoded = base64.b64encode(raw).decode("ascii")
             return ToolResult(description, f"data:{kind};base64,{encoded}")
@@ -838,16 +889,20 @@ class WorkspaceTools:
             args.extend(["--max-count", str(limit + 1)])
         args.extend(["--", pattern])
         output = []
+        diagnostics = []
         line_count = 0
         for index in range(0, min(len(paths), max_files), 20):
             batch = paths[index:min(index + 20, max_files)]
             names = [Path(os.path.relpath(p, self.base)).as_posix() for p in batch]
-            matches = command(args + names, self.base, accepted=(0, 1))
+            matches = command(args + names, self.base, accepted=(0, 1, 2), diagnostics=diagnostics)
             output.append(matches)
             line_count += matches.count("\n")
             if limit and line_count > limit:
                 break
-        text = "".join(output).strip() or "(no matches)"
+        text = "".join(output).strip()
+        if diagnostics and not text:
+            raise ToolError(diagnostics[0])
+        text = text or "(no matches)"
         hint = "Narrow the directory or globs, or read the indicated matching file."
         if limit:
             lines = text.splitlines(keepends=True)
@@ -858,6 +913,8 @@ class WorkspaceTools:
         if len(paths) > max_files:
             text += f"\n[searched at most {max_files} files. Narrow the directory or globs.]"
         notice = f"[Skipped missing paths: {', '.join(missing)}]\n" if missing else ""
+        if diagnostics:
+            notice += f"[Search incomplete: {diagnostics[0]}]\n"
         return notice + limit_text(text, 0, hint=hint)
 
     def history_rows(self):
@@ -896,11 +953,12 @@ class WorkspaceTools:
                 return limit_text(note["content"], limit, chars=0, hint="Omit limit to read the full note.")
 
         if agent_path is not None or checkpoint_version is not None:
-            if agent_path is None or type(checkpoint_version) is not int or checkpoint_version < 1:
-                raise ToolError("Provide an Agent path and a positive checkpoint version.")
+            if agent_path is None or (checkpoint_version is not None and
+                                      (type(checkpoint_version) is not int or checkpoint_version < 1)):
+                raise ToolError("Provide an Agent path and, for a fixed checkpoint, a positive version.")
             if pattern or any(option is not None for option in (task_id, since, until, context_before,
                                                                  context_after)) or max_columns != 1000:
-                raise ToolError("Use a checkpoint lookup without search filters.")
+                raise ToolError("Use agent_path without search filters. Omit limit for the full checkpoint.")
             if limit is not None and (type(limit) is not int or limit < 0):
                 raise ToolError("Use a nonnegative history limit.")
             with self.engine.changed:
@@ -908,18 +966,22 @@ class WorkspaceTools:
                 peer = next((member for member in self.engine.visible_agents(self.agent) if member.path == path), None)
                 if peer is None:
                     raise ToolError("That Agent is outside your visible context.")
-                if checkpoint_version <= len(peer.rows):
-                    checkpoint = peer.rows[checkpoint_version - 1]
-                    if checkpoint["role"] == "compact" and checkpoint.get("version") == checkpoint_version:
-                        return limit_text(checkpoint["content"], limit, chars=0,
+                version = peer.summary_version if checkpoint_version is None else checkpoint_version
+                if version is None:
+                    raise ToolError("This Agent has no saved checkpoint.")
+                if version <= len(peer.rows):
+                    checkpoint = peer.rows[version - 1]
+                    if checkpoint["role"] == "compact" and checkpoint.get("version") == version:
+                        text = limit_text(checkpoint["content"], limit, chars=0,
                                           hint="Omit limit to read the full checkpoint.")
-            raise ToolError("No saved checkpoint at that version.")
+                        return f"Checkpoint version {version}\n\n{text}" if checkpoint_version is None else text
+            raise ToolError("No saved checkpoint at that version. Omit checkpoint_version to read the latest.")
 
         if task_id is not None:
             if type(task_id) is not int or task_id < 1:
                 raise ToolError("Use a positive assignment ID.")
             if pattern or any(option is not None for option in (since, until, context_before, context_after)):
-                raise ToolError("Use task_id with an optional limit and without date, pattern, or context filters.")
+                raise ToolError("Use task_id with an optional limit and without date, pattern, or context filters. Omit limit for the full result.")
             if limit is not None and (type(limit) is not int or limit < 0):
                 raise ToolError("Use a nonnegative history limit.")
             with self.engine.changed:
@@ -973,7 +1035,11 @@ class WorkspaceTools:
             if row_index < first_page and not older:
                 break
             when = datetime.fromisoformat(entry["time"]).timestamp()
-            prefix = f"{entry['time']} | {entry['role']} | "
+            role = entry["role"]
+            # A matching line can be arbitrarily far from the checkpoint header.
+            if entry.get("kind") == "memory" and entry.get("source_relative"):
+                role = f"peer checkpoint {json.dumps(entry['source_relative'], ensure_ascii=False)}"
+            prefix = f"{entry['time']} | {role} | "
             content = self.engine.display_text(entry)
             width = min(max_columns, TOOL_OUTPUT_CHARS - len(prefix) - 2)
             for line in reversed(content.splitlines() or [""]):
@@ -1058,7 +1124,16 @@ class WorkspaceTools:
                 paths.extend(":(exclude,literal)" + self.relative(child.directory)
                              for child in self.engine.agents.values()
                              if not self.engine.work.retired(child.path) and self.engine.owner_parent(child) == self.agent.path)
-        return self.run_git([*args, "--", *paths], limit, cwd=cwd)
+        try:
+            return self.run_git([*args, "--", *paths], limit, cwd=cwd)
+        except ToolError as exc:
+            if not isinstance(exc.__cause__, subprocess.TimeoutExpired):
+                raise
+            raise ToolError(
+                f"Git {args[0]} timed out for {target}. "
+                "If you know which files matter, retry with a specific file or smaller directory. "
+                "A scoped result only covers the selected path."
+            ) from exc
 
     def git_status(self, path=None):
         return self.git_scoped(["status", "--short", "--branch"], path)
@@ -1081,8 +1156,12 @@ class WorkspaceTools:
             args.extend(["--end-of-options", ref])
         return self.git_scoped(args, path, limit)
 
-    def git_show(self, ref="HEAD", path=None, stat=False, limit=500):
-        args = ["show", "--no-ext-diff", "--no-textconv"] + (["--stat"] if stat else [])
+    def git_show(self, ref="HEAD", path=None, stat=False, limit=500, context=None):
+        args = ["show", "--no-ext-diff", "--no-textconv"]
+        if stat:
+            args.append("--stat")
+        elif context is not None:
+            args.append(f"--unified={context}")
         return self.git_scoped([*args, "--end-of-options", ref], path, limit)
 
     def git_blame(self, path, start=None, end=None, limit=500):
@@ -1324,7 +1403,7 @@ class WorkspaceTools:
         return "\n".join(results) or "(no matches)"
 
     def transfer(self, globs, destination, recursive, overwrite, hidden, ignored, moving):
-        sources = self.select(globs, hidden, ignored)
+        sources = self.select(globs, hidden, ignored, copy_files=not moving)
         dest = self.resolve(destination)
         into = destination.endswith(("/", "\\")) or dest.is_dir()
         if len(sources) > 1 and not into:
@@ -1341,8 +1420,10 @@ class WorkspaceTools:
                     raise ToolError("Invalid source or destination.")
                 if target.exists() and not overwrite and not (source.is_dir() and target.is_dir() and recursive):
                     raise ToolError(f"destination exists: {self.relative(target)}")
+                excluded = set()
                 if source.is_dir():
-                    excluded = ignored_copy_entries(source) if not moving and not ignored else set()
+                    if not moving and not ignored:
+                        excluded = ignored_copy_entries(source)
                     for directory, dirs, files in os.walk(source):
                         parent = Path(directory)
                         names = [name for name in dirs + files if parent / name not in excluded]
@@ -1376,7 +1457,10 @@ class WorkspaceTools:
                         shutil.move(source, target)
                     else:
                         shutil.copy2(source, target)
-                output.append(f"{'moved' if moving else 'copied'} {self.relative(source)} -> {self.relative(target)}")
+                receipt = f"{'moved' if moving else 'copied'} {self.relative(source)} -> {self.relative(target)}"
+                if excluded:
+                    receipt += f" (skipped {len(excluded)} Git-ignored paths)"
+                output.append(receipt)
             except (OSError, ToolError) as exc:
                 output.append(f"error: {exc}")
         return "\n".join(output) or "(no matches)"
@@ -1393,7 +1477,8 @@ class WorkspaceTools:
 
 
     def process(self, name: str | None = None, argv: list[str] | None = None, path: str | None = None,
-                action: ProcessAction | None = None,
+                action: Annotated[ProcessAction | None, {"description": "Null or omitted selects spawn with argv, otherwise status. "
+                                                                       "To stop a named command, explicitly choose interrupt or kill."}] = None,
                 *, call_id, reason: BriefReason = "",
                 wait_for_event: Annotated[bool, {"description": "Yield after this batch when you need a finite "
                                                   "command's exit result. For a server or preview, leave false and "
@@ -1409,9 +1494,11 @@ class WorkspaceTools:
         return self.engine.processes.invoke(self.agent, call_id, self, name=name, argv=argv, path=path,
                                             action=action, reason=reason, wait_for_event=wait_for_event, **options)
 
-    def schedule_projects(self, projects: list[str] | None = None, *, reason: BriefReason = ""):
+    def schedule_projects(self, projects: list[str] | None = None, *, reason: BriefReason = "",
+                          add: list[str] | None = None, remove: list[str] | None = None):
         """See praxis2/tools/schedule_projects/TOOL.md."""
-        return json.dumps(self.engine.schedule_projects(self.agent, projects, reason), ensure_ascii=False)
+        return json.dumps(self.engine.schedule_projects(self.agent, projects, reason, add=add, remove=remove),
+                          ensure_ascii=False)
 
     def tasks(self, tasks: list[Assignment],
               own_memory: Annotated[str | None, {"description": "Replaces your own entire checkpoint. "
@@ -1456,22 +1543,53 @@ class WorkspaceTools:
         return f"Memory {name.strip()} {action}." + released
 
     def compact(self, compact: str, reason: BriefReason = "", *, wait_for_event: bool = False,
-                completed_task_ids: list[int] | None = None, completion_commit: str | None = None):
+                completed_task_ids: list[int] | None = None, completion_commit: str | None = None,
+                goal_achieved: bool = False, blocked_on: str | None = None,
+                progress: str | None = None):
         """See praxis2/tools/compact/TOOL.md."""
         summary = checkpoint_text(compact)
+        if progress is not None and (not isinstance(progress, str) or not progress.strip() or len(progress) > 1200):
+            raise ToolError("Give a short progress update of 1–1,200 characters.")
+        if type(goal_achieved) is not bool:
+            raise ToolError("goal_achieved must be boolean.")
         if summary is None or type(wait_for_event) is not bool:
             raise ToolError("compact requires nonempty working memory of at most 32,000 characters.")
         with self.engine.changed:
             snapshot = self.engine.snapshot(self.agent)
+            state = self.engine.work.states.get(self.agent.path)
+            if blocked_on is not None:
+                if not isinstance(blocked_on, str) or not blocked_on.strip() or len(blocked_on) > 800:
+                    raise ToolError("Describe the external change needed to resume in 1–800 characters.")
+                if (not state or not state.tasks or not self.single_call or goal_achieved
+                        or completion_commit is not None or completed_task_ids is not None):
+                    raise ToolError("Record a blocker alone for an open outcome, without declaring delivery.")
+                if self.engine.work.dependencies(self.agent):
+                    raise ToolError("Resolve active dependencies or wait for their events before yielding externally.")
+                if self.agent.pending or (self.task_cutoff is not None and any(
+                        t.get("updated_id", t["id"]) > self.task_cutoff for t in state.tasks)):
+                    raise ToolError("New information arrived. Reassess the blocker after reading it.")
+                self.engine.compact(self.agent, summary, snapshot, reason=reason,
+                                    checkpoint="external_wait", blocked_on=blocked_on.strip(), progress=progress)
+                return True
+            if goal_achieved and completed_task_ids is None:
+                if not state or not state.goal:
+                    raise ToolError("There is no open full project goal. Report the verified outcome in plain text.")
+                # All-or-nothing selection still passes through the normal revision,
+                # dependency and publication checks in finish_selected.
+                completed_task_ids = [t["id"] for t in state.tasks]
             if completed_task_ids is None:
                 if completion_commit is not None:
                     raise ToolError("Provide completed_task_ids with completion_commit.")
-                self.engine.compact(self.agent, summary, snapshot, reason=reason)
+                self.engine.compact(self.agent, summary, snapshot, reason=reason, progress=progress)
             else:
                 cutoff = self.engine.work.sequence if self.task_cutoff is None else self.task_cutoff
                 return self.engine.work.finish_selected(self.agent, completed_task_ids, cutoff, summary, snapshot,
                                                         reason, single_call=self.single_call,
-                                                        completion_commit=completion_commit)
+                                                        completion_commit=completion_commit,
+                                                        goal_achieved=goal_achieved, progress=progress)
+
+    def submit(self, compact: str | None = None, ops: list[dict] | None = None, reason: BriefReason = ""):
+        return self.engine.submit(self, compact, ops, reason)
 
     def feedback(self, name: Annotated[str, {"maxLength": FEEDBACK_NAME_LIMIT}],
                  content: Annotated[str, {"maxLength": FEEDBACK_LIMIT}], reason: BriefReason = "",
@@ -1503,6 +1621,8 @@ def annotation_schema(annotation):
         return result
     if get_origin(annotation) is list:
         return schema("array", items=annotation_schema(get_args(annotation)[0]))
+    if annotation is dict:
+        return schema("object")
     if is_typeddict(annotation):
         props = {name: annotation_schema(value) for name, value in annotation.__annotations__.items()}
         return schema("object", properties=props, required=[name for name in props if name in annotation.__required_keys__],
@@ -1569,4 +1689,5 @@ TOOL_FUNCTIONS = (
     WorkspaceTools.git, WorkspaceTools.write, WorkspaceTools.edit, WorkspaceTools.delete,
     WorkspaceTools.move, WorkspaceTools.copy, WorkspaceTools.process, WorkspaceTools.schedule_projects,
     WorkspaceTools.tasks, WorkspaceTools.message_parent, WorkspaceTools.memory, WorkspaceTools.compact,
+    WorkspaceTools.submit,
 )

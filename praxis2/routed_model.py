@@ -52,7 +52,6 @@ class RoutedModel:
     model = "entries"
     mode = "keep"
     replay = "native"
-    window = 128_000
     official = False
 
     def __init__(self, router, workspace=""):
@@ -63,6 +62,11 @@ class RoutedModel:
         self._balance_lock = threading.Lock()
         self._balances_at = 0.0
         self._credential_mtimes = self._credential_snapshot()
+
+    @property
+    def window(self):
+        windows = {route.model.window for route in self.router.routes.values() if hasattr(route.model, "window")}
+        return next(iter(windows)) if len(windows) == 1 else 128_000
 
     def spending_holds(self):
         if self.paid_retry_at is None or (retry_at := self.paid_retry_at()) is None:
@@ -225,6 +229,7 @@ class RoutedModel:
         attempts = []
         excluded = set()
         last_detail, last_entry = None, None
+        overflow = None
         while True:
             if can_attempt is not None and not can_attempt():
                 raise RoutesWaiting(time.time(), attempts, draining=True)
@@ -233,6 +238,9 @@ class RoutedModel:
                                            disabled=self.disabled_paid_routes(project))
             route = selection.route
             if route is None:
+                if overflow is not None and last_detail is None:
+                    overflow.usage = {**(overflow.usage or {}), "route_attempts": attempts}
+                    raise overflow
                 raise self.waiting(selection, attempts, detail=last_detail, entry=last_entry)
             excluded.add(route.label)
             begin_wall = time.time()
@@ -260,6 +268,18 @@ class RoutedModel:
                         exc.retryable = False
                         exc.usage = {**(exc.usage or {}), "route_attempts": attempts}
                         raise
+                    if exc.overflow:
+                        # Capacity is a property of this request, not an unhealthy account.
+                        overflow = exc
+                        continue
+                    if exc.output_limited or exc.empty_reply:
+                        # The endpoint answered. Let the harness adapt the next turn.
+                        self.router.success(route.label)
+                        if exc.usage and not getattr(route.model, "official", False):
+                            self._record_usage(route, exc.usage, begin_wall)
+                        exc.usage = {**(exc.usage or {}), "route": route.label,
+                                     "context_window": route.model.window, "route_attempts": attempts}
+                        raise
                     state = failure_state(exc)
                     key = None
                     if callable(getattr(route.model, "key", None)):
@@ -273,7 +293,8 @@ class RoutedModel:
                     if isinstance(retry_after, (int, float)) and isfinite(retry_after) and retry_after > 0:
                         retry_at = time.time() + (retry_after if backoff else max(retry_after, RETRY_COOLDOWN_S))
                     self.router.cooldown(route.label, retry_at, backoff=backoff,
-                                         reason=exc.code or type(exc).__name__, state=state, detail=detail)
+                                         reason=exc.code or type(exc).__name__, state=state, detail=detail,
+                                         transport=isinstance(exc, ModelTransportError) and not exc.account_limited)
                     last_detail, last_entry = detail, route.label
                     continue
                 self.observe(route.label, usage.get("quota_windows") or [])

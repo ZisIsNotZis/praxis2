@@ -4,7 +4,6 @@ import json
 import logging
 import os
 import re
-import sqlite3
 import threading
 import time
 from contextlib import suppress
@@ -34,7 +33,9 @@ def task_text(task, *, include_time=True):
     prefix = f"task update {display_time(task['time'])}: " if include_time and task.get("time") else ""
     reason = f"\nReason: {task['reason']}" if task.get("reason") else ""
     scope = "Full goal: " if task.get("goal") else ""
-    return prefix + scope + task["task"] + reason
+    updates = "".join(f"\n{display_time(u['time'])} {u['source']}: {u['content']}"
+                      for u in task.get("updates", ()))
+    return prefix + scope + task["task"] + reason + updates
 
 
 def timer_started_at(memory):
@@ -51,6 +52,7 @@ class WorkState:
     directory_missing: bool = False
     brief_only: bool = False
     delegations: list = field(default_factory=list)
+    pending_ops: list = field(default_factory=list)
 
     def __post_init__(self):
         # The first release allowed multiple goal markers in a directory.
@@ -105,7 +107,7 @@ class Work:
                 if target in self.states:
                     continue
                 self.states[target] = WorkState(
-                    tasks=[{key: reference[key] for key in ("id", "task", "issuer", "reason", "time", "goal")
+                    tasks=[{key: reference[key] for key in ("id", "task", "issuer", "reason", "time", "goal", "updated_id")
                             if key in reference}],
                     directory_missing=bool(reference.get("directory_missing")),
                 )
@@ -178,6 +180,7 @@ class Work:
                 current.retired = restored.retired
                 current.brief_only = restored.brief_only
                 current.delegations = restored.delegations
+                current.pending_ops = restored.pending_ops
         self.synthetic.discard(path)
 
     @staticmethod
@@ -201,9 +204,7 @@ class Work:
 
     def save(self, paths=None):
         """Commit affected states and the pending events."""
-        names = set(self.states if paths is None else paths)
-        if paths is None:
-            names |= set(self.stores)
+        names = dict.fromkeys((*self.states, *self.stores) if paths is None else paths)
         state_writes = {}
         for name in names:
             if name in self.synthetic and (name not in self.engine.agents or
@@ -213,6 +214,10 @@ class Work:
             if store is None:
                 continue
             state = self.states.get(name)
+            if (name != "/" and state and state.directory_missing
+                    and self.directory_is_missing(store.path.parent) is True):
+                # The issuer's reference records the absence; do not recreate the recipient.
+                continue
             if state is None:
                 states = {}
                 deleted = {"/"} if "/" in store.state_keys else set()
@@ -224,6 +229,8 @@ class Work:
                     data.pop("directory_missing")
                 if not state.brief_only:
                     data.pop("brief_only")
+                if not state.pending_ops:
+                    data.pop("pending_ops")
                 directory = self.engine.agents[name].directory if name in self.engine.agents else self.engine.root / name.lstrip("/")
                 states = {"/": self.map_state(data, lambda key, base=directory: self.stored_path(key, base))}
                 deleted = set()
@@ -231,6 +238,9 @@ class Work:
         event_writes = {}
         for event in self.outbox:
             store = self._store_for(event["path"]) or self.store
+            if store is not self.store and self.directory_is_missing(store.path.parent) is not False:
+                # Keep accepting events for other Agents while this recipient is unavailable.
+                store = self.store
             directory = store.path.parent.parent
             event_writes.setdefault(id(store), (store, []))[1].append(
                 self.map_event(event, lambda key, base=directory: self.stored_path(key, base)))
@@ -246,13 +256,12 @@ class Work:
             store.save(self.sequence, states, deleted, events)
         for store in self.stores.values():
             if id(store) not in writes and store.event_ids:
-                store.save(self.sequence, {}, set(), [])
+                if self.directory_is_missing(store.path.parent) is False:
+                    store.save(self.sequence, {}, set(), [])
         self.engine.revision += 1
         self.engine.changed.notify_all()
 
     def close(self):
-        for store in self.stores.values():
-            store.close()
         self.stores.clear()
 
     def load_memory(self, agent):
@@ -305,6 +314,16 @@ class Work:
             self.reminders.pop(agent.path, None)
         if event is not None:
             self.deliver_event(agent, event)
+
+    def set_pending_ops(self, agent, ops):
+        state = self.states.setdefault(agent.path, WorkState())
+        previous = state.pending_ops
+        state.pending_ops = ops
+        try:
+            self.save((agent.path,))
+        except BaseException:
+            state.pending_ops = previous
+            raise
 
     def next_id(self):
         self.sequence += 1
@@ -511,6 +530,54 @@ class Work:
         self.deliver()
         return accepted
 
+    def clarify_assignment(self, parent, target, identifier, clarification, reason):
+        state = self.states.get(target.path)
+        if (type(identifier) is not int or not state or state.retired or state.stop
+                or state.directory_missing or target.parent != parent.path):
+            raise ToolError("Choose an open assignment in a direct child with available work records.")
+        task = next((item for item in state.tasks
+                     if item["id"] == identifier and item["issuer"] == parent.path), None)
+        if task is None:
+            raise ToolError("Choose an open assignment you issued to this child.")
+        if not isinstance(clarification, str) or not clarification.strip():
+            raise ToolError("Give the clarification in task text.")
+        detail = clarification.strip()
+        if reason:
+            detail += f"\nReason: {reason}"
+        addition = f"\n\nClarification: {detail}"
+        owner = self.states[parent.path]
+        if task["task"].endswith(addition):
+            self.copy_delegation(owner, target, task)
+            self.save((target.path, parent.path))
+        else:
+            text = task["task"] + addition
+            if len(text) > 16_000:
+                raise ToolError("The clarified assignment would exceed 16,000 characters. Link to supporting material.")
+            previous = state.tasks, owner.delegations, self.sequence, len(self.outbox)
+            revised = {**task, "task": text, "updated_id": self.next_id()}
+            state.tasks = [revised if item is task else item for item in state.tasks]
+            self.copy_delegation(owner, target, revised)
+            label = self.engine.relative_agent_path(target, parent.path)
+            self.emit(target.path, f"Clarification from {label} for assignment #{identifier}:\n{detail}",
+                      "task_clarification", parent.path, task_id=identifier, source_relative=label)
+            store = self._store_for(target.path)
+            try:
+                # The child's task and notification commit together. Its issuer holds a recovery copy.
+                self.save((target.path, parent.path))
+            except BaseException:
+                if store is None or store.data["sequence"] < revised["updated_id"]:
+                    state.tasks, owner.delegations, self.sequence, outbox_size = previous
+                    del self.outbox[outbox_size:]
+                raise
+        self.deliver()
+        return f"Clarified open assignment #{identifier} for {self.engine.relative_agent_path(parent, target.path)}."
+
+    @staticmethod
+    def copy_delegation(owner, target, task):
+        owner.delegations = [{**task, "path": target.path}
+                             if item["path"] == target.path and item["id"] == task["id"] else item
+                             for item in owner.delegations]
+
     def task_input(self, target, task):
         label = self.engine.relative_agent_path(target, task["issuer"])
         self.emit(target.path, f"Task #{task['id']} from {label}:\n{task_text(task)}",
@@ -589,7 +656,17 @@ class Work:
                 and event["priority"] in {"high", "low"}
                 and not (event["kind"] == "task_assignment" and event.get("task_id") in task_ids))
 
-    def user_task(self, agent, content, source, supersedes=None):
+    def queue_user_input(self, agent, content, source, *, kind="input", **meta):
+        outbox_size = len(self.outbox)
+        self.emit(agent.path, content, kind, source, **meta)
+        try:
+            self.save(())
+        except BaseException:
+            del self.outbox[outbox_size:]
+            raise
+        self.deliver()
+
+    def user_task(self, agent, content, source, supersedes=None, *, conversation=False):
         state = self.states.setdefault(agent.path, WorkState())
         if supersedes is not None:
             if (not isinstance(supersedes, list) or not supersedes
@@ -605,13 +682,28 @@ class Work:
         remaining = state.tasks if supersedes is None else [task for task in state.tasks if task["id"] not in supersedes]
         if not state.tasks:
             state.directory_missing = False
-        state.tasks = [*remaining, {"id": identifier, "task": content, "issuer": None, "source": source,
-                                   "time": time.time(), "reason": ""}]
+        now = time.time()
+        # A human follow-up changes the outcome already in progress. Keep its
+        # original wording, provenance and revision boundary across crashes.
+        thread = next((t for t in remaining if t.get("conversation")), None)
+        if conversation and thread and supersedes is None:
+            update = {"revision": identifier, "source": source, "time": now, "content": content}
+            revised = {**thread, "updated_id": identifier, "updates": [*thread.get("updates", ()), update]}
+            state.tasks = [revised if t is thread else t for t in remaining]
+        else:
+            task = {"id": identifier, "task": content, "issuer": None, "source": source,
+                    "time": now, "reason": ""}
+            if conversation and supersedes is None:
+                task["conversation"] = True
+            state.tasks = [*remaining, task]
         if supersedes is not None:
             ids = ", ".join(f"#{item}" for item in supersedes)
             self.emit(agent.path, f"Assignment #{identifier} superseded open root assignments {ids}.",
                       "work_superseded", source, priority=None, task_ids=supersedes, replacement_id=identifier)
-        self.emit(agent.path, content, "input", source, task_id=identifier, task_time=state.tasks[-1]["time"])
+        if conversation and thread and supersedes is None:
+            self.emit(agent.path, content, "input", source, input_revision=identifier, task_time=now)
+        else:
+            self.emit(agent.path, content, "input", source, task_id=identifier, task_time=now)
         try:
             self.save((agent.path,))
         except BaseException:
@@ -654,7 +746,8 @@ class Work:
 
     def verify_project_completion(self, agent, commit):
         if not isinstance(commit, str) or not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", commit):
-            raise ToolError("Provide completion_commit as the full Git commit ID containing COMPLETION.md.")
+            raise ToolError("The full goal stays open. To finish it, provide completion_commit as the full Git commit ID "
+                            "containing COMPLETION.md. Share slice evidence without selecting the full goal.")
         options = {"timeout": 3, "env": {**os.environ, "GIT_NO_LAZY_FETCH": "1", "GIT_NO_REPLACE_OBJECTS": "1"}}
         try:
             root = command(["git", "rev-parse", "--show-toplevel"], agent.directory, **options).rstrip("\n")
@@ -671,44 +764,65 @@ class Work:
         except ToolError as exc:
             raise ToolError(f"Could not verify the project completion commit. {exc}") from exc
         if not published.strip():
-            raise ToolError("Publish the completion commit and confirm it is reachable from a local remote-tracking branch.")
+            raise ToolError("The goal stays open. No local remote-tracking branch contains this commit. "
+                            "This check grants no publication permission. If publication is restricted, "
+                            "report the dependency once and deliver verified slices separately.")
 
     def finish_selected(self, agent, task_ids, cutoff, summary, snapshot, reason, *, single_call,
-                        completion_commit=None):
+                        completion_commit=None, goal_achieved=False, progress=None):
         if not isinstance(task_ids, list) or not task_ids or any(type(task_id) is not int for task_id in task_ids):
             raise ToolError("Provide distinct active assignment IDs to complete.")
         selected = set(task_ids)
         state = self.states.get(agent.path)
-        visible = {task["id"] for task in snapshot["work"]["tasks"] if task["id"] <= cutoff}
-        if not state or state.stop or len(selected) != len(task_ids) or not selected <= visible:
-            raise ToolError("Complete only distinct assignments visible in this turn.")
+        revisions = {task["id"]: task.get("updated_id", task["id"]) for task in state.tasks} if state else {}
+        visible = {task["id"] for task in snapshot["work"]["tasks"]
+                   if revisions.get(task["id"], task["id"]) <= cutoff}
+        if len(selected) != len(task_ids):
+            raise ToolError("List each assignment ID only once.")
+        if not state or state.stop:
+            raise ToolError("No assignment can be completed in the current state.")
+        if unavailable := selected - visible:
+            sample = ", ".join(map(str, sorted(unavailable)[:8]))
+            if changed := sorted(i for i in unavailable if revisions.get(i, 0) > cutoff):
+                raise ToolError(f"Assignment IDs unavailable for completion in this turn: {sample}. "
+                                f"New or revised after the turn began: {changed[:8]}. "
+                                "Review the incoming work before deciding whether it is complete. "
+                                "No delivery or publication check occurred.")
+            raise ToolError(f"Assignment IDs unavailable for completion in this turn: {sample}. "
+                            "Check tasks or omit completed_task_ids to save a checkpoint without delivering.")
         goal = state.goal
         all_finished = len(selected) == len(state.tasks)
         if goal is not None and goal["id"] in selected:
             if not all_finished:
-                raise ToolError("Keep the goal open until every open assignment is ready.")
+                remaining = sorted(visible - selected)
+                raise ToolError(f"Keep the goal open until every open assignment is ready. "
+                                f"Full delivery includes the goal and all slices together. "
+                                f"Other visible IDs: {remaining}. For a partial delivery omit the goal.")
             if (not single_call or state.commands or self.dependencies(agent)
                     or any(entry.get("priority") == "high" for entry in agent.pending)):
                 raise ToolError("Deliver the full goal on its own after all dependencies and incoming work have settled.")
+            if not goal_achieved:
+                raise ToolError("The goal stays open. Set goal_achieved=true only after verifying the full outcome; "
+                                "to report a blocker, save a checkpoint without selecting the goal.")
             if self.engine.requires_project_completion(agent):
                 self.verify_project_completion(agent, completion_commit)
             elif completion_commit is not None:
                 raise ToolError("completion_commit is only used for portfolio goals with a required completion marker.")
             snapshot["work"]["tasks"] = []
             self.finish(agent, "delivered", cutoff, summary, snapshot, reason=reason,
-                        completion_commit=completion_commit)
+                        completion_commit=completion_commit, progress=progress)
             return True
-        if completion_commit is not None:
-            raise ToolError("Omit completion_commit when delivering a slice.")
+        if completion_commit is not None or goal_achieved:
+            raise ToolError("Omit goal_achieved and completion_commit when delivering a slice.")
         if all_finished:
-            raise ToolError("Use normal delivery when every assignment is complete.")
+            raise ToolError("Every assignment is selected. Deliver with a text reply and no tool calls.")
         snapshot["work"]["tasks"] = [task for task in snapshot["work"]["tasks"] if task["id"] not in selected]
-        self.finish(agent, "delivered", cutoff, summary, snapshot, selected=selected, reason=reason)
+        self.finish(agent, "delivered", cutoff, summary, snapshot, selected=selected, reason=reason, progress=progress)
 
     def finish(self, agent, status, cutoff, summary, snapshot, *, commit=True, selected=None, reason="",
-               completion_commit=None):
+               completion_commit=None, progress=None):
         state = self.states[agent.path]
-        tasks = [task for task in state.tasks if task["id"] <= cutoff
+        tasks = [task for task in state.tasks if task.get("updated_id", task["id"]) <= cutoff
                  and (selected is None or task["id"] in selected)]
         issuers = {task["issuer"] for task in tasks if task["issuer"] is not None}
         released = list(state.memories.values()) if len(tasks) == len(state.tasks) else []
@@ -716,6 +830,8 @@ class Work:
             snapshot["work"]["memories"] = []
         delivery = {"id": uuid4().hex, "tasks": [task["id"] for task in tasks]} if status == "delivered" else None
         if delivery:
+            if agent.path == "/" and selected is None and not issuers:
+                delivery["public"] = True
             if completion_commit is not None:
                 delivery["completion_commit"] = completion_commit
             elif selected is not None:
@@ -723,7 +839,7 @@ class Work:
             elif self.engine.project_requires_goal(agent):
                 delivery.update(partial=True, goal_required=True)
         self.engine.compact(agent, summary, snapshot, reason=reason, delivered_to=issuers, released_memories=released,
-                            delivery=delivery, wait_started_ms=(round(tasks[0]["time"] * 1000)
+                            delivery=delivery, progress=progress, wait_started_ms=(round(tasks[0]["time"] * 1000)
                                                                 if tasks and selected is None else None))
         self.settle_delivery(agent, status, tasks, summary, delivery)
         if commit:
@@ -759,7 +875,8 @@ class Work:
                                             if not (reference["path"] == agent.path and reference["id"] == task["id"])]
         if not state.tasks and state.memories:
             self.update_memories(agent, state, {}, self.reminders.get(agent.path, ()), time.time())
-        if not self.active(agent.path):
+        if not self.active(agent.path) and not any(event.get("priority") == "low" for event in agent.pending):
+            # A later event's wake belongs to the next turn, not to the assignment just settled.
             agent.due = None
         release = "Finished assignments:\n" + "\n".join(task_text(task) for task in tasks) + "\n" + RELEASE
         if delivery:
@@ -942,7 +1059,7 @@ class Work:
             if changed:
                 try:
                     self.save(changed)
-                except (OSError, sqlite3.OperationalError):
+                except OSError:
                     for path, before in changed.items():
                         self.states[path].directory_missing = before
                     del self.outbox[outbox_size:]

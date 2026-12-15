@@ -4,9 +4,15 @@
 
 # Praxis2
 
+Research is on hold. Start the workbench manually in a workspace you choose. The Vibe study has ended. Its projects are maintained independently.
+
 **Give it a goal. Come back to work you can verify.**
 
 Praxis2 is a local workspace for AI teams that keep working across sessions. Give the team a project directory and a concrete outcome. It can split independent work across directories, preserve the evidence and decisions behind each result, and pick up the same workspace after a restart.
+
+Describe the problem, the outcome you want, and any constraints you know. Praxis2 should choose the next steps, coordinate internal work, check the result, and keep moving toward the original goal; you do not need to provide ticket IDs or assign each step. Progress updates should explain what changed, why the current path was chosen, what effect it had, and what remains. It should ask you only for facts or access you have, or a consequential decision that belongs to you, while continuing other useful work in the meantime. Model access, quota, external services, and local permissions can affect progress; the workbench shows why work is waiting.
+
+In this checkout, updates in the root conversation refine the current goal. The conversation shows requests, progress shared by the agent, blockers and results. **Show activity** opens the underlying records for debugging. [Operations](docs/OPERATIONS.zh.md) describes recovery and advanced options.
 
 ## Try it
 
@@ -16,7 +22,7 @@ With [uv](https://docs.astral.sh/uv/getting-started/installation/) installed, op
 uvx praxis2
 ```
 
-Praxis2 opens the workbench in your browser. Prefer double-click installation or a bundled runtime? [Download Praxis2](https://github.com/ZisIsNotZis/praxis2/releases/latest).
+Open the local URL printed in the terminal. This checkout opens a browser only with `serve --open`. Released builds may differ. Prefer double-click installation or a bundled runtime? [Download Praxis2](https://github.com/ZisIsNotZis/praxis2/releases/latest).
 
 - **Windows x64.** Run Setup and open Praxis2 from Start. It opens the `Praxis2` folder under Documents. The preview installer is unsigned.
 - **Linux x64 and macOS arm64.** Extract the archive and run its `praxis2` launcher from your project directory. The macOS package is a preview.
@@ -43,7 +49,7 @@ This is a recorded run of the packaged workbench against a scripted local model.
 <summary>Installation and startup help</summary>
 
 - **The package mirror can’t find Praxis2.** Use the official PyPI index: `uvx --default-index https://pypi.org/simple praxis2`.
-- **Need a specific port?** Praxis2 scans upward from 8787 by default. Pass `--port 9000` to require one, or `--noopen` to keep the browser closed.
+- **Need a specific port?** Praxis2 scans upward from 8787 by default. Use `praxis2 --port 9000 serve` to require one.
 - **A project needs Git or fast file search.** With the `uvx` install, add Git and ripgrep to your system as needed.
 
 </details>

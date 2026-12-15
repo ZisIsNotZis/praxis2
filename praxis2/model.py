@@ -242,7 +242,7 @@ class Model:
 
     def __init__(self, *, base_url=None, model=None, effort=None, reasoning_replay=None,
                  credential_supplier=None, deepseek_compatible=None, allow_unauthenticated=False,
-                 timeout=None, off_peak_only=False, window=None, opener=None):
+                 timeout=None, off_peak_only=False, window=None, opener=None, llama_cpp_tokenizer=False):
         legacy_endpoint = base_url is None and model is None
         self.url = (base_url if base_url is not None
                     else setting("MODEL_BASE_URL", "https://api.deepseek.com")).rstrip("/")
@@ -251,6 +251,7 @@ class Model:
         self.off_peak_only = off_peak_only and self.official
         self._credential_supplier = credential_supplier
         self.opener = opener
+        self.use_llama_cpp_tokenizer = llama_cpp_tokenizer
         self._allow_unauthenticated = allow_unauthenticated and not self.official
         self._rejected_credential = None
         self._rejected_message = (CredentialsUnavailable.rejected_message if self.official else
@@ -265,8 +266,11 @@ class Model:
             raise ValueError("Reasoning replay must be strip, keep or off")
         self.timeout = timeout if timeout is not None else setting("MODEL_TIMEOUT_S", 300, float)
         self.max_output = setting("MAX_OUTPUT_TOKENS", 8192, int)
-        self.window = window if window is not None else setting(
-            "CONTEXT_WINDOW_TOKENS", 1_000_000 if self.official else 128_000, int)
+        configured_window = setting("CONTEXT_WINDOW_TOKENS", "")
+        self.window = window if window is not None else int(configured_window or (1_000_000 if self.official else 128_000))
+        self.explicit_window = window is not None or bool(configured_window)
+        if self.window <= 0 or self.max_output <= 0:
+            raise ValueError("Context and output token limits must be positive.")
 
     def account_balance(self):
         """Read the balance exposed by the official account endpoint."""
@@ -326,6 +330,35 @@ class Model:
             raise CredentialsUnavailable(self._rejected_message)
         return key
 
+    def llama_cpp_prompt_tokens(self, payload):
+        def post(path, data):
+            request = Request(self.url.removesuffix("/v1") + path, data=data,
+                              headers={"Content-Type": "application/json"})
+            if key:
+                request.add_unredirected_header("Authorization", f"Bearer {key}")
+            with open_request(request, timeout=min(self.timeout, 10)) as response:
+                return json.load(response)
+
+        key = self.key()
+        open_request = self.opener.open if self.opener is not None else urlopen  # noqa: S310
+        try:
+            prompt = post("/apply-template", payload)["prompt"]
+            tokens = post("/tokenize", json.dumps({
+                "content": prompt, "add_special": True, "parse_special": True,
+            }, ensure_ascii=False).encode())["tokens"]
+        except HTTPError as exc:
+            telemetry = rate_limit_telemetry(exc.headers)
+            exc.close()
+            if exc.code in RETRYABLE_HTTP_STATUSES:
+                raise ModelTransportError(f"Prompt token counter unavailable (HTTP {exc.code}).",
+                                          status=exc.code, cause=exc, **telemetry) from None
+            return None
+        except CONNECTION_ERRORS as exc:
+            raise ModelTransportError("Prompt token counter connection unavailable.", cause=exc) from None
+        except (OSError, ValueError, KeyError, TypeError):
+            return None
+        return len(tokens) if isinstance(tokens, list) and tokens else None
+
     def complete(self, messages, tools, *, short_retry=False):
         wire = []
         for source in messages:
@@ -348,8 +381,38 @@ class Model:
             body["thinking"] = {"type": "enabled" if thinking else "disabled"}
         if self.effort and thinking:
             body["reasoning_effort"] = self.effort
+        payload = json.dumps(body, ensure_ascii=False).encode()
+        if self.explicit_window:
+            # When no tokenizer is shared, fail conservatively on the text wire size.
+            # The server's token count is definitive for requests that pass this check.
+            estimate = len(payload) + 32 * (len(wire) + 1)
+            count = None
+            over_budget = estimate + self.max_output > self.window
+            has_attachments = over_budget and any(
+                part.get("type") != "text" for message in wire
+                if isinstance(parts := message.get("content"), list) for part in parts
+            )
+            if (over_budget and not has_attachments and not self.official
+                    and (self.use_llama_cpp_tokenizer or setting("LLAMA_CPP_TOKENIZER_URL", "") == self.url)
+                    and self.url.endswith("/v1")):
+                # The text tokenizer cannot count model-side attachment embeddings.
+                count = self.llama_cpp_prompt_tokens(payload)
+            if count is not None and count + self.max_output > self.window:
+                raise ModelError(
+                    f"Tokenized prompt {count:,} plus {self.max_output:,} output exceeds "
+                    f"the configured {self.window:,}-token window. No model request was sent.",
+                    code="context_blocked", overflow=True,
+                )
+            if count is None and over_budget:
+                recovery = (" This estimate includes encoded attachments. "
+                            "Use fewer or smaller attachments before retrying." if has_attachments else "")
+                raise ModelError(
+                    f"Conservative context estimate {estimate:,} plus {self.max_output:,} output exceeds "
+                    f"the configured {self.window:,}-token window. No model request was sent.{recovery}",
+                    code="context_blocked", overflow=True,
+                )
         request = Request(
-            self.url + "/chat/completions", data=json.dumps(body, ensure_ascii=False).encode(),
+            self.url + "/chat/completions", data=payload,
             headers={"Content-Type": "application/json"},
         )
         if key := self.key():
@@ -423,8 +486,17 @@ class Model:
                 self.official or code == "rate_limit_exceeded" or (code is None and depleted)
                 or (coding_plan and code in VOLCENGINE_ACCOUNT_LIMITS)
             ))
+            request_usage = {
+                "model": self.model,
+                "reasoning_effort": body.get("reasoning_effort"),
+                "started_at_ms": wall_started,
+                "duration_ms": round((time.monotonic() - started) * 1000),
+            }
+            if exc.code in {502, 503, 504} and not overflow and not account_limited:
+                raise ModelTransportError(message, usage=request_usage, **error_fields) from None
             raise ModelError(message, retryable=exc.code in RETRYABLE_HTTP_STATUSES, overflow=overflow,
-                             account_limited=account_limited and not overflow, **error_fields) from None
+                             account_limited=account_limited and not overflow,
+                             usage=request_usage, **error_fields) from None
         except CONNECTION_ERRORS as exc:
             raise ModelTransportError(f"Model connection: {error_diagnostics(key, exc)}", cause=exc, **telemetry) from None
         except ValueError as exc:
@@ -433,6 +505,8 @@ class Model:
             raise ModelError("The endpoint did not return a Chat Completions object.", retryable=True, **telemetry)
         stats = usage_record(payload, self.model, time.monotonic() - started, self.mode, wire, official=self.official)
         stats.update(telemetry)
+        if self.explicit_window:
+            stats["context_input_budget"] = max(1, self.window - self.max_output)
         stats["reasoning_effort"] = body.get("reasoning_effort")
         cost = token_cost(stats, wall_started, time.time_ns() // 1_000_000)
         if cost is not None:

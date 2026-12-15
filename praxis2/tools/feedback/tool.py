@@ -14,6 +14,8 @@ def run(ctx, name: Annotated[str, {"maxLength": FEEDBACK_NAME_LIMIT}],
     title = name.strip() if isinstance(name, str) else ""
     if not title:
         raise ToolError("Feedback needs a nonempty title of at most 120 characters.")
+    if not isinstance(content, str) or not content.strip():
+        raise ToolError("Feedback needs a nonempty description.")
     if len(content) > FEEDBACK_LIMIT:
         raise ToolError(f"Feedback content is limited to {FEEDBACK_LIMIT} characters.")
     selected = {key: value for key, value in categories.items() if key in CATEGORIES and value is not None}

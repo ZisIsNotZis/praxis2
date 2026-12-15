@@ -15,6 +15,7 @@ from urllib.parse import urlsplit
 from .chatgpt_auth import ChatGPTAuth
 from .model import (
     DEFAULT_REASONING_EFFORT,
+    DIRECT_HTTP,
     VOLCENGINE_CODING_URL,
     CredentialsUnavailable,
     Model,
@@ -154,7 +155,7 @@ class CompatibleResponses(ResponsesModel):
         self.endpoint = base_url.rstrip("/") + "/responses"
         self.model = model
         self.replay = "strip"
-        self.opener = None
+        self.opener = DIRECT_HTTP if base_url.startswith("http://") else None
         self.token = token
 
     def session(self):
@@ -220,9 +221,12 @@ def route_for_entry(entry, priority, *, effort=None, pi_auth_entries=(), policy=
         model = compatible_model(url, entry.get("model", ""), entry_effort,
                                  credential_supplier=(lambda: token) if token else None,
                                  allow_unauthenticated=loopback or not token,
+                                 opener=DIRECT_HTTP if url.startswith("http://") else None,
+                                 llama_cpp_tokenizer=entry.get("llama_cpp_tokenizer", False),
                                  off_peak_only=off_peak)
     return Route(label, model, priority=priority, account=account,
-                 off_peak_only=getattr(model, "off_peak_only", False), **shared)
+                 off_peak_only=getattr(model, "off_peak_only", False),
+                 balance_group=entry.get("balance_group") or "", **shared)
 
 
 def _volcengine_timeout():

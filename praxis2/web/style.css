@@ -80,6 +80,9 @@ aside { background: var(--bg); min-height: 0; min-width: 0; overflow: auto; }
 .feedback-panel > summary { cursor: pointer; }
 #feedback-list, #review-request { position: absolute; z-index: 4; top: 22px; right: 0; width: min(420px, 65vw); max-height: 60vh; overflow: auto; background: var(--surface); border: 1px solid var(--stroke); padding: 6px; }
 #feedback-list button { display: block; width: 100%; text-align: left; padding: 5px; }
+#feedback-list .feedback-count { padding: 3px 5px; color: var(--subtle); border-bottom: 1px solid var(--stroke); }
+#feedback-list .feedback-reason { margin: 0 5px 6px; padding: 0 0 5px; color: var(--subtle); font-size: 11px; white-space: pre-wrap; }
+#feedback-list .feedback-earlier { margin-top: 5px; text-align: center; color: var(--accent); }
 #review-panel > summary { color: var(--accent); white-space: nowrap; }
 #review-request p { white-space: pre-wrap; overflow-wrap: anywhere; }
 #review-request button { margin-inline-start: 10px; }
@@ -210,3 +213,7 @@ textarea { display: block; width: 100%; min-height: 26px; max-height: 32dvh; bac
 .entry-foot { display: flex; justify-content: flex-end; margin-top: .4rem; }
 .entry-add { display: flex; gap: .4rem; }
 .entry-add select { flex: 1; }
+
+.outcome-bar { display:flex; align-items:center; gap:12px; padding:8px 14px; background:var(--surface); border-bottom:1px solid var(--stroke); }
+#outcome-state { flex:1; overflow-wrap:anywhere; max-height:7em; overflow:auto; color:var(--subtle); font-size:13px; }
+#trace-toggle { flex:none; font:inherit; font-size:12px; padding:4px 9px; background:var(--soft); color:var(--accent); border:1px solid var(--stroke); border-radius:6px; cursor:pointer; }

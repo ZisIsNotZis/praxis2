@@ -132,6 +132,10 @@ function card(type, entry = {}) {
     limitBody.append(labelled("Keep at least this balance (CNY)",
       numberInput("reserve_cny", entry.reserve_cny ?? 0, {step: 0.01})));
   }
+  if (type === "custom") {
+    limitBody.append(labelled("Load balancing group", node("input", {name: "balance_group", type: "text", value: entry.balance_group || ""})),
+      labelled("Use the endpoint’s llama.cpp tokenizer", node("input", {name: "llama_cpp_tokenizer", type: "checkbox", checked: Boolean(entry.llama_cpp_tokenizer)})));
+  }
   if (type === "deepseek") {
     limitBody.append(labelled("Stop after this much spending today (CNY)",
       numberInput("daily_cny", entry.daily_cny ?? 0, {step: 0.01})));
@@ -169,6 +173,8 @@ function readCard(element) {
   if (value("model")) entry.model = value("model").value.trim();
   if (value("effort")) entry.effort = value("effort").value.trim();
   if (value("protocol")) entry.protocol = value("protocol").value;
+  if (value("balance_group")) entry.balance_group = value("balance_group").value.trim();
+  if (value("llama_cpp_tokenizer")) entry.llama_cpp_tokenizer = value("llama_cpp_tokenizer").checked;
   return entry;
 }
 

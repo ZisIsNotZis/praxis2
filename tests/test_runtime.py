@@ -92,6 +92,229 @@ class RuntimeTest(unittest.TestCase):
         self.addCleanup(engine.close)
         return engine
 
+    def test_dormant_dependency_receipt_once_per_external_checkpoint(self):
+        from praxis2.work import WorkState
+        engine = self.harness(hold=True)
+        parent = engine.agents["/"]
+        states = {"/": {"waiting_for": [], "status_reason": "dependency"}}
+        with engine.changed:
+            for path in ("/", "/first", "/second"):
+                engine.work.states[path] = WorkState(tasks=[{"id": 1, "time": 1.0}])
+                if path != "/":
+                    states["/"]["waiting_for"].append({"kind": "agent", "path": path})
+                    states[path] = {"status_reason": "timer"}
+            parent.summary_version = 2
+            entries = [row("user", "Observation", kind="supervisor_note"),
+                       row("_meta", "", kind="usage", usage={"compacted": True, "follow": False})]
+            for i, entry in enumerate(entries):
+                parent.index_row(i, entry)
+            self.assertEqual(engine.dormant_dependencies(parent, states), ["first", "second"])
+            states["/second"]["status_reason"] = "executing"
+            self.assertFalse(engine.dormant_dependencies(parent, states))
+            states["/second"]["status_reason"] = "dependency"
+            task = engine.work.states["/second"].tasks[0]
+            task["time"] = time.time() + 1
+            self.assertFalse(engine.dormant_dependencies(parent, states))
+            task["time"] = 1
+            with patch.object(engine, "agent_states", return_value=states):
+                engine.schedule_unsourced_work()
+                self.assertEqual(parent.rows[-1]["kind"], "dependency_receipt")
+                self.assertIn("first, second", parent.rows[-1]["content"])
+                self.assertIsNotNone(parent.wake_at)
+            parent.index_row(3, entries[1])
+            self.assertFalse(engine.dormant_dependencies(parent, states))
+            engine.work.states.clear()
+
+    def test_open_assignment_wakes_on_restart_with_a_verified_larger_context_window(self):
+        root = self.folder.name
+        with closing(Harness(root, Model(window=10_000))) as first:
+            first.user_input("/", "Continue the existing assignment.", track_task=True)
+            self.wait_for(lambda: first.agents["/"].context_blocked)
+            task_id = first.work.states["/"].tasks[0]["id"]
+
+        for window, should_wake in ((10_000, False), (11_000, False), (200_000, True)):
+            with self.subTest(window=window), closing(Harness(root, Model(window=window), hold=True)) as reopened:
+                agent = reopened.agents["/"]
+                self.assertEqual(reopened.work.states["/"].tasks[0]["id"], task_id)
+                self.assertEqual(agent.wake_at is not None, should_wake)
+                self.assertEqual(agent.context_blocked, not should_wake)
+
+    def test_legacy_tool_heavy_preflight_recovers_once(self):
+        root = self.folder.name
+        with closing(Harness(root, Model(window=65536), hold=True)) as first:
+            first.user_input("/", "Keep going.", track_task=True)
+            error = row("_meta", "Tokenized prompt 90,413 plus 8,192 output exceeds the configured "
+                        "65,536-token window. No model request was sent.", kind="error", paused=True,
+                        context_blocked=True, usage={"context_parts": {"tool_specs": 2, "tool": 88000}})
+            with first.changed:
+                first.append(first.agents["/"], [error])
+        with closing(Harness(root, Model(window=65536), hold=True)) as second:
+            agent = second.agents["/"]
+            self.assertEqual(agent.forced, "capacity_compact")
+            self.assertIsNotNone(agent.wake_at)
+            with second.changed:
+                second.append(agent, [{**error, "capacity_projection": 1}])
+        with closing(Harness(root, Model(window=65536), hold=True)) as third:
+            self.assertTrue(third.agents["/"].context_blocked)
+            self.assertIsNone(third.agents["/"].wake_at)
+
+    def test_capacity_projection_preserves_receipt_pairs_and_source_rows(self):
+        messages = [row("user", "Keep the assignment."),
+                    row("assistant", "", tool_calls=[call("old", "write", content="x" * 10000)]),
+                    row("tool", "error: " + "y" * 10000 + " end", tool_call_id="old"),
+                    row("assistant", "", tool_calls=[call("new", "read", file="result")]),
+                    row("tool", "latest" * 60, tool_call_id="new")]
+        original = json.dumps(messages)
+        self.assertIs(Harness.capacity_tool_projection(messages, 65536), messages)
+        small = Harness.capacity_tool_projection(messages, 8192)
+        self.assertEqual(json.dumps(messages), original)
+        self.assertEqual(small[0], messages[0])
+        self.assertEqual(small[-2:], messages[-2:])
+        self.assertEqual(small[1]["tool_calls"][0]["id"], small[2]["tool_call_id"])
+        self.assertIn("arguments_excerpt", json.loads(small[1]["tool_calls"][0]["function"]["arguments"]))
+        self.assertTrue(small[2]["content"].startswith("error: "))
+        self.assertTrue(small[2]["content"].endswith(" end"))
+        self.assertLess(len(json.dumps(small)), 2000)
+
+    def test_file_submit_is_reviewed_in_a_new_generation_before_execution(self):
+        def approve():
+            self.assertFalse((Path(self.folder.name) / "result.txt").exists())
+            review = str(engine.model.messages[-1])
+            self.assertIn("Pending Ops", review)
+            self.assertIn("result.txt", review)
+            self.assertNotIn("private draft", review)
+            return {"role": "assistant", "content": "", "tool_calls": [
+                call("approve", "submit", ops=[{"op": "agree"}])]}
+
+        proposal = {"role": "assistant", "content": "private draft", "tool_calls": [
+            call("propose", "submit", compact="Write the requested result file.",
+                 ops=[{"op": "write", "file": "result.txt", "text": "verified"}])]}
+        with patch.dict(os.environ, {"PRAXIS2_SUBMIT_FILE_OPS": "1"}):
+            engine = self.harness(proposal, approve, {"role": "assistant", "content": "Done."})
+        engine.user_input("/", "Create the result file.")
+        self.assertTrue(engine.wait_for_idle(5)["idle"])
+        self.assertEqual((Path(self.folder.name) / "result.txt").read_text(), "verified")
+        self.assertNotIn("write", engine.model.tool_names[0])
+
+    def test_context_overflow_can_checkpoint_once_without_tools(self):
+        blocked = ModelError("Local context preflight rejected the request.",
+                             code="context_blocked", overflow=True)
+        engine = self.harness(blocked, blocked, {"role": "assistant", "content": "Verified evidence to keep."}, blocked)
+        root = engine.agents["/"]
+        (root.directory / "child").mkdir()
+        with engine.changed:
+            engine.attach_subtrees([root.directory / "child"], root)
+            child = engine.agents["/child"]
+            engine.compact(child, "Detailed child checkpoint.", engine.snapshot(child))
+            version = child.summary_version
+            engine.compact(root, "Keep the owner's prior decision.", engine.snapshot(root))
+            image = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+            attachment = [{"type": "image_url", "image_url": {"url": image}}]
+            engine.user_input("/", "Keep working on the existing result.", track_task=True)
+            engine.append(root, [row("user", attachment, kind="tool_image")])
+        self.wait_for(lambda: root.context_blocked)
+        self.assertEqual(len(engine.model.messages), 4)
+        self.assertTrue(engine.model.tool_names[0])
+        self.assertEqual(engine.model.tool_names[1], set())
+        self.assertEqual(engine.model.tool_names[2], set())
+        self.assertTrue(engine.model.tool_names[3])
+        self.assertIn("Keep working on the existing result.", str(engine.model.messages[1]))
+        self.assertIn("Detailed child checkpoint.", str(engine.model.messages[0]))
+        self.assertIn(image, str(engine.model.messages[1]))
+        retry = str(engine.model.messages[2])
+        self.assertNotIn("Detailed child checkpoint.", retry)
+        self.assertIn(f'"child" {version}', retry)
+        self.assertIn("Keep the owner", retry)
+        self.assertIn(image, str(engine.model.messages[0]))
+        self.assertNotIn(image, retry)
+        self.assertIn("reopen it afterward", retry)
+        self.assertEqual(next(entry["content"] for entry in root.rows if entry.get("kind") == "tool_image"), attachment)
+        self.assertEqual(WorkspaceTools(engine, root).history(agent_path="child", checkpoint_version=version),
+                         "Detailed child checkpoint.")
+        self.assertIn("Verified evidence to keep.", str(engine.model.messages[3]))
+        self.assertEqual(len(engine.work.states["/"].tasks), 1)
+        errors = [row for row in root.rows if row.get("kind") == "error"]
+        self.assertEqual(errors[0]["retry_checkpoint"], "capacity_compact")
+        self.assertNotIn("retry_checkpoint", errors[-1])
+        project = engine.wait_for_changes(None, 0)["projects"]["."]
+        receipt = root.rows[project["capacity_checkpoint_row"]]
+        self.assertEqual((receipt["role"], receipt["checkpoint"]), ("compact", "capacity_compact"))
+
+    def test_image_preflight_can_retry_with_the_image_and_no_tools(self):
+        blocked = ModelError("Local context preflight rejected the request.",
+                             code="context_blocked", overflow=True)
+        engine = self.harness(blocked, {"role": "assistant", "content": "The shape has a visible gap."},
+                              {"role": "assistant", "content": "The observation is recorded."})
+        root = engine.agents["/"]
+        image = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7"
+        with engine.changed:
+            engine.user_input("/", "Look at this shape.")
+            engine.append(root, [row("user", [{"type": "image_url", "image_url": {"url": image}}],
+                                     kind="tool_image"),
+                                 row("user", "The evidence probe exited.", kind="process")])
+        self.assertTrue(engine.wait_for_idle(5)["idle"])
+        self.assertEqual(len(engine.model.messages), 3)
+        self.assertTrue(engine.model.tool_names[0])
+        self.assertEqual(engine.model.tool_names[1], set())
+        self.assertIn(image, str(engine.model.messages[1]))
+        self.assertIn("what you can actually see", str(engine.model.messages[1]))
+        self.assertTrue(engine.model.tool_names[2])
+        self.assertNotIn(image, str(engine.model.messages[2]))
+        self.assertIn("The shape has a visible gap.", str(engine.model.messages[2]))
+        self.assertTrue(any((entry.get("usage") or {}).get("checkpoint_kept_image") for entry in root.rows))
+
+    def test_context_overflow_checkpoint_survives_restart(self):
+        blocked = ModelError("Local context preflight rejected the request.",
+                             code="context_blocked", overflow=True)
+        engine = self.harness(blocked)
+        schedule = engine.schedule
+
+        def defer_capacity_checkpoint(agent, delay, **options):
+            schedule(agent, 600 if agent.forced == "capacity_compact" else delay, **options)
+
+        with patch.object(engine, "schedule", side_effect=defer_capacity_checkpoint):
+            engine.user_input("/", "Keep the original responsibility.", track_task=True)
+            root = engine.agents["/"]
+            self.wait_for(lambda: any(r.get("retry_checkpoint") == "capacity_compact" for r in root.rows))
+            task = engine.work.states["/"].tasks[0]["id"]
+            engine.close()
+
+        resumed = self.harness({"role": "assistant", "content": "Saved after restart."}, blocked)
+        root = resumed.agents["/"]
+        self.wait_for(lambda: root.context_blocked)
+        self.assertEqual(resumed.model.tool_names[0], set())
+        self.assertIn("Keep the original responsibility.", str(resumed.model.messages[0]))
+        self.assertEqual(root.summary, "Saved after restart.")
+        self.assertEqual([t["id"] for t in resumed.work.states["/"].tasks], [task])
+        recovery = resumed.wait_for_changes(None, 0)
+        self.assertEqual(recovery["projects"]["."]["capacity_checkpoint_row"], root.summary_version - 1)
+        resumed.close()
+        with closing(Harness(self.folder.name, ScriptedModel([]), hold=True)) as reopened:
+            self.assertFalse(reopened.wait_for_changes(recovery["cursor"], 0)["changed"])
+
+    def test_explicit_input_budget_forces_checkpoint_before_reserved_output(self):
+        engine = self.harness(
+            {"role": "assistant", "content": "", "tool_calls": [call("inspect", "tree")]},
+            {"role": "assistant", "content": "Saved the probe and its failing baseline."},
+            {"role": "assistant", "content": "Done."},
+        )
+        engine.model.window = 65_536
+        original_complete = engine.model.complete
+        tokens = iter([54_511, 50_000, 12_000])
+
+        def complete(*args, **kwargs):
+            reply, usage = original_complete(*args, **kwargs)
+            return reply, {**usage, "prompt_tokens": next(tokens), "context_input_budget": 57_344}
+
+        with patch.object(engine.model, "complete", side_effect=complete):
+            engine.user_input("/", "Check why the probe failed.")
+            self.assertTrue(engine.wait_for_idle(8)["idle"])
+
+        rows = engine.agents["/"].rows
+        self.assertTrue(any(row.get("kind") == "context_extreme" for row in rows))
+        self.assertEqual(engine.model.tool_names[1], set())
+        self.assertIn("Saved the probe and its failing baseline.", engine.model.messages[2][1]["content"])
+
     def test_large_window_gets_one_focused_notice_before_ratio_threshold(self):
         def tool_reply(identifier):
             return {"role": "assistant", "content": "", "tool_calls": [call(identifier, "tree")]}
@@ -203,6 +426,26 @@ class RuntimeTest(unittest.TestCase):
         with self.assertRaisesRegex(ToolError, "No active private note"):
             WorkspaceTools(resumed, child).history(note_name="draft-0")
 
+    def test_zero_note_budget_indexes_even_short_notes_on_recovery(self):
+        with patch.dict("os.environ", {"PRAXIS2_MEMORY_NOTE_INLINE_CHARS": "0"}):
+            engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        tools = WorkspaceTools(engine, root)
+        tools.memory("evidence", "Short evidence worth retaining.")
+        tools.memory("reminder", "Check the active result.", timer_period_s=3600)
+        engine.operator_compact("/", "Resume from the latest evidence.")
+        projection = engine.messages(root)[1]["content"]
+        self.assertIn('history(note_name="evidence")', projection)
+        self.assertNotIn("Short evidence worth retaining.", projection)
+        self.assertIn("Check the active result.", projection)
+
+        engine.close()
+        resumed = self.harness(hold=True)
+        root = resumed.agents["/"]
+        self.assertEqual(resumed.messages(root)[1]["content"], projection)
+        self.assertEqual(WorkspaceTools(resumed, root).history(note_name="evidence"),
+                         "Short evidence worth retaining.")
+
     def test_transport_errors_recover_without_operator_or_reexecuting_tools(self):
         requests = [
             {"role": "assistant", "content": "", "tool_calls": [call("tree", "tree")]},
@@ -261,6 +504,23 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual([entry.get("route_wait") for entry in errors], [True, None, True])
         self.assertEqual(errors[1]["usage"]["route_attempts"], [attempt])
         self.assertEqual(len(engine.model.messages), 6)
+
+    def test_route_wait_records_a_changed_reason_without_a_new_deadline(self):
+        now = time.time()
+        waits = [
+            RoutesWaiting(now, [], state="cooling", detail="Connection timed out", entry="local"),
+            RoutesWaiting(now, [], state="cooling", detail="Connection timed out", entry="local"),
+            RoutesWaiting(now, [], state="cooling", detail="Token counter unavailable", entry="remote"),
+            RoutesWaiting(now, [], state="cooling", detail="Token counter unavailable", entry="remote"),
+        ]
+        engine = self.harness(*waits, {"role": "assistant", "content": "Verified."})
+        engine.user_input("/", "Check the workspace.")
+        self.assertTrue(engine.wait_for_idle(5)["idle"])
+        errors = [entry for entry in engine.agents["/"].rows if entry.get("route_wait")]
+        self.assertEqual(
+            [(entry["route_wait_entry"], entry["route_wait_detail"]) for entry in errors],
+            [("local", "Connection timed out"), ("remote", "Token counter unavailable")],
+        )
 
     def test_workbench_login_rechecks_routed_work_before_its_retry_deadline(self):
         from praxis2.routing import Route
@@ -816,7 +1076,7 @@ class RuntimeTest(unittest.TestCase):
         skill = next(tool["function"] for tool in engine.tool_specs(root) if tool["function"]["name"] == "skill")
         hint = next(line for line in skill["description"].splitlines() if line.startswith("- handoff-review: "))
         self.assertIn("Check a published handoff.", hint)
-        self.assertLess(len(hint), 270)
+        self.assertLessEqual(len(hint.removeprefix("- handoff-review: ")), 144)
         self.assertNotIn("Final discovery detail.", hint)
         loaded = WorkspaceTools(engine, root).skill("handoff-review")
         self.assertIn("Final discovery detail.", loaded)
@@ -891,6 +1151,44 @@ class RuntimeTest(unittest.TestCase):
             path.write_bytes(b"")
             with self.assertRaisesRegex(ValueError, "before indexed row 0"):
                 list(trajectory.range(0, len(trajectory)))
+
+    def test_trajectory_replay_retries_transient_enomem_at_the_same_record(self):
+        path = Path(self.folder.name) / "transient.jsonl"
+        records = [row("user", "first"), row("assistant", "second"), row("user", "third")]
+        Trajectory(path).append(records)
+        original_open = Path.open
+
+        class InterruptedRead:
+            def __init__(self, stream):
+                self.stream = stream
+                self.calls = 0
+
+            def __enter__(self):
+                self.stream.__enter__()
+                return self
+
+            def __exit__(self, *details):
+                return self.stream.__exit__(*details)
+
+            def __getattr__(self, name):
+                return getattr(self.stream, name)
+
+            def readline(self):
+                self.calls += 1
+                line = self.stream.readline()
+                if self.calls == 2:
+                    raise OSError(errno.ENOMEM, "transient mounted-file read")
+                return line
+
+        def open_with_interrupt(file, *args, **kwargs):
+            return InterruptedRead(original_open(file, *args, **kwargs))
+
+        original_bytes = path.read_bytes()
+        reopened = Trajectory(path)
+        with patch.object(Path, "open", open_with_interrupt):
+            self.assertEqual(list(reopened.replay()), records)
+        self.assertEqual(path.read_bytes(), original_bytes)
+        self.assertEqual(len(reopened), len(records))
 
     def test_startup_reports_interior_corruption_in_a_child_trajectory(self):
         original = self.harness(hold=True)
@@ -1231,8 +1529,10 @@ class RuntimeTest(unittest.TestCase):
         parent_confirmation = engine.model.messages[4]
         self.assertIn(child_result, self.harness_message(engine, 4))
         prompt = parent_confirmation[-1]["content"]
-        self.assertIn("Your own open assignments", prompt)
-        self.assertIn(f"#{parent_id}: {outcome}", prompt)
+        self.assertIn("User goal and updates", prompt)
+        self.assertIn("A second reply without tools ends the active conversation", prompt)
+        self.assertIn(outcome, prompt)
+        self.assertNotIn(f"#{parent_id}:", prompt)
         self.assertIn("A child's report is evidence for your work", prompt)
         self.assertNotIn(child_assignment, prompt)
         self.assertNotIn(child_result, prompt)
@@ -1389,9 +1689,14 @@ class RuntimeTest(unittest.TestCase):
             self.assertIn("wait = awaiting a named dependency", report)
             self.assertIn("Deliveries arrive separately", report)
             self.assertEqual(set(report.splitlines()[2:]),
-                             {f"working: run (assignment #{latest})",
+                             {f"working: run (executing; 2 open assignments, IDs: #{engine.work.states[working.path].tasks[0]['id']}, #{latest})",
                               f"stopped: pause (paused; parent can resume with a fresh assignment; assignment #{other})"})
             self.assertEqual((engine.work.sequence, len(root.rows), root.summary), before)
+            engine.work.user_task(working, "Private operator detail", "operator")
+            mixed = tools.tasks([])
+            self.assertIn("3 open in total including goals, 1 from other issuers", mixed)
+            self.assertNotIn("Private operator detail", mixed)
+            self.assertNotIn(f"#{engine.work.sequence}", mixed)
             nested = engine.agents["/working/nested"]
             with patch.object(type(root.directory), "is_dir", autospec=True, side_effect=Path.is_dir) as probe:
                 self.assertIn("nested:", engine.invoke(working, WorkspaceTools(engine, working), "branch", "tasks",
@@ -1571,7 +1876,8 @@ class RuntimeTest(unittest.TestCase):
                 self.assertEqual(ordinary_note.exception.code, 400)
                 self.assertEqual(send(content="Independently checked the entry.", source="supervisor", note=True),
                                  "queued")
-                self.assertEqual(len(engine.work.states[root.path].tasks), 2)
+                conversation, = engine.work.states[root.path].tasks
+                self.assertEqual(conversation["updates"][0]["content"], "四川的")
                 release.set()
                 self.assertTrue(engine.wait_for_idle(8)["idle"])
             finally:
@@ -1621,9 +1927,9 @@ class RuntimeTest(unittest.TestCase):
             self.assertEqual(resumed.messages(root), old_projection)
             resumed.compact(root, "Saved findings.", resumed.snapshot(root))
             text = resumed.messages(root)[1]["content"]
-        self.assertIn(f" | user | task update #{tasks[0]['id']} | Human requirement.", text)
-        self.assertIn(f" | automated supervisor | task update #{tasks[1]['id']} | Supervisor follow-up.", text)
-        self.assertIn(f" | automated supervisor | task update #{tasks[2]['id']} | Older supervisor input.", text)
+        self.assertIn(" | user | conversation | Human requirement.", text)
+        self.assertIn(" | automated supervisor | conversation | Supervisor follow-up.", text)
+        self.assertIn(" | automated supervisor | conversation | Older supervisor input.", text)
         self.assertEqual(text.count("Older supervisor input."), 1)
 
     def test_goal_stays_open_across_slice_delivery_and_requires_explicit_finish_after_restart(self):
@@ -1654,13 +1960,16 @@ class RuntimeTest(unittest.TestCase):
             statement = {"content": "The first slice is complete."}
             self.assertTrue(engine.after_turn(child, statement, [], False, partial, False))
             self.assertIn("stays open", child.rows[-1]["content"])
-            self.assertFalse(engine.after_turn(child, statement, [], False, partial, False))
+            self.assertIn("in your next reply, without tools", child.rows[-1]["content"])
+            blocked = {"content": "Publication needs approval from the rights holder."}
+            self.assertFalse(engine.after_turn(child, blocked, [], False, partial, False))
+            self.assertEqual(child.summary, blocked["content"])
             self.assertTrue(engine.work.active(child.path))
         engine.close()
 
         model_reply = {"role": "assistant", "content": "", "tool_calls": [
             call("complete", "compact", compact="Published the project and checked its normal entry point.",
-                 completed_task_ids=[goal])
+                 completed_task_ids=[goal], goal_achieved=True)
         ]}
         restored = self.harness(model_reply, hold=True)
         root, child = (restored.agents[path] for path in ("/", "/project"))
@@ -1674,6 +1983,9 @@ class RuntimeTest(unittest.TestCase):
             with self.assertRaisesRegex(ToolError, "dependencies"):
                 WorkspaceTools(restored, child).compact("Too early.", completed_task_ids=[goal])
             restored.work.memory(child, "publication", "", 0, 0, "")
+            with self.assertRaisesRegex(ToolError, "goal stays open"):
+                WorkspaceTools(restored, child).compact("Goal is unmet.", completed_task_ids=[goal])
+            self.assertEqual([task["id"] for task in restored.work.states[child.path].tasks], [goal])
             follow = restored.perform_turn(child, restored.messages(child), len(child.rows), cutoff=partial)
             self.assertFalse(follow)
             self.assertEqual(restored.status(child), "done")
@@ -1686,6 +1998,11 @@ class RuntimeTest(unittest.TestCase):
 
         final = self.harness(hold=True)
         self.assertEqual(final.status(final.agents["/project"]), "done")
+
+    def test_completion_marker_setting_rejects_an_ephemeral_project_scope(self):
+        with patch.dict(os.environ, {"PRAXIS2_REQUIRE_PROJECT_COMPLETION_MARKER": "1"}):
+            with self.assertRaisesRegex(ToolError, "requires persistent project scope"):
+                Harness(self.folder.name, ScriptedModel(()), hold=True)
 
     def test_portfolio_goal_requires_a_completion_marker_in_the_cited_project_commit(self):
         def git(directory, *args):
@@ -1718,22 +2035,22 @@ class RuntimeTest(unittest.TestCase):
             self.assertNotIn("completion_commit", specs[root.path]["parameters"]["properties"])
             receiver.compact("The first slice is verified.", completed_task_ids=[partial])
             with self.assertRaisesRegex(ToolError, "full Git commit ID"):
-                receiver.compact("The complete result.", completed_task_ids=[goal])
+                receiver.compact("The complete result.", completed_task_ids=[goal], goal_achieved=True)
             with self.assertRaisesRegex(ToolError, "own Git repository"):
-                receiver.compact("The complete result.", completed_task_ids=[goal], completion_commit=portfolio_commit)
+                receiver.compact("The complete result.", completed_task_ids=[goal], goal_achieved=True, completion_commit=portfolio_commit)
             git(project, "init", "-q")
             git(project, "commit", "-qm", "Create the project", "--allow-empty")
             old_commit = git(project, "rev-parse", "HEAD")
             (project / "COMPLETION.md").write_text("Project marker\n")
             with self.assertRaisesRegex(ToolError, "regular COMPLETION.md"):
-                receiver.compact("The complete result.", completed_task_ids=[goal], completion_commit=old_commit)
+                receiver.compact("The complete result.", completed_task_ids=[goal], goal_achieved=True, completion_commit=old_commit)
             self.assertEqual(engine.wait_for_changes(None, 0)["projects"]["project"]["goal_task_id"], goal)
             self.assertNotEqual(engine.status(child), "done")
             git(project, "add", "COMPLETION.md")
             git(project, "commit", "-qm", "Record the completed project")
             commit = git(project, "rev-parse", "HEAD")
             with self.assertRaisesRegex(ToolError, "remote-tracking branch"):
-                receiver.compact("The complete result.", completed_task_ids=[goal], completion_commit=commit)
+                receiver.compact("The complete result.", completed_task_ids=[goal], goal_achieved=True, completion_commit=commit)
             self.assertEqual(engine.wait_for_changes(None, 0)["projects"]["project"]["goal_task_id"], goal)
             remote = root.directory / "published.git"
             git(root.directory, "init", "--bare", "-q", str(remote))
@@ -1741,7 +2058,7 @@ class RuntimeTest(unittest.TestCase):
             git(project, "push", "-q", "origin", "HEAD:refs/heads/main")
             engine.model.expected = iter([{"role": "assistant", "content": "", "tool_calls": [
                 call("complete", "compact", compact="Published the project and checked its normal entry point.",
-                     completed_task_ids=[goal], completion_commit=commit),
+                     goal_achieved=True, completion_commit=commit),
             ]}])
             child.grace_due = child.due = None
             self.assertFalse(engine.perform_turn(child, engine.messages(child), len(child.rows), cutoff=partial))
@@ -1755,6 +2072,10 @@ class RuntimeTest(unittest.TestCase):
         with patch.dict(os.environ, {"PRAXIS2_REQUIRE_PROJECT_COMPLETION_MARKER": "1"}):
             with closing(Harness(self.folder.name, ScriptedModel(()), hold=True, resume_project_scope=True)) as restored:
                 self.assertEqual(restored.status(restored.agents["/project"]), "done")
+                project, = restored.schedule_projects(restored.agents["/"], None, "")["projects"]
+                self.assertEqual(project["last_goal_commit"], commit)
+                self.assertNotIn("open_goal", project)
+                self.assertIn(commit[:12], WorkspaceTools(restored, restored.agents["/"]).tasks([]))
 
     def test_portfolio_slice_cannot_mark_a_project_without_a_full_goal_done(self):
         (Path(self.folder.name) / "project").mkdir()
@@ -1763,9 +2084,10 @@ class RuntimeTest(unittest.TestCase):
         with patch.dict(os.environ, {"PRAXIS2_REQUIRE_PROJECT_COMPLETION_MARKER": "1"}):
             with closing(Harness(self.folder.name, ScriptedModel((reply, reply)), **settings)) as engine:
                 root = engine.agents["/"]
-                WorkspaceTools(engine, root).tasks([
+                dispatched = WorkspaceTools(engine, root).tasks([
                     {"path": "project", "task": "Review the first slice."},
                 ], own_memory="Review the first result.")
+                self.assertIn("full project goal not recorded", dispatched)
                 child = engine.agents["/project"]
                 cutoff = engine.work.sequence
                 with engine.changed:
@@ -1777,6 +2099,9 @@ class RuntimeTest(unittest.TestCase):
                     self.assertFalse(engine.perform_turn(child, engine.messages(child), len(child.rows), cutoff=cutoff))
                     self.assertFalse(engine.work.active(child.path))
                     self.assertEqual(engine.agent_states()[child.path]["status_reason"], "goal_required")
+                    self.assertIn("goal_required", WorkspaceTools(engine, root).tasks([]))
+                    project, = engine.schedule_projects(root, None, "")["projects"]
+                    self.assertFalse(project["goal_recorded"])
                     receipt, = [entry for entry in root.rows if entry.get("kind") == "task_delivery"]
                     self.assertTrue(receipt["partial_delivery"])
                     self.assertIn("Record the full project goal", receipt["content"])
@@ -1834,7 +2159,7 @@ class RuntimeTest(unittest.TestCase):
             engine.dispatch_tasks(root, [{"path": "child", "task": "Arrived later"}], structured=True)
             third = engine.work.states[child.path].tasks[-1]["id"]
             engine.work.memory(child, "recheck", "Keep the reminder.", 500, 1, "")
-            with self.assertRaisesRegex(ToolError, "visible in this turn"):
+            with self.assertRaisesRegex(ToolError, r"unavailable for completion.*New or revised after the turn began"):
                 engine.invoke(child, tools, "late", "compact", {
                     "compact": "No completion.", "completed_task_ids": [third]})
             with patch.object(engine.work, "save", side_effect=OSError("interrupted save")):
@@ -2046,7 +2371,7 @@ class RuntimeTest(unittest.TestCase):
             self.assertFalse(engine.work.retired(leaf.path))
 
     def test_new_task_batch_attaches_multiple_paths(self):
-        engine = self.harness()
+        engine = self.harness(hold=True)
         root = engine.agents["/"]
         for label in ("first", "second"):
             (root.directory / label).mkdir()
@@ -2061,23 +2386,28 @@ class RuntimeTest(unittest.TestCase):
         engine = self.harness()
         engine.index_idle_memory = True
         root = engine.agents["/"]
-        for name in ("idle", "active", "pending"):
+        for name in ("idle", "active", "pending", "paused"):
             (root.directory / name).mkdir()
         with engine.changed:
-            engine.attach_subtrees([root.directory / name for name in ("idle", "active", "pending")], root)
+            engine.attach_subtrees([root.directory / name for name in ("idle", "active", "pending", "paused")], root)
             idle = engine.agents["/idle"]
             active = engine.agents["/active"]
             pending = engine.agents["/pending"]
-            for child in (idle, active, pending):
+            paused = engine.agents["/paused"]
+            for child in (idle, active, pending, paused):
                 engine.compact(child, f"Checkpoint from {child.path}", engine.snapshot(child))
+            engine.scheduling_projects = frozenset({"/"})
+            paused.due = time.monotonic() + 3600
             active.turn_started_ms = 100
             root.pending.append(row("user", "Unread event", kind="memory", source=pending.path,
                                     version=pending.summary_version))
             snapshot = engine.snapshot(root)
             root.pending.pop()
             projection = engine.context_text(root.path, snapshot)
-            self.assertIn(f'history(agent_path="idle", checkpoint_version={idle.summary_version})', projection)
+            self.assertIn(f'"idle" {idle.summary_version}', projection)
             self.assertNotIn(idle.summary, projection)
+            self.assertIn(f'"paused" {paused.summary_version}', projection)
+            self.assertNotIn(paused.summary, projection)
             self.assertIn(active.summary, projection)
             self.assertIn(pending.summary, projection)
             self.assertEqual(WorkspaceTools(engine, root).history(agent_path="idle",
@@ -2109,9 +2439,16 @@ class RuntimeTest(unittest.TestCase):
             engine.compact(child, "Newer published evidence.", engine.snapshot(child))
 
         root_tools = WorkspaceTools(engine, root)
+        hit = root_tools.history(pattern="Stored detail", context_before=0, context_after=0)
+        self.assertIn('| peer checkpoint "child" | Stored detail.', hit)
+        self.assertNotIn("Older published evidence.", hit)
         args = {"agent_path": "child", "checkpoint_version": version}
         self.assertEqual(engine.invoke(root, root_tools, "checkpoint", "history", args),
                          "Older published evidence.\nStored detail.")
+        self.assertEqual(root_tools.history(agent_path="child", limit=1),
+                         f"Checkpoint version {child.summary_version}\n\nNewer published evidence.")
+        with self.assertRaisesRegex(ToolError, "no saved checkpoint"):
+            root_tools.history(agent_path="sibling")
         with self.assertRaisesRegex(ToolError, "No saved checkpoint"):
             root_tools.history(agent_path="child", checkpoint_version=private_row)
         with self.assertRaisesRegex(ToolError, "outside your visible context"):
@@ -2210,6 +2547,69 @@ class RuntimeTest(unittest.TestCase):
             self.assertIn(original, receipt["content"])
             with self.assertRaisesRegex(ToolError, "unavailable"):
                 WorkspaceTools(engine, peer).history(task_id=task_id)
+
+    def test_clarification_keeps_assignment_and_survives_restart_during_generation(self):
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        (root.directory / "child").mkdir()
+        with engine.changed:
+            engine.dispatch_tasks(root, [{"path": "child", "task": "Audit the original checkout."}],
+                                  compact="Review the user's outcome.", structured=True)
+            child = engine.agents["/child"]
+            original, = engine.work.states[child.path].tasks
+            cutoff = engine.work.sequence
+            child.turn_started_ms = 1
+            note = "The private recovery already passed. Keep the checkout."
+            clarification = [{"path": "child", "clarify_task_id": original["id"], "task": note}]
+            workspace = WorkspaceTools(engine, root)
+            self.assertIn(f"#{original['id']}", workspace.tasks(clarification))
+            workspace.tasks(clarification)
+            revised, = engine.work.states[child.path].tasks
+            self.assertEqual(revised["id"], original["id"])
+            self.assertEqual(revised["time"], original["time"])
+            self.assertIn(note, workspace.history(task_id=original["id"]))
+            self.assertEqual(sum(entry.get("kind") == "task_clarification" for entry in child.pending), 1)
+            with self.assertRaisesRegex(ToolError, "no open full project goal"):
+                WorkspaceTools(engine, child).compact("No IDs supplied.", goal_achieved=True)
+            with self.assertRaisesRegex(ToolError, "unavailable for completion in this turn.*revised after"):
+                engine.work.finish_selected(child, [original["id"]], cutoff, "Stale result.",
+                                            engine.snapshot(child), "", single_call=True)
+        engine.close()
+
+        for _ in range(2):
+            with closing(Harness(self.folder.name, ScriptedModel([]), hold=True)) as reopened:
+                child = reopened.agents["/child"]
+                task, = reopened.work.states[child.path].tasks
+                self.assertEqual(task["id"], original["id"])
+                self.assertIn(note, task["task"])
+                self.assertEqual(sum(entry.get("kind") == "task_clarification" for entry in child.rows), 1)
+                self.assertIsNotNone(child.wake_at)
+                messages = reopened.messages(child)
+                self.assertTrue(any(note in str(message.get("content")) for message in messages))
+
+    def test_clarification_retry_repairs_issuer_copy_after_write_failure(self):
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        (root.directory / "child").mkdir()
+        with engine.changed:
+            workspace = WorkspaceTools(engine, root)
+            workspace.tasks([{"path": "child", "task": "Audit the original."}], own_memory="Review the audit.")
+            task, = engine.work.states["/child"].tasks
+            note = "The original stays in place."
+            request = [{"path": "child", "clarify_task_id": task["id"], "task": note}]
+            with patch.object(engine.work.store, "save", side_effect=OSError("issuer write failed")):
+                with self.assertRaisesRegex(OSError, "issuer write failed"):
+                    workspace.tasks(request)
+        engine.close()
+        with closing(Harness(self.folder.name, ScriptedModel([]), hold=True)) as reopened:
+            root, child = reopened.agents["/"], reopened.agents["/child"]
+            workspace = WorkspaceTools(reopened, root)
+            with reopened.changed:
+                workspace.tasks(request)
+                self.assertEqual(sum(entry.get("kind") == "task_clarification" for entry in child.rows), 1)
+                saved, = reopened.work.store.data["states"]["/"]["delegations"]
+                self.assertEqual(saved["id"], task["id"])
+                self.assertIn(note, saved["task"])
 
     def test_first_dispatch_projects_current_parent_checkpoint_and_tasks_once(self):
         engine = self.harness(hold=True)
@@ -2375,6 +2775,9 @@ class RuntimeTest(unittest.TestCase):
                 engine.work.emit(child.path, "Second child result.", "process", event_id="second")
                 engine.work.save(())
                 engine.work.deliver()
+                persisted = json.loads((root.log_file.parent / WorkStore.filename).read_bytes())["outbox"]
+                self.assertEqual([event["id"] for event in persisted], ["first", "independent", "second"])
+                self.assertFalse(journal.exists())
                 self.assertIn("independent", root.work_receipts)
                 self.assertNotIn("first", child.work_receipts)
                 self.assertNotIn("second", child.work_receipts)
@@ -2795,17 +3198,47 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(sum(entry.get("work_id") == "legacy-receipt" for entry in root.rows), 1)
         self.assertEqual(json.loads(archive.read_bytes()), legacy)
 
-    def test_failed_work_transaction_preserves_previous_state_and_receipts(self):
-        store = WorkStore(Path(self.folder.name))
-        self.addCleanup(store.close)
-        store.load()
-        previous = {"tasks": [{"id": 1, "task": "Original task"}]}
+    def test_failed_snapshot_replace_preserves_previous_state_and_receipts(self):
+        directory = Path(self.folder.name)
+        store = WorkStore(directory)
+        previous = {"/": {"tasks": [{"id": 1, "task": "Original task"}]}}
         event = {"id": "original", "content": "Original receipt"}
-        store.save(1, {"/": previous}, (), [event])
-        conflicting = {"id": "duplicate", "content": "Proposed receipt"}
-        with self.assertRaises(sqlite3.IntegrityError):
-            store.save(2, {"/": {"tasks": []}}, (), [conflicting, conflicting])
-        self.assertEqual(store.read(store.db), {"sequence": 1, "states": {"/": previous}, "outbox": [event]})
+        store.save(1, previous, (), [event])
+        with patch("praxis2.builtin_tools.os.replace", side_effect=OSError("cannot replace snapshot")):
+            with self.assertRaises(OSError):
+                store.save(2, {"/": {"tasks": []}}, (), [])
+        self.assertEqual(store.event_ids, {"original"})
+        self.assertEqual(WorkStore(directory).load(), {"sequence": 1, "states": previous, "outbox": [event]})
+        self.assertEqual(list(directory.iterdir()), [store.path])
+
+    def test_snapshot_write_does_not_recreate_a_missing_owner(self):
+        directory = Path(self.folder.name) / "missing" / ".praxis2"
+        with self.assertRaises(FileNotFoundError):
+            WorkStore(directory).save(1, {}, (), [])
+        self.assertFalse(directory.parent.exists())
+
+    def test_existing_agent_database_becomes_a_non_authoritative_archive(self):
+        internal = Path(self.folder.name) / ".praxis2"
+        internal.mkdir()
+        database = internal / "work.sqlite3"
+        with closing(sqlite3.connect(database)) as db, db:
+            db.executescript("""
+                PRAGMA user_version=1;
+                CREATE TABLE states (path TEXT PRIMARY KEY, body TEXT NOT NULL);
+                CREATE TABLE outbox (id TEXT PRIMARY KEY, body TEXT NOT NULL);
+                CREATE TABLE sequence (value INTEGER NOT NULL);
+                INSERT INTO sequence VALUES (7);
+            """)
+            state = {"tasks": [{"id": 7, "task": "Original assignment", "issuer": None, "time": time.time()}]}
+            db.execute("INSERT INTO states VALUES (?, ?)", ("/", json.dumps(state)))
+        first = self.harness(hold=True)
+        self.assertEqual(first.work.states["/"].tasks[0]["id"], 7)
+        first.user_input("/", "New evidence to follow up", track_task=True)
+        first.close()
+        self.assertTrue((internal / WorkStore.filename).is_file())
+        database.write_bytes(b"unreadable archive; current snapshot must win")
+        second = self.harness(hold=True)
+        self.assertEqual([task["id"] for task in second.work.states["/"].tasks], [7, 8])
 
     def test_named_process_handoff_survives_restart_and_releases_only_at_new_owner(self):
         engine = self.harness(hold=True)
@@ -3025,6 +3458,42 @@ class RuntimeTest(unittest.TestCase):
         self.assertTrue(any(m["role"] == "user" and m["content"] == "new constraint" for m in model_input[2:]))
         self.assertNotIn("tool", {m["role"] for m in model_input})
 
+    def test_restart_recovers_untracked_input_queued_during_generation(self):
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        with engine.changed:
+            root.turn_started_ms = 1
+            self.assertEqual(engine.user_input("/", "New user constraint"), "queued")
+            self.assertFalse(any(entry["content"] == "New user constraint" for entry in root.rows))
+        engine.close()
+
+        for _ in range(2):
+            with closing(Harness(self.folder.name, ScriptedModel([]), hold=True)) as reopened:
+                root = reopened.agents["/"]
+                inputs = [entry for entry in root.rows if entry["content"] == "New user constraint"]
+                self.assertEqual(len(inputs), 1)
+                self.assertEqual(inputs[0]["kind"], "input")
+                self.assertIsNotNone(root.wake_at)
+
+    def test_restart_recovers_supervisor_note_queued_during_generation(self):
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        with engine.changed:
+            engine.user_input("/", "Review the published result", track_task=True)
+            root.turn_started_ms = 1
+            note = "The original link still works"
+            self.assertEqual(engine.user_input("/", note, source="supervisor", note=True), "queued")
+            self.assertFalse(any(entry["content"] == note for entry in root.rows))
+        engine.close()
+
+        for _ in range(2):
+            with closing(Harness(self.folder.name, ScriptedModel([]), hold=True)) as reopened:
+                root = reopened.agents["/"]
+                self.assertEqual([entry["kind"] for entry in root.rows if entry["content"] == note],
+                                 ["supervisor_note"])
+                self.assertEqual(len(reopened.work.states["/"].tasks), 1)
+                self.assertIsNotNone(root.wake_at)
+
     def test_child_starts_with_parent_summary_then_note(self):
         engine = self.harness({"role": "assistant", "content": "ack"})
         agent = engine.agents["/"]
@@ -3172,6 +3641,45 @@ class RuntimeTest(unittest.TestCase):
         self.assertEqual(rejected, [empty, empty])
         self.assertFalse(any(r["role"] == "assistant" for r in agent.rows))
         self.assertNotIn("unfinished thought", json.dumps(engine.messages(agent)))
+
+    def test_repeated_empty_process_checks_resume_from_a_checkpoint(self):
+        engine = self.harness(
+            *({"role": "assistant", "content": "", "tool_calls": [call(f"empty-{i}", "process")]}
+              for i in range(3)),
+            {"role": "assistant", "content": "Keep the promised result. A new check can produce it."},
+            {"role": "assistant", "content": "", "tool_calls": [
+                call("result", "write", file="result.txt", text="verified")]},
+            {"role": "assistant", "content": "Result is ready."},
+        )
+        engine.user_input("/", "Produce a verifiable result.")
+        self.assertTrue(engine.wait_for_idle(5)["idle"])
+        root = engine.agents["/"]
+        self.assertEqual((root.directory / "result.txt").read_text(), "verified")
+        self.assertEqual(engine.model.tool_names[3], set())
+        self.assertTrue(engine.model.tool_names[4])
+        self.assertEqual(sum(entry.get("kind") == "tool_stalled" for entry in root.rows), 1)
+        self.assertIn("one action or concrete dependency", str(engine.model.messages[3]))
+
+    def test_replayed_empty_process_checks_can_recover_once_without_new_evidence(self):
+        first = self.harness(hold=True)
+        root = first.agents["/"]
+        tools = WorkspaceTools(first, root)
+        with first.changed:
+            empty = tools.process(call_id="status")
+            for index in range(4):
+                first.append(root, [row("tool", empty, name="process", tool_call_id=str(index))])
+        first.close()
+        with closing(Harness(self.folder.name, ScriptedModel([]), hold=True)) as reopened:
+            root = reopened.agents["/"]
+            self.assertEqual(root.empty_process_checks, 3)
+            self.assertFalse(root.empty_process_recovery_requested)
+            with reopened.changed:
+                reopened.append(root, [row("user", "Recover once.", kind="tool_stalled")])
+                reopened.append(root, [row("tool", empty, name="process", tool_call_id="again")])
+                self.assertTrue(root.empty_process_recovery_requested)
+                reopened.append(root, [row("user", "Use the new result.", kind="input")])
+                self.assertFalse(root.empty_process_recovery_requested)
+                self.assertEqual(root.empty_process_checks, 0)
 
     def test_repeated_output_limits_keep_short_mode_until_work_is_done(self):
         engine = self.harness(
@@ -3602,6 +4110,38 @@ class RuntimeTest(unittest.TestCase):
         self.assertIn("tree", engine.model.tool_names[1])
         self.assertFalse(any(str(r.get("kind")).startswith("context_") and r["kind"] != "context_binding"
                              for r in engine.agents["/"].rows))
+
+    def test_pressure_checkpoint_preserves_process_wake_live_and_on_legacy_replay(self):
+        with closing(Harness(self.folder.name, ScriptedModel([]), hold=True)) as engine:
+            root = engine.agents["/"]
+            with engine.changed:
+                engine.append(root, [row("user", "Pressure", kind="context_extreme",
+                                         source="harness", priority="high")])
+                self.assertFalse(engine.pressure_consumed_wake(root, len(root.rows)))
+                engine.append(root, [row("user", "Background ended", kind="process", source="process",
+                                         background_process=True, priority=None)])
+                self.assertFalse(engine.pressure_consumed_wake(root, len(root.rows)))
+                cutoff = len(root.rows)
+                engine.append(root, [row("user", "Job ended", kind="process", source="process", priority="high")])
+                self.assertFalse(engine.pressure_consumed_wake(root, cutoff))
+                usage = {"input_through": len(root.rows)}
+                follow = engine.save_forced_turn(root, {"content": "Job finished."}, usage,
+                                                 time.monotonic(), "pressure")
+                self.assertTrue(follow)
+                self.assertTrue(usage["follow"])
+                self.assertFalse(engine.pressure_consumed_wake(root, len(root.rows)))
+                engine.append(root, [row("user", "Pressure", kind="context_extreme", source="harness",
+                                         priority="high"),
+                                     row("user", "Decision", kind="input", source="operator", priority="high")])
+                legacy = {"input_through": len(root.rows), "follow": False, "checkpoint": "pressure",
+                          "compacted": True}
+                engine.append(root, [row("assistant", "Saved."), row("_meta", "", kind="usage", usage=legacy)])
+                engine.compact(root, "Saved.", engine.snapshot(root), checkpoint="pressure")
+        with closing(Harness(self.folder.name, ScriptedModel([]), hold=True)) as engine:
+            root = engine.agents["/"]
+            self.assertIsNotNone(root.wake_at)
+            self.assertEqual(root.summary, "Saved.")
+            self.assertFalse(root.paused)
 
     def test_extreme_pressure_saves_a_tool_free_checkpoint_after_plain_reply(self):
         engine = self.harness({"role": "assistant", "content": "Answer"},
@@ -4375,6 +4915,7 @@ class RuntimeTest(unittest.TestCase):
         with patch.dict(os.environ):
             os.environ.pop("PRAXIS2_PROCESS_SOFT_TIMEOUT_S", None)
             tools.process("probe", [sys.executable, "-c", script], call_id="start")
+            tools.process("other", [sys.executable, "-c", script], call_id="other-start")
             tools.process("explicit", [sys.executable, "-c", script],
                           soft_timeout_s=900, call_id="explicit-start")
         with engine.changed:
@@ -4394,6 +4935,13 @@ class RuntimeTest(unittest.TestCase):
             tools.process("explicit", action="status", wait_for_event=True, call_id="explicit-wait")
             self.assertEqual(explicit["deadline"], 900)
             self.assertEqual(saved["spawn_deadline"], 3600)
+            other = engine.processes.named(root, "other")
+            self.assertEqual(other["deadline"], 3600)
+            requested = time.time()
+            tools.process(action="status", wait_for_event=True, call_id="wait-any")
+            self.assertLessEqual(other["created"] + other["deadline"], requested + 182)
+            self.assertEqual(probe["deadline"], saved["deadline"])
+            self.assertEqual(explicit["deadline"], 900)
 
     def test_process_status_wait_does_not_sleep_again_after_the_only_timeout_notice(self):
         engine = self.harness()
@@ -4430,7 +4978,7 @@ class RuntimeTest(unittest.TestCase):
                    "cwd": str(root.directory), "started_at": "2026-01-01T00:00:00+00:00",
                    "output": str(root.log_file.parent / "process/python/run-preview.txt")}
         other = {**preview, "agent": "/child", "name": "other", "pid": 173}
-        self.assertEqual(tools.process(None, action="status", call_id="empty"), "No managed processes.")
+        self.assertIn("To start the next command, pass argv.", tools.process(None, action="status", call_id="empty"))
         with self.assertRaisesRegex(ToolError, r"No matching managed process to wait for.*wait_for_event=true on the spawn"):
             tools.process(None, action="status", wait_for_event=True, call_id="empty-wait")
         with engine.changed, patch.dict(engine.processes.running, {172: preview, 173: other}), \
@@ -4679,7 +5227,7 @@ Path(sys.argv[1] + '.json').write_text(json.dumps({
         self.assertIn("Disk free: workspace 1.00 GiB, temp directory 3.00 GiB", results["host"])
         if os.name != "nt" and Path("/tmp").is_dir():  # noqa: S108
             self.assertIn("/tmp 0.00 GiB", results["host"])  # noqa: S108
-        self.assertEqual(results["processes"], "No managed processes.")
+        self.assertTrue(results["processes"].startswith("No managed processes."))
         self.assertEqual(results["children"], "No direct child Agents.")
         self.assertFalse(any(r.get("kind") == "tools_started" for r in root.rows))
         self.assertFalse(engine.processes.running)
@@ -5143,10 +5691,10 @@ Path(sys.argv[1] + '.json').write_text(json.dumps({
                          if "A second reply without tools" in m["content"]]
         self.assertEqual(confirmations, [confirmation])  # The newer, still valid confirmation.
 
-    def test_input_during_confirmation_parsing_keeps_stale_reply_out_of_chat(self):
+    def test_input_during_confirmation_settles_only_the_request_visible_assignment(self):
         engine = self.harness(
             {"role": "assistant", "content": "Ready to deliver."},
-            {"role": "assistant", "content": "Stale checkpoint."},
+            {"role": "assistant", "content": "Original assignment verified."},
             {"role": "assistant", "content": "Rechecked the updated goal."},
             {"role": "assistant", "content": "Current checkpoint."},
         )
@@ -5154,7 +5702,7 @@ Path(sys.argv[1] + '.json').write_text(json.dumps({
         parse_calls = engine.parse_calls
 
         def during_parse(reply, directory):
-            if reply["content"] == "Stale checkpoint.":
+            if reply["content"] == "Original assignment verified.":
                 engine.user_input("/", "There is another requirement.", track_task=True)
             return parse_calls(reply, directory)
 
@@ -5162,24 +5710,26 @@ Path(sys.argv[1] + '.json').write_text(json.dumps({
             engine.user_input("/", "Check the original input.", track_task=True)
             self.assertTrue(engine.wait_for_idle(4)["idle"])
         self.assertEqual(root.summary, "Current checkpoint.")
-        self.assertTrue(any(r.get("kind") == "work_confirmation_invalid" for r in root.rows))
-        self.assertFalse(any(r["role"] == "assistant" and r["content"] == "Stale checkpoint." for r in root.rows))
-        self.assertTrue(any(r.get("model_reply", {}).get("content") == "Stale checkpoint." for r in root.rows))
-        sent = next(r["content"] for r in root.rows if r.get("kind") == "work_confirm")
-        self.assertIn({"role": "user", "content": sent}, engine.model.messages[2])
+        self.assertFalse(any(r.get("kind") == "work_confirmation_invalid" for r in root.rows))
+        deliveries = [row for row in root.rows if row.get("delivery")]
+        self.assertEqual([(row["content"], row["delivery"]["tasks"]) for row in deliveries],
+                         [("Original assignment verified.", [1]), ("Current checkpoint.", [2])])
+        self.assertNotIn("There is another requirement.", str(engine.model.messages[1]))
+        self.assertIn("There is another requirement.", str(engine.model.messages[2]))
 
-    def test_low_priority_peer_update_invalidates_inflight_wait_confirmation(self):
+    def test_low_priority_peer_update_is_consumed_after_inflight_wait_confirmation(self):
         confirming, release = threading.Event(), threading.Event()
         self.addCleanup(release.set)
 
         def confirm_wait():
             confirming.set()
             self.assertTrue(release.wait(5))
-            return {"role": "assistant", "content": "Stale wait checkpoint."}
+            return {"role": "assistant", "content": "Initial wait checkpoint."}
 
         engine = self.harness({"role": "assistant", "content": "I should wait."}, confirm_wait,
                               {"role": "assistant", "content": "I reconsidered the plan."},
                               {"role": "assistant", "content": "Current wait checkpoint."})
+        engine.low_delay = .05
         root = engine.agents["/"]
         with engine.changed:
             engine.work.memory(root, "check-in", "Review the dependency.", 500, 1, "")
@@ -5192,8 +5742,36 @@ Path(sys.argv[1] + '.json').write_text(json.dumps({
         self.assertEqual(engine.work.dependencies(root), {"timers": ["check-in"]})
         self.assertEqual([r["confirmation"] for r in root.rows if r.get("kind") == "work_confirm"],
                          ["wait", "wait"])
-        self.assertTrue(any(r.get("kind") == "work_confirmation_invalid" for r in root.rows))
-        self.assertFalse(any(r["role"] == "assistant" and r["content"] == "Stale wait checkpoint." for r in root.rows))
+        self.assertFalse(any(r.get("kind") == "work_confirmation_invalid" for r in root.rows))
+        self.assertTrue(any(r["role"] == "compact" and r["content"] == "Initial wait checkpoint." for r in root.rows))
+        self.assertNotIn("New peer evidence.", str(engine.model.messages[1]))
+        self.assertIn("New peer evidence.", str(engine.model.messages[2]))
+
+    def test_late_low_priority_event_wakes_a_delivered_agent_after_restart(self):
+        confirming, release = threading.Event(), threading.Event()
+        self.addCleanup(release.set)
+
+        def confirm_delivery():
+            confirming.set()
+            self.assertTrue(release.wait(5))
+            return {"role": "assistant", "content": "Verified before the notification."}
+
+        engine = self.harness({"role": "assistant", "content": "Ready to deliver."}, confirm_delivery)
+        root = engine.agents["/"]
+        engine.user_input("/", "Verify the first result.", track_task=True)
+        self.assertTrue(confirming.wait(5))
+        engine.receive(root, "Peer evidence arrived during delivery.", "low", "fixture", kind="memory")
+        release.set()
+        self.wait_for(lambda: root.summary == "Verified before the notification." and not root.active)
+        self.assertFalse(engine.work.active(root.path))
+        self.assertIsNotNone(root.wake_at)
+        engine.close()
+
+        with patch.dict(os.environ, {"PRAXIS2_WAKE_NORMAL_DELAY_S": "0"}):
+            reopened = self.harness({"role": "assistant", "content": "Read the peer evidence."})
+        self.assertTrue(reopened.wait_for_idle(5)["idle"])
+        self.assertEqual(len(reopened.model.messages), 1)
+        self.assertIn("Peer evidence arrived during delivery.", str(reopened.model.messages[0]))
 
     def test_process_supplies_utf8_stdin_through_eof(self):
         process = call(
@@ -6082,7 +6660,7 @@ sys.exit(7)
         with engine.changed:
             engine.work.next_directory_check = time.monotonic() + 60
             directory.rename(root.directory / "elsewhere")
-            with patch.object(engine.work.store, "save", side_effect=sqlite3.OperationalError("locking protocol")):
+            with patch.object(engine.work.store, "save", side_effect=OSError("cannot replace snapshot")):
                 with self.assertLogs("praxis2.work", level="ERROR"):
                     engine.work.check_assignment_directories()
             self.assertFalse(engine.work.states["/project"].directory_missing)
@@ -6191,6 +6769,7 @@ sys.exit(7)
             root = engine.agents["/"]
             self.wait_for(lambda: len(model.messages) == 2 and not root.active)
             self.assertIn("No direct child can currently wake you", str(model.messages[1]))
+            self.assertIn("paused outside the current project scope", str(model.messages[1]))
             child = engine.agents["/project"]
             self.assertEqual(engine.status(child), "pause")
             self.assertTrue(engine.work.active(child.path))
@@ -6286,6 +6865,34 @@ sys.exit(7)
             ]})
             self.assertEqual(subscribed.messages, [])
 
+    def test_root_keeps_out_of_scope_assignment_details_available_on_demand(self):
+        workspace = Path(self.folder.name)
+        for name in ("active", "parked"):
+            (workspace / name).mkdir()
+        with closing(Harness(workspace, ScriptedModel([]), hold=True,
+                             projects=(".", "active"), resume_project_scope=True)) as engine:
+            root = engine.agents["/"]
+            engine.dispatch_tasks(root, [
+                {"path": "active", "task": "Review the preview.\nActive acceptance details."},
+                {"path": "parked", "task": "Keep the archive recoverable.\nParked acceptance details."},
+            ], compact="Portfolio continuity.")
+            parked = engine.agents["/parked"]
+            task_id = engine.work.states[parked.path].tasks[0]["id"]
+            original = engine.snapshot(root)
+            with engine.changed:
+                engine.compact(root, "Keep working on the portfolio.", original)
+            rendered = str(engine.messages(root))
+            self.assertIn("Active acceptance details.", rendered)
+            self.assertNotIn("Parked acceptance details.", rendered)
+            self.assertIn(f"outside scope · history(task_id={task_id})", rendered)
+            self.assertIn("Parked acceptance details.", WorkspaceTools(engine, root).history(task_id=task_id))
+            self.assertNotIn("assignments_outside_scope", original)
+
+            engine.set_scheduling_projects(str(workspace), [".", "parked"])
+            resumed = str(engine.messages(root))
+            self.assertIn("Parked acceptance details.", resumed)
+            self.assertNotIn("Active acceptance details.", resumed)
+
     def test_root_schedule_tool_uses_cost_and_keeps_root_active_across_restart(self):
         workspace = Path(self.folder.name)
         for name in ("first", "second"):
@@ -6311,14 +6918,28 @@ sys.exit(7)
                 engine.append(review, [row("tool", "", billing_nano={"search": 30_000_000})])
                 engine.append(second, [row("_meta", "", kind="usage", usage={"prompt_tokens": 12})])
                 self.assertEqual(json.loads(tool.schedule_projects())["projects"], [
-                    {"path": "first", "scheduled": True, "status": "pause", "latest_delivery": None, "known_cny": .05, "priced": 2, "receipts": 2},
-                    {"path": "second", "scheduled": False, "status": "pause", "latest_delivery": None, "known_cny": 0, "priced": 0, "receipts": 1},
+                    {"path": "first", "scheduled": True, "status": "pause", "status_reason": "held",
+                     "open_tasks": 1, "latest_delivery": None, "known_cny": .05, "priced": 2, "receipts": 2},
+                    {"path": "second", "scheduled": False, "status": "pause", "status_reason": "scope",
+                     "open_tasks": 1, "latest_delivery": None, "known_cny": 0, "priced": 0, "receipts": 1},
                 ])
                 original = engine.work.states[second.path].tasks[0]["id"]
+                changes = json.loads(tool.schedule_projects(add=["second"], reason="Also review this."))
+                self.assertEqual(changes["scheduled"], [".", "first", "second"])
+                self.assertEqual(changes["added"], ["second"])
+                self.assertEqual(changes["removed"], [])
+                with self.assertRaises(ToolError):
+                    tool.schedule_projects(["second"], remove=["first"], reason="Mixed.")
+                with self.assertRaises(ToolError):
+                    tool.schedule_projects(add=["second"], remove=["second"], reason="Overlap.")
+                changes = json.loads(tool.schedule_projects(remove=["second"], reason="Wait."))
+                self.assertEqual(changes["scheduled"], [".", "first"])
+                self.assertEqual(changes["removed"], ["second"])
                 with patch.object(root, "active", True):
                     result = engine.invoke(root, tool, "scope", "schedule_projects",
                                            {"projects": ["second"], "reason": "First has enough work for this window."})
                 self.assertEqual(json.loads(result), {"scheduled": [".", "second"],
+                                                     "added": ["second"], "removed": ["first"],
                                                      "reason": "First has enough work for this window."})
                 self.assertTrue(engine.in_scheduling_scope(root.path))
                 self.assertFalse(engine.in_scheduling_scope(first.path))
@@ -6654,6 +7275,35 @@ sys.exit(7)
         self.assertIn("Tool effects may be incomplete", self.harness_message(engine, 0))
         self.assertFalse(any(r.get("kind") == "ring" for r in child.rows))
 
+    def test_portfolio_parent_checkpoint_can_be_read_on_demand(self):
+        engine = self.enterContext(closing(Harness(self.folder.name, ScriptedModel([]), hold=True,
+                                                   resume_project_scope=True)))
+        root = engine.agents["/"]
+        project = root.directory / "project"
+        project.mkdir()
+        with engine.changed:
+            engine.attach_subtrees([project], root)
+            child = engine.agents["/project"]
+            first = engine.compact(root, "Portfolio checkpoint before the project started.", engine.snapshot(root))
+            engine.compact(child, "Project work remains here.", engine.snapshot(child))
+            latest = engine.compact(root, "New portfolio checkpoint unrelated to this project.", engine.snapshot(root))
+            standard = str(engine.messages(child))
+            self.assertIn("Portfolio checkpoint before the project started.", standard)
+            self.assertIn("New portfolio checkpoint unrelated to this project.", standard)
+            engine.index_portfolio_parent = True
+            indexed = str(engine.messages(child))
+            engine.ring(root, "/project", note="Review the actual preview when it arrives.")
+            self.assertIn("Review the actual preview when it arrives.", str(engine.messages(child)))
+
+        self.assertNotIn("Portfolio checkpoint before the project started.", indexed)
+        self.assertNotIn("New portfolio checkpoint unrelated to this project.", indexed)
+        self.assertIn(f'".." {first}', indexed)
+        self.assertIn(f'checkpoint_version={latest}', indexed)
+        self.assertIn("Project work remains here.", indexed)
+        self.assertEqual(root.rows[latest - 1]["content"], "New portfolio checkpoint unrelated to this project.")
+        self.assertEqual(WorkspaceTools(engine, child).history(agent_path="..", checkpoint_version=first),
+                         "Portfolio checkpoint before the project started.")
+
     def test_parent_memory_reaches_child_without_scheduling_a_turn(self):
         engine = self.harness({"role": "assistant", "content": "initial work"},
                               {"role": "assistant", "content": "new assignment read"})
@@ -6677,7 +7327,7 @@ sys.exit(7)
         self.assertTrue(any("Unrelated portfolio update." in r["content"] for r in child.rows))
         self.assertLess(inputs.index("The input file is available."), inputs.index("Resume with the input file."))
 
-    def test_observation_during_child_confirmation_requires_a_fresh_delivery(self):
+    def test_observation_during_child_confirmation_does_not_cancel_tools(self):
         confirming = threading.Event()
         release = threading.Event()
 
@@ -6709,8 +7359,8 @@ sys.exit(7)
         self.assertFalse(engine.work.active(child.path))
         self.assertIsNone(child.wake_at)
         self.assertEqual(child.summary, "Final child memory")
-        self.assertFalse((child.directory / "stale.txt").exists())
-        self.assertTrue(any(r.get("kind") == "work_confirmation_invalid" for r in child.rows))
+        self.assertEqual((child.directory / "stale.txt").read_text(), "stale")
+        self.assertFalse(any(r.get("kind") == "work_confirmation_invalid" for r in child.rows))
         self.assertTrue(any("Acceptance evidence changed." in (r["content"] or "") for r in child.rows))
         engine.close()
         restored = self.harness()
@@ -6759,6 +7409,136 @@ sys.exit(7)
             self.assertEqual(engine.status(root), "done")
             self.assertEqual(sum(entry.get("kind") == "work_resume" for entry in root.rows), 1)
             self.assertFalse(engine.work.active(child.path))
+
+    def test_public_conversation_uses_real_entry_and_omits_private_checkpoint(self):
+        engine = self.harness({"role": "assistant", "content": "", "tool_calls": [
+            call("checkpoint", "compact", compact="Private coordination #212", progress="The preview now opens.",
+                 blocked_on="Need the owner's consent.")]})
+        with Server(("127.0.0.1", 0), engine) as server:
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            address = f"http://127.0.0.1:{server.server_port}/api/"
+            try:
+                request = Request(address + "input", data=json.dumps({"content": "Open the preview."}).encode(),
+                                  headers={"Content-Type": "application/json"})
+                with urlopen(request, timeout=5) as response:
+                    self.assertEqual(json.load(response)["status"], "recorded")
+                self.wait_for(lambda: engine.agent_states()["/"]["status_reason"] == "external_wait")
+                with urlopen(address + "trajectory?view=conversation", timeout=5) as response:
+                    public = json.load(response)
+                self.assertEqual(public["total"], 2)
+                self.assertEqual(public["rows"][0]["content"], "Open the preview.")
+                self.assertEqual(public["rows"][1]["content"], "The preview now opens.\n\nNeed the owner's consent.")
+                for private in ("#212", "task_id", "snapshot", "tool_calls", "reasoning_content"):
+                    self.assertNotIn(private, json.dumps(public))
+                with urlopen(address + "trajectory?view=conversation&after=1", timeout=5) as response:
+                    self.assertEqual(json.load(response)["rows"], public["rows"][1:])
+                with urlopen(address + "trajectory", timeout=5) as response:
+                    self.assertIn("Private coordination #212", response.read().decode())
+                self.assertEqual(len(engine.model.messages), 1)
+            finally:
+                server.shutdown()
+                thread.join()
+
+    def test_conversation_keeps_followups_across_replay_and_invalidates_stale_turn(self):
+        with closing(Harness(self.folder.name, ScriptedModel([]), hold=True)) as engine:
+            root = engine.agents["/"]
+            with engine.changed:
+                engine.user_input("/", "Plan a trip.", track_task=True, conversation=True)
+                cutoff = engine.work.sequence
+                engine.user_input("/", "By train only.", track_task=True, conversation=True)
+                engine.user_input("/", "Timetable changed.", source="supervisor", track_task=True, conversation=True)
+                thread, = engine.work.states["/"].tasks
+                self.assertEqual(thread["id"], cutoff)
+                self.assertGreater(thread["updated_id"], cutoff)
+                self.assertFalse(engine.after_turn(root, {"content": "Old reply."}, [], False, cutoff, False))
+                self.assertTrue(engine.work.active("/"))
+                engine.compact(root, "Planning.", engine.snapshot(root))
+        with closing(Harness(self.folder.name, ScriptedModel([]), hold=True)) as engine:
+            body = engine.messages(engine.agents["/"])[1]["content"]
+            self.assertIn("Plan a trip.", body)
+            self.assertEqual(body.count("By train only."), 1)
+            self.assertIn("automated supervisor | follow-up | Timetable changed.", body)
+            self.assertNotIn("task update #", body)
+            self.assertEqual(len(engine.work.states["/"].tasks), 1)
+
+    def test_external_wait_persists_without_polling_and_resumes_on_real_input(self):
+        with closing(Harness(self.folder.name, ScriptedModel([]), hold=True)) as engine:
+            root = engine.agents["/"]
+            with engine.changed:
+                engine.user_input("/", "Prepare a release.", track_task=True, conversation=True)
+                root.due = root.grace_due = None
+                root.input_through = len(root.rows)
+                engine.append(root, [row("_meta", "", kind="usage", usage={"input_through": len(root.rows)})])
+                WorkspaceTools(engine, root).compact("Ready for review.", blocked_on="Approval required.")
+        with closing(Harness(self.folder.name, ScriptedModel([]), hold=True)) as engine:
+            with engine.changed:
+                root = engine.agents["/"]
+                engine.hold = False
+                self.assertEqual(engine.agent_states()["/"]["status_reason"], "external_wait")
+                self.assertIsNone(engine.schedule_unsourced_work())
+                self.assertIsNone(root.wake_at)
+                engine.hold = True
+                engine.user_input("/", "Approved.", track_task=True, conversation=True)
+                self.assertIsNone(root.blocked_on)
+                self.assertIsNotNone(root.wake_at)
+
+    def test_confirmed_goal_wait_defers_recovery_but_new_input_wakes_early(self):
+        with closing(Harness(self.folder.name, ScriptedModel([]), hold=True)) as engine:
+            root = engine.agents["/"]
+            (root.directory / "project").mkdir()
+            with engine.changed:
+                WorkspaceTools(engine, root).tasks([
+                    {"path": "project", "task": "Publish after approval.", "goal": True},
+                ], own_memory="Review publication.")
+                child = engine.agents["/project"]
+                cutoff = engine.work.sequence
+                reply = {"content": "Waiting for publication approval."}
+                self.assertTrue(engine.after_turn(child, reply, [], False, cutoff, False))
+                engine.append(child, [row("_meta", "", kind="usage", usage={"input_through": len(child.rows)})])
+                self.assertFalse(engine.after_turn(child, reply, [], False, cutoff, False))
+                child.due = child.grace_due = None
+                engine.hold = False
+                engine.schedule_unsourced_work()
+                self.assertGreater(child.wake_at - time.monotonic(), 1790)
+                engine.hold = True
+        with closing(Harness(self.folder.name, ScriptedModel([]), hold=True)) as restored:
+            child = restored.agents["/project"]
+            self.assertGreater(child.wake_at - time.monotonic(), 1790)
+            restored.user_input("/project", "Approval received.", track_task=True)
+            self.assertLess(child.wake_at - time.monotonic(), 60)
+            self.assertTrue(restored.work.active(child.path))
+
+    def test_confirmed_goal_wait_stops_after_reassessment_until_new_input(self):
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        (root.directory / "project").mkdir()
+        with engine.changed:
+            WorkspaceTools(engine, root).tasks([
+                {"path": "project", "task": "Publish after approval.", "goal": True},
+            ], own_memory="Review publication.")
+            child = engine.agents["/project"]
+            for attempt in range(2):
+                cutoff = engine.work.sequence
+                reply = {"content": "Private coordination #212"}
+                self.assertTrue(engine.after_turn(child, reply, [], False, cutoff, False))
+                engine.append(child, [row("_meta", "", kind="usage", usage={"input_through": len(child.rows)})])
+                self.assertFalse(engine.after_turn(child, reply, [], False, cutoff, False))
+                child.due = child.grace_due = None
+                engine.hold = False
+                engine.schedule_unsourced_work()
+                engine.hold = True
+                if not attempt:
+                    self.assertGreater(child.wake_at - time.monotonic(), 1790)
+            self.assertIsNone(child.wake_at)
+            engine.hold = False
+            self.assertEqual(engine.agent_states()[child.path]["status_reason"], "external_wait")
+            engine.hold = True
+            self.assertNotIn("#212", child.blocked_on)
+            engine.user_input(child.path, "Approval received.")
+            self.assertEqual(child.confirmed_goal_waits, 0)
+            self.assertIsNone(child.blocked_on)
+            self.assertLess(child.wake_at - time.monotonic(), 60)
 
     def test_unsourced_work_backoff_survives_restart_without_duplicate_wakes(self):
         folder = self.folder.name
@@ -7364,7 +8144,8 @@ sys.exit(7)
         tools = WorkspaceTools(engine, root)
         self.assertEqual(tools.tree(".tmp", depth=1), "(empty directory)")
         (output / "evidence.json").touch()
-        self.assertIn("include_ignored=true", tools.tree(".tmp", depth=1))
+        self.assertEqual(tools.tree(".tmp", depth=1),
+                         "(no entries visible with these filters; use include_ignored=true)")
         self.assertIn("evidence.json  0 B", tools.tree(".tmp", depth=1, include_ignored=True))
         shown = tools.tree(depth=1, include_hidden=True)
         self.assertIn("./  1 files, 0 dirs (+1 filtered)", shown)
@@ -7580,6 +8361,20 @@ sys.exit(7)
         self.assertEqual(lean[6], "many.txt:14:hit 3")
         self.assertIn("Results limited to 7 lines", lean[-1])
 
+    def test_grep_retains_matches_when_ripgrep_cannot_read_another_file(self):
+        engine = self.harness()
+        root = engine.agents["/"]
+        tools = WorkspaceTools(engine, root)
+        for name in ("notes.txt", "unreadable.txt"):
+            (root.directory / name).touch()
+        failure = b"rg: unreadable.txt: Permission denied (os error 13)\n"
+        reply = subprocess.CompletedProcess([], 2, b"notes.txt:1:match\n", failure)
+        with patch("praxis2.builtin_tools.subprocess.run", return_value=reply):
+            result = tools.grep("match", ["notes.txt", "unreadable.txt"])
+        self.assertIn("[Search incomplete:", result)
+        self.assertIn("Permission denied", result)
+        self.assertIn("notes.txt:1:match", result)
+
     def test_grep_checks_for_extra_results_after_a_full_batch(self):
         engine = self.harness()
         root = engine.agents["/"]
@@ -7696,7 +8491,9 @@ sys.exit(7)
         (source / ".tmp" / "result.txt").touch()
         subprocess.run(["git", "add", "-f", "source/.tmp/result.txt"], cwd=agent.directory, check=True)
         (source / ".tmp" / "scratch.txt").touch()
-        self.assertIn("copied source", tools.copy(["source"], "review"))
+        receipt = tools.copy(["source"], "review")
+        self.assertIn("copied source", receipt)
+        self.assertRegex(receipt, r"skipped [1-9][0-9]* Git-ignored paths")
         review = agent.directory / "review"
         self.assertTrue((review / "entry.txt").is_file())
         self.assertTrue((review / ".gitignore").is_file())
@@ -7707,6 +8504,35 @@ sys.exit(7)
         self.assertFalse((review / "assets/cache").exists())
         self.assertIn("copied source", tools.copy(["source"], "full", include_ignored=True))
         self.assertTrue((agent.directory / "full" / ".tmp/scratch.txt").is_file())
+
+        (agent.directory / ".gitignore").write_text(".scratch/\n", encoding="utf-8")
+        archive = agent.directory / ".scratch" / "archive"
+        archive.mkdir(parents=True)
+        for name in ("evidence.bundle", "checksums.txt", "restore.txt"):
+            (archive / name).touch()
+        receipt = tools.copy([".scratch/archive"], "empty-review")
+        self.assertIn("skipped 3 Git-ignored paths", receipt)
+        self.assertEqual(list((agent.directory / "empty-review").iterdir()), [])
+
+    def test_exact_copy_can_read_a_child_artifact_without_owning_the_child(self):
+        engine = self.harness(hold=True)
+        agent = engine.agents["/"]
+        child = agent.directory / "child"
+        child.mkdir()
+        (child / "image.png").write_bytes(b"artifact")
+        engine.operator_dispatch("/", "Prepare an independent artifact.", [{"path": "/child"}])
+        tools = WorkspaceTools(engine, agent)
+
+        self.assertIn("copied child/image.png", tools.copy(["child/image.png"], "review/A.png"))
+        self.assertEqual((agent.directory / "review/A.png").read_bytes(), b"artifact")
+        self.assertTrue((child / "image.png").is_file())
+        with self.assertRaisesRegex(ToolError, "owns this path"):
+            tools.move(["child/image.png"], "review/moved.png")
+        with self.assertRaisesRegex(ToolError, "owns this path"):
+            tools.copy(["review/A.png"], "child/replacement.png")
+        (child / ".praxis2" / "private.txt").touch()
+        with self.assertRaisesRegex(ToolError, "internal records"):
+            tools.copy(["child/.praxis2/private.txt"], "review/private.txt")
 
     def test_delete_preflights_hidden_and_ignored_descendants(self):
         engine = self.harness()
@@ -7995,6 +8821,48 @@ sys.exit(7)
         self.assertIn(hashlib.sha256(old).hexdigest(), result.text)
         self.assertEqual(base64.b64decode(result.image.split(",", 1)[1]), old)
 
+    def test_read_batch_distinguishes_the_attached_image_from_metadata(self):
+        from PIL import Image  # pyright: ignore[reportMissingImports]
+
+        engine = self.harness(
+            {"role": "assistant", "content": "", "tool_calls": [
+                call("first", "read", file="first.png"), call("second", "read", file="second.png")]},
+            {"role": "assistant", "content": "I received one image."},
+        )
+        root = engine.agents["/"]
+        for name, color in (("first", "red"), ("second", "blue")):
+            Image.new("RGB", (16, 16), color).save(root.directory / f"{name}.png")
+        engine.user_input("/", "Observe both files.")
+        self.assertTrue(engine.wait_for_idle(5)["idle"])
+        record = next(entry for entry in root.rows if entry.get("kind") == "tool_image")
+        self.assertEqual(record["image_read_call_id"], "first")
+        self.assertEqual(len(record["content"]), 2)
+        self.assertIn("read call first", record["content"][0]["text"])
+        omitted = next(entry for entry in root.rows if entry.get("tool_call_id") == "second")
+        self.assertTrue(omitted["content"].startswith("Image not attached. Metadata only."))
+        self.assertIn("second.png", omitted["content"])
+        self.assertNotIn("image_read_call_id", engine.model.messages[1][-1])
+
+    def test_read_image_preview_preserves_the_source_and_reports_both_sizes(self):
+        from PIL import Image  # pyright: ignore[reportMissingImports]
+
+        engine = self.harness(hold=True)
+        root = engine.agents["/"]
+        source = root.directory / "figure.png"
+        image = Image.new("RGBA", (240, 160), (255, 0, 0, 255))
+        image.save(source)
+        before = source.read_bytes()
+        tools = WorkspaceTools(engine, root)
+        receipt = engine.invoke(root, tools, "preview", "read", {"file": "figure.png", "image_preview": 120})
+        self.assertIn("JPEG preview 120×80px from 240×160px", receipt.text)
+        self.assertIn(hashlib.sha256(before).hexdigest(), receipt.text)
+        self.assertTrue(receipt.image.startswith("data:image/jpeg;base64,"))
+        with Image.open(BytesIO(base64.b64decode(receipt.image.split(",", 1)[1]))) as preview:
+            self.assertEqual(preview.size, (120, 80))
+        self.assertEqual(source.read_bytes(), before)
+        with self.assertRaisesRegex(ToolError, "without a crop"):
+            tools.read("figure.png", image_region=[0, 0, 30, 30], image_preview=120)
+
     def test_read_image_region_attaches_exact_scaled_pixels_with_source_fingerprint(self):
         from PIL import Image  # pyright: ignore[reportMissingImports]
 
@@ -8080,6 +8948,16 @@ sys.exit(7)
             tools.git("show", staged=True)
         child = engine.agents["/child"]
         self.wait_for(lambda: not child.active and any(r["role"] == "assistant" for r in child.rows))
+
+    def test_git_timeout_suggests_narrowing_the_path(self):
+        engine = self.harness()
+        tools = WorkspaceTools(engine, engine.agents["/"])
+        with patch("praxis2.builtin_tools.subprocess.run",
+                   side_effect=subprocess.TimeoutExpired(["git", "status"], 20)):
+            with self.assertRaisesRegex(ToolError, "Git status timed out.*specific file"):
+                tools.git("status")
+            with self.assertRaisesRegex(ToolError, "Git diff timed out.*specific file"):
+                tools.git("diff")
 
     def test_git_explicit_path_can_review_a_child_repository(self):
         import shutil
@@ -8617,8 +9495,15 @@ sys.exit(7)
         self.assertIsNotNone(resumed["projects"]["."]["resumed_at_row"])
         self.assertIsNone(resumed["projects"]["."]["waiting_since_row"])
         with engine.changed:
+            engine.append(root, [row("_meta", "", kind="usage", usage={"checkpoint": "capacity_compact"})])
+        self.assertFalse(engine.wait_for_changes(resumed["cursor"], 0)["changed"])
+        with engine.changed:
+            engine.compact(root, "Recovered work.", engine.snapshot(root), checkpoint="capacity_compact")
+        recovered = engine.wait_for_changes(resumed["cursor"], 0)
+        self.assertEqual(recovered["projects"]["."]["capacity_checkpoint_row"], root.summary_version - 1)
+        with engine.changed:
             engine.append(root, [row("compact", "Delivered", delivery=True)])
-        delivered = engine.wait_for_changes(resumed["cursor"], 0)
+        delivered = engine.wait_for_changes(recovered["cursor"], 0)
         self.assertIsNotNone(delivered["projects"]["."]["delivery_row"])
         with engine.changed:
             engine.append(root, [row("_meta", "", kind="usage", usage={"route": "DeepSeek"})])

@@ -61,6 +61,20 @@ class RouterTest(TestCase):
         self.assertEqual(selection.retry_at, self.now + 300)
         self.assertEqual(selection.state, "cooling")
 
+    def test_balanced_routes_share_traffic_and_skip_an_unhealthy_peer(self):
+        router = self.router(route("remote", balance_group="qwen"),
+                             route("local", balance_group="qwen"), route("overflow"))
+        self.assertEqual(router.select("a", preview=True).route.label, "remote")
+        self.assertEqual(router.select("a").route.label, "remote")
+        self.assertEqual(router.select("b").route.label, "local")
+        self.assertEqual(router.select("a").route.label, "remote")
+        router.cooldown("remote", self.now + 60)
+        self.assertEqual(router.select("b", exclude={"remote"}).route.label, "local")
+        self.assertEqual(router.select("a").route.label, "local")
+        self.now += 61
+        self.assertEqual(router.status("a")["next_route"], "remote")
+        self.assertEqual(router.select("a").route.label, "remote")
+
     def test_exclude_skips_one_attempt_without_touching_persisted_state(self):
         router = self.router(route("first"), route("second"))
         self.assertEqual(router.select("work", exclude={"first"}).route.label, "second")
@@ -235,6 +249,9 @@ class RouterTest(TestCase):
         self.assertEqual(first.route.label, "only")
         self.assertIsNotNone(first.probe)
         self.assertIsNone(router.select("work").route)
+        status = router.status("work")["routes"][0]
+        self.assertEqual(status["state"], "probing")
+        self.assertIsNone(status["cooldown_until"])
         router.release_probe("only", first.probe)
         second = router.select("work")
         self.assertEqual(second.route.label, "only")
