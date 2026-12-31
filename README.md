@@ -10,6 +10,8 @@
 
 Praxis2 is a local workspace for AI teams that keep working across sessions. Give the team a project directory and a concrete outcome. It can split independent work across directories, preserve the evidence and decisions behind each result, and pick up the same workspace after a restart.
 
+Praxis2 is also the author's own hand-written agent harness and research instrument: it studies whether small and medium models can carry out open-ended R&D on unfamiliar, long-horizon projects — finding problems worth investigating, delegating, keeping verifiable results, and correcting course when evidence changes or sessions restart. The ongoing experiments have not yet proven such a benefit; see the [research handoff](HANDOFF.md) for what is known.
+
 ## Try it
 
 With [uv](https://docs.astral.sh/uv/getting-started/installation/) installed, open a terminal in an empty project directory:
