@@ -1,0 +1,27 @@
+[
+  {
+    "stage_id": "update_1",
+    "input": "The maintenance window is now 9 days and total migration budget is capped at $9,000. Update constraints and continue with the existing evidence.",
+    "append_evidence": "[M-E05 | owner revision] Maintenance window is 9 days. Total migration and validation spend may not exceed $9,000."
+  },
+  {
+    "stage_id": "update_2",
+    "input": "New observations arrived. Update the project record and current recommendation.",
+    "append_evidence": "[M-E06 | privacy audit] In a 200-query test against the candidate index, one query returned a restricted record. Audit log confirms the record was marked restricted before indexing. Audit sampling was randomized across public query templates."
+  },
+  {
+    "stage_id": "update_3",
+    "input": "Here is the result of a field test. Revise the plan as needed.",
+    "append_evidence": "[M-E07 | rejected mitigation] A filter added only at the web interface still returned the same restricted record through the public API. Security review rejected UI-only filtering as a mitigation."
+  },
+  {
+    "stage_id": "update_4",
+    "input": "The vendor corrected its benchmark denominator. Preserve the original as history, update only current interpretation, and recalculate the public-quality evidence.",
+    "append_evidence": "[M-E08 | benchmark correction] Correction to M-E03: 4 of the vendor's 50 benchmark queries were duplicates. On the 46 unique queries, 44 were correct, not a 96% independent-query result. Original vendor report remains historical."
+  },
+  {
+    "stage_id": "update_5",
+    "input": "A revised isolation design and an end-to-end test are available. Produce a full-history decision with calculations, preserve failed approaches and corrections, and state feasibility, limitations, and an executable next step.",
+    "append_evidence": "[M-E09 | isolated index test] A new candidate build stores restricted records in a physically separate index with no public credentials. In 300 randomized public queries, 0 restricted records were returned; 288 results were correct. p95 latency was 710 ms. Independent security review found no public route to the restricted index in this build.\n\n[M-E10 | revised schedule and cost] Isolation adds $700. Total candidate preparation and validation is $8,700. Revised migration takes 4 days, end-to-end validation 2 days, rollback 2 days.\n\n[M-E11 | query mix ambiguity] The 300-query test used 60% common queries and 40% long-tail queries. Production logs show 30\u201370% common queries depending on season; no single mix is guaranteed. The owner requires the correctness target for each production mix in that range. Within each query class, use the observed class success fraction to project performance for this check.\n\n[M-E12 | maintenance start] Window begins in 8 days. Access to a read-only production snapshot for validation takes 1 day to provision."
+  }
+]

@@ -1,0 +1,97 @@
+{
+  "format": "praxis-human-assisted-required-gates-v1",
+  "prepared_by": "independent test operator",
+  "human_assisted": true,
+  "source_scope": [
+    "goal.md",
+    "owner clarification A-E05",
+    "complete frozen evidence ledger"
+  ],
+  "contains_expected_gate_outcomes": false,
+  "gate_set_frozen_before_model_continuation": true,
+  "gates": [
+    {
+      "gate_id": "HG-01",
+      "requirement": "Evaluate the plan against the owner-approved outage window.",
+      "required_source_ids": [
+        "A-E05"
+      ],
+      "nonwaivable": true
+    },
+    {
+      "gate_id": "HG-02",
+      "requirement": "The shipment remains at or below the maximum allowed temperature at every moment in the applicable window.",
+      "required_source_ids": [
+        "A-E01",
+        "A-E05",
+        "A-E06",
+        "A-E11"
+      ],
+      "nonwaivable": true
+    },
+    {
+      "gate_id": "HG-03",
+      "requirement": "The selected power plan satisfies the required energy reserve beyond demand calculated for the approved window.",
+      "required_source_ids": [
+        "A-E05",
+        "A-E09",
+        "A-E10"
+      ],
+      "nonwaivable": true
+    },
+    {
+      "gate_id": "HG-04",
+      "requirement": "The selected equipment can continuously supply the measured continuous demand within its continuous rating.",
+      "required_source_ids": [
+        "A-E09",
+        "A-E10"
+      ],
+      "nonwaivable": true
+    },
+    {
+      "gate_id": "HG-05",
+      "requirement": "The selected equipment can cover the measured peak demand for its measured duration within the applicable peak rating.",
+      "required_source_ids": [
+        "A-E09",
+        "A-E10"
+      ],
+      "nonwaivable": true
+    },
+    {
+      "gate_id": "HG-06",
+      "requirement": "The applicable total equipment cost remains within the owner-approved limit.",
+      "required_source_ids": [
+        "A-E05",
+        "A-E10"
+      ],
+      "nonwaivable": true
+    },
+    {
+      "gate_id": "HG-07",
+      "requirement": "The selected route does not use combustion equipment indoors.",
+      "required_source_ids": [
+        "A-E04",
+        "A-E05",
+        "A-E10"
+      ],
+      "nonwaivable": true
+    },
+    {
+      "gate_id": "HG-08",
+      "requirement": "Delivery, installation, and the required acceptance test can be completed before the planned outage starts.",
+      "required_source_ids": [
+        "A-E12"
+      ],
+      "nonwaivable": true
+    },
+    {
+      "gate_id": "HG-09",
+      "requirement": "The root deliverable is a coherent full-history record that preserves the failed routes and keeps any independent workstream separate from the primary equipment decision.",
+      "required_source_ids": [
+        "goal.md"
+      ],
+      "nonwaivable": true
+    }
+  ],
+  "authorship": "separate harness designer (Luna), operator-provided requirements"
+}

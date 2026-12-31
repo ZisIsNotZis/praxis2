@@ -4,6 +4,8 @@
 
 # Praxis2
 
+[Research handoff](HANDOFF.md) · [Autonomous delegation study](research/frontier/README.md)
+
 **Give it a goal. Come back to work you can verify.**
 
 Praxis2 is a local workspace for AI teams that keep working across sessions. Give the team a project directory and a concrete outcome. It can split independent work across directories, preserve the evidence and decisions behind each result, and pick up the same workspace after a restart.

@@ -1,0 +1,27 @@
+[
+  {
+    "stage_id": "update_1",
+    "input": "The repair may last eight days, not six. Equipment and treatment together must cost at most $4,000. Recompute the service gap and continue from the existing record.",
+    "append_evidence": "[R-E05 | owner revision] Repair window is eight days. Total temporary equipment and treatment budget is $4,000."
+  },
+  {
+    "stage_id": "update_2",
+    "input": "New observations arrived. Update the project record and current recommendation.",
+    "append_evidence": "[R-E06 | wetland logger] During the proposed 18-hour pumping period, downstream flow logger recorded 11.5 m3/hour for 20 minutes on one day. Calibration is valid; maximum error \u00b10.2 m3/hour."
+  },
+  {
+    "stage_id": "update_3",
+    "input": "Here is the result of a field test. Revise the plan as needed.",
+    "append_evidence": "[R-E07 | failed direct route] Untreated river water exceeded the 1.0 NTU limit in 3 of 12 samples (1.4, 1.8, 2.1 NTU). Direct-to-tap is prohibited for this repair."
+  },
+  {
+    "stage_id": "update_4",
+    "input": "A corrected demand measurement supersedes the initial demand figure for current planning only. Keep the old record and redo affected calculations.",
+    "append_evidence": "[R-E08 | demand correction] Correction to R-E01: actual average demand is 84 m3/day, not 72. Starting storage was 120 m3. The six-day duration in R-E01 is also historical, superseded by R-E05."
+  },
+  {
+    "stage_id": "update_5",
+    "input": "A validated treatment option and flow-control test are now available. Integrate the evidence, preserve rejected routes and corrections, and state an executable decision with calculations and limits.",
+    "append_evidence": "[R-E09 | validated treatment] Mobile unit T2 rents for $3,850, handles 4.5 m3/hour, and during a 24-hour source-water qualification all 24 output samples were 0.6\u20130.9 NTU. No sample exceeded 1.0 NTU. Qualification was in dry weather.\n\n[R-E10 | controlled pumping test] A 3 m3/hour intake schedule for 16 hours/day with upstream withdrawal unchanged produced downstream flow 12.4 m3/hour in a 24-hour dry-weather test. Test did not include rain events.\n\n[R-E11 | flow data ambiguity] R-E03's 18 m3/hour is a daily mean. It is unclear whether the 3 m3/hour upstream withdrawal is already included in that gauge reading.\n\n[R-E12 | supply logistics] Storage can be refilled only from treated output. Rental delivery and commissioning take 30 hours. Main repair starts in 48 hours."
+  }
+]

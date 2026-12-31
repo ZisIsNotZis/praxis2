@@ -4,3 +4,7 @@ __pycache__/
 .praxis2/
 .tmp/
 
+/.research-local/
+/research/frontier/runs/
+/research/two_slot_native/.runtime-cache/
+/research/*.whl
